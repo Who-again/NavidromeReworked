@@ -11,11 +11,15 @@ RUN npm run build:client
 FROM rust:1-slim-bookworm AS rust-builder
 WORKDIR /app/server
 
-COPY server/Cargo.toml ./
-RUN mkdir -p src && printf "fn main() {}\n" > src/main.rs && cargo build --release && rm -rf src
+COPY server/Cargo.toml server/Cargo.lock ./
+RUN mkdir -p src \
+  && printf "pub fn stub() {}\n" > src/lib.rs \
+  && printf "fn main() {}\n" > src/main.rs \
+  && cargo build --release \
+  && rm -rf src
 
 COPY server/src ./src
-RUN touch src/main.rs && cargo build --release
+RUN touch src/lib.rs src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
@@ -35,9 +39,12 @@ COPY --from=rust-builder /app/server/target/release/navidrome-reworked-server /a
 COPY --from=web-builder /app/dist/client /app/dist/client
 
 ENV PORT=3000
+ENV DATA_DIR=/data
 ENV MUSIC_LIBRARY_PATH=/music
 ENV STATIC_DIR=/app/dist/client
+ENV SCAN_ON_BOOT=true
 
+VOLUME ["/data", "/music"]
 EXPOSE 3000
 
 CMD ["/app/navidrome-reworked-server"]

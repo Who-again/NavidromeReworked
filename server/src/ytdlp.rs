@@ -11,10 +11,13 @@ use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
 use url::Url;
 use uuid::Uuid;
 
+use crate::db::now_iso;
 use crate::metadata::{
     build_ytdlp_args, classify_youtube_url, clean_playlist_album_title, clean_youtube_metadata,
     resolve_output_directory, sanitize_path_segment, YtdlpMetadataOverrides, YtdlpPresetOptions,
 };
+use crate::plugins::{EventBus, ServerEvent};
+use crate::scanner::LibraryScanner;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -146,6 +149,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 fn get_ytdlp_bin() -> String {
     std::env::var("YTDLP_PATH")
         .ok()
@@ -154,6 +158,7 @@ fn get_ytdlp_bin() -> String {
         .unwrap_or_else(|| "yt-dlp".to_string())
 }
 
+#[allow(dead_code)]
 fn get_ffmpeg_bin() -> String {
     std::env::var("FFMPEG_PATH")
         .ok()
@@ -162,6 +167,7 @@ fn get_ffmpeg_bin() -> String {
         .unwrap_or_else(|| "ffmpeg".to_string())
 }
 
+#[allow(dead_code)]
 pub fn get_music_library_path() -> PathBuf {
     let raw = std::env::var("MUSIC_LIBRARY_PATH")
         .ok()
@@ -218,12 +224,13 @@ async fn run_command_collect(
     Ok((code, stdout, stderr))
 }
 
-pub async fn check_system_status() -> YtdlpSystemStatus {
-    let ytdlp_bin = get_ytdlp_bin();
-    let ffmpeg_bin = get_ffmpeg_bin();
-    let library_path = get_music_library_path();
-
-    let ytdlp_version = match run_command_collect(&ytdlp_bin, &["--version"], Duration::from_secs(5)).await {
+pub async fn check_system_status_with(
+    ytdlp_bin: &str,
+    ffmpeg_bin: &str,
+    library_path: &Path,
+    internal_navidrome_url: Option<String>,
+) -> YtdlpSystemStatus {
+    let ytdlp_version = match run_command_collect(ytdlp_bin, &["--version"], Duration::from_secs(5)).await {
         Ok((0, stdout, _)) => {
             let v = stdout.trim().to_string();
             if v.is_empty() { None } else { Some(v) }
@@ -231,7 +238,7 @@ pub async fn check_system_status() -> YtdlpSystemStatus {
         _ => None,
     };
 
-    let ffmpeg_version = match run_command_collect(&ffmpeg_bin, &["-version"], Duration::from_secs(5)).await {
+    let ffmpeg_version = match run_command_collect(ffmpeg_bin, &["-version"], Duration::from_secs(5)).await {
         Ok((0, stdout, _)) => stdout
             .lines()
             .next()
@@ -243,7 +250,7 @@ pub async fn check_system_status() -> YtdlpSystemStatus {
     };
 
     let music_library_writable = async {
-        tokio::fs::create_dir_all(&library_path).await.ok()?;
+        tokio::fs::create_dir_all(library_path).await.ok()?;
         let probe = library_path.join(format!(".nd-probe-{}", now_ms()));
         tokio::fs::write(&probe, b"").await.ok()?;
         let _ = tokio::fs::remove_file(&probe).await;
@@ -251,11 +258,6 @@ pub async fn check_system_status() -> YtdlpSystemStatus {
     }
     .await
     .unwrap_or(false);
-
-    let internal_navidrome_url = std::env::var("NAVIDROME_INTERNAL_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     YtdlpSystemStatus {
         ytdlp_available: ytdlp_version.is_some(),
@@ -317,7 +319,11 @@ fn map_raw_item(
     }
 }
 
-pub async fn search_youtube(query: &str, limit: usize) -> Result<Vec<SearchCandidate>, String> {
+pub async fn search_youtube(
+    ytdlp_bin: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchCandidate>, String> {
     let sanitized = query.trim();
     if sanitized.is_empty() {
         return Ok(Vec::new());
@@ -334,7 +340,7 @@ pub async fn search_youtube(query: &str, limit: usize) -> Result<Vec<SearchCandi
     ];
 
     let (code, stdout, stderr) =
-        run_command_collect(&get_ytdlp_bin(), &args, Duration::from_secs(30)).await?;
+        run_command_collect(ytdlp_bin, &args, Duration::from_secs(30)).await?;
     if code != 0 && stdout.trim().is_empty() {
         return Err(if stderr.trim().is_empty() {
             "yt-dlp search failed".to_string()
@@ -353,7 +359,11 @@ pub async fn search_youtube(query: &str, limit: usize) -> Result<Vec<SearchCandi
     Ok(items)
 }
 
-pub async fn inspect_url(raw_url: &str, mode: InspectMode) -> Result<InspectResult, String> {
+pub async fn inspect_url(
+    ytdlp_bin: &str,
+    raw_url: &str,
+    mode: InspectMode,
+) -> Result<InspectResult, String> {
     let safe_url = assert_safe_remote_url(raw_url)?;
     let info = classify_youtube_url(&safe_url);
     let effective_mode = match mode {
@@ -391,7 +401,7 @@ pub async fn inspect_url(raw_url: &str, mode: InspectMode) -> Result<InspectResu
     };
 
     let (code, stdout, stderr) =
-        run_command_collect(&get_ytdlp_bin(), &args, Duration::from_secs(30)).await?;
+        run_command_collect(ytdlp_bin, &args, Duration::from_secs(30)).await?;
     if code != 0 && stdout.trim().is_empty() {
         return Err(if stderr.trim().is_empty() {
             "Unable to inspect URL".to_string()
@@ -509,17 +519,50 @@ pub struct YtdlpJobManager {
     cancel_senders: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     semaphore: Arc<Semaphore>,
     events_tx: broadcast::Sender<JobEvent>,
+    music_library_path: PathBuf,
+    ytdlp_bin: String,
+    ffmpeg_bin: String,
+    internal_navidrome_url: Option<String>,
+    scanner: Option<LibraryScanner>,
+    event_bus: Option<EventBus>,
 }
 
 impl YtdlpJobManager {
-    pub fn new() -> Self {
+    pub fn with_runtime(
+        music_library_path: PathBuf,
+        ytdlp_bin: String,
+        ffmpeg_bin: String,
+        internal_navidrome_url: Option<String>,
+        scanner: LibraryScanner,
+        event_bus: EventBus,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             cancel_senders: Arc::new(Mutex::new(HashMap::new())),
             semaphore: Arc::new(Semaphore::new(2)),
             events_tx,
+            music_library_path,
+            ytdlp_bin,
+            ffmpeg_bin,
+            internal_navidrome_url,
+            scanner: Some(scanner),
+            event_bus: Some(event_bus),
         }
+    }
+
+    pub async fn system_status(&self) -> YtdlpSystemStatus {
+        check_system_status_with(
+            &self.ytdlp_bin,
+            &self.ffmpeg_bin,
+            &self.music_library_path,
+            self.internal_navidrome_url.clone(),
+        )
+        .await
+    }
+
+    pub fn ytdlp_bin(&self) -> &str {
+        &self.ytdlp_bin
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
@@ -688,7 +731,7 @@ impl YtdlpJobManager {
         };
 
         let target_dir = match resolve_output_directory(
-            &get_music_library_path(),
+            &self.music_library_path,
             job_snapshot.options.organize_by_artist_album,
             &job_snapshot.artist,
             &job_snapshot.album,
@@ -722,7 +765,7 @@ impl YtdlpJobManager {
             .to_string_lossy()
             .into_owned();
 
-        let ffmpeg_bin = get_ffmpeg_bin();
+        let ffmpeg_bin = self.ffmpeg_bin.clone();
         let metadata = YtdlpMetadataOverrides {
             title: job_snapshot.title.clone(),
             artist: job_snapshot.artist.clone(),
@@ -744,7 +787,7 @@ impl YtdlpJobManager {
         })
         .await;
 
-        let mut cmd = build_hidden_command(&get_ytdlp_bin());
+        let mut cmd = build_hidden_command(&self.ytdlp_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -911,6 +954,25 @@ impl YtdlpJobManager {
 
         if let (Some(ref final_path), true) = (&detected_path, job_snapshot.options.write_synced_lyrics) {
             normalize_synced_lyrics_file(Path::new(final_path)).await;
+        }
+
+        if let (Some(ref final_path), true, Some(ref scanner)) = (
+            &detected_path,
+            job_snapshot.options.auto_scan,
+            &self.scanner,
+        ) {
+            if let Ok(indexed) = scanner.index_single_file(Path::new(final_path)).await {
+                if let Some(ref bus) = self.event_bus {
+                    bus.emit(ServerEvent::TrackImported {
+                        song_id: indexed.song_id,
+                        title: indexed.title,
+                        artist: indexed.artist,
+                        album: indexed.album,
+                        path: indexed.rel_path,
+                        timestamp: now_iso(),
+                    });
+                }
+            }
         }
 
         self.update_job(&job_id, |j| {

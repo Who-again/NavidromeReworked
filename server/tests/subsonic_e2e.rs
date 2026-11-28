@@ -1,0 +1,911 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use axum::routing::post;
+use axum::{Json, Router};
+use md5::{Digest, Md5};
+use navidrome_reworked_server::{build_app, AppConfig};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn md5_hex(input: &str) -> String {
+    let mut h = Md5::new();
+    h.update(input.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn subsonic_qs(user: &str, pass: &str, format: &str) -> Vec<(String, String)> {
+    let salt = "testsalt99";
+    let token = md5_hex(&format!("{pass}{salt}"));
+    vec![
+        ("u".into(), user.into()),
+        ("t".into(), token),
+        ("s".into(), salt.into()),
+        ("v".into(), "1.16.1".into()),
+        ("c".into(), "SymfoniumTest".into()),
+        ("f".into(), format.into()),
+    ]
+}
+
+fn create_test_png(path: &Path) {
+    let mut img = image::RgbImage::new(64, 64);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgb([(x * 4) as u8, (y * 4) as u8, 200]);
+    }
+    img.save(path).unwrap();
+}
+
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn generate_fixture_mp3(dest: &Path, cover: &Path, artist: &str, album: &str, title: &str, track: &str) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-i",
+        ])
+        .arg(cover)
+        .args([
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-c:v",
+            "png",
+            "-disposition:v",
+            "attached_pic",
+            "-id3v2_version",
+            "3",
+            "-metadata",
+            &format!("title={title}"),
+            "-metadata",
+            &format!("artist={artist}"),
+            "-metadata",
+            &format!("album_artist={artist}"),
+            "-metadata",
+            &format!("album={album}"),
+            "-metadata",
+            &format!("track={track}"),
+            "-metadata",
+            "date=2024",
+            "-metadata",
+            "genre=Electronic",
+            "-metadata",
+            "REPLAYGAIN_TRACK_GAIN=-3.50 dB",
+        ])
+        .arg(dest)
+        .status()
+        .expect("ffmpeg should run");
+    assert!(status.success(), "ffmpeg failed generating mp3 fixture");
+}
+
+fn generate_fixture_opus(dest: &Path, artist: &str, album: &str, title: &str, track: &str) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-metadata",
+            &format!("title={title}"),
+            "-metadata",
+            &format!("artist={artist}"),
+            "-metadata",
+            &format!("album_artist={artist}"),
+            "-metadata",
+            &format!("album={album}"),
+            "-metadata",
+            &format!("track={track}"),
+            "-metadata",
+            "date=2025",
+            "-metadata",
+            "genre=Synthwave",
+        ])
+        .arg(dest)
+        .status()
+        .expect("ffmpeg should run");
+    assert!(status.success(), "ffmpeg failed generating opus fixture");
+}
+
+#[tokio::test]
+async fn full_subsonic_opensubsonic_symfonium_and_plugins_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-rust-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("Daft Demo").join("Neon Horizons");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let cover_png = sandbox.path().join("cover_src.png");
+    create_test_png(&cover_png);
+
+    let track1 = album_dir.join("01 - Midnight Pulse.mp3");
+    let track2 = album_dir.join("02 - Starlight Drive.opus");
+    generate_fixture_mp3(
+        &track1,
+        &cover_png,
+        "Daft Demo",
+        "Neon Horizons",
+        "Midnight Pulse",
+        "1",
+    );
+    generate_fixture_opus(
+        &track2,
+        "Daft Demo",
+        "Neon Horizons",
+        "Starlight Drive",
+        "2",
+    );
+    std::fs::write(
+        album_dir.join("01 - Midnight Pulse.lrc"),
+        "[00:00.50]Neon lights awaken\n[00:01.20]Riding through the night\n",
+    )
+    .unwrap();
+
+    // Setup webhook plugin receiver before starting main app
+    let received_events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_clone = received_events.clone();
+    let hook_app = Router::new().route(
+        "/webhook",
+        post(move |Json(payload): Json<Value>| {
+            let store = received_clone.clone();
+            async move {
+                store.lock().await.push(payload);
+                Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    });
+
+    let plugins_dir = data_dir.join("plugins").join("e2e-webhook");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(
+        plugins_dir.join("plugin.json"),
+        json!({
+            "id": "e2e-webhook",
+            "name": "E2E Webhook",
+            "version": "1.0.0",
+            "events": ["track.scrobbled"],
+            "enabled": true,
+            "hook": {
+                "type": "webhook",
+                "url": format!("http://{hook_addr}/webhook"),
+                "timeoutMs": 3000
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cfg = AppConfig::for_test(data_dir.clone(), music_dir.clone()).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+
+    // Deterministic initial library scan
+    let scan_res = state.scanner.run_full_scan().await.unwrap();
+    assert_eq!(scan_res.count, 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Health & Auth bootstrap status
+    let health: Value = http
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["songs"], 2);
+
+    let auth_status: Value = http
+        .get(format!("{base}/api/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auth_status["initialized"], true);
+
+    // 2. Ping in JSON & XML + error code verification
+    let ping_json: Value = http
+        .get(format!("{base}/rest/ping.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ping_json["subsonic-response"]["status"], "ok");
+    assert_eq!(ping_json["subsonic-response"]["openSubsonic"], true);
+
+    let ping_xml = http
+        .get(format!("{base}/rest/ping"))
+        .query(&subsonic_qs("admin", "admin123", "xml"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ping_xml.contains(r#"xmlns="http://subsonic.org/restapi""#));
+    assert!(ping_xml.contains(r#"status="ok""#));
+
+    let bad_auth: Value = http
+        .get(format!("{base}/rest/ping.view"))
+        .query(&subsonic_qs("admin", "wrongpass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth["subsonic-response"]["status"], "failed");
+    assert_eq!(bad_auth["subsonic-response"]["error"]["code"], 40);
+
+    // 3. Symfonium POST formPost + License + Extensions + User
+    let ext_post: Value = http
+        .post(format!("{base}/rest/getOpenSubsonicExtensions"))
+        .form(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exts = ext_post["subsonic-response"]["openSubsonicExtensions"]
+        .as_array()
+        .unwrap();
+    assert!(exts.iter().any(|e| e["name"] == "formPost"));
+    assert!(exts.iter().any(|e| e["name"] == "songLyrics"));
+
+    let user_res: Value = http
+        .get(format!("{base}/rest/getUser.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_res["subsonic-response"]["user"]["adminRole"], true);
+
+    // 4. Empty search3 & XML genres serialization
+    let mut s3_params = subsonic_qs("admin", "admin123", "json");
+    s3_params.push(("query".into(), "\"\"".into()));
+    s3_params.push(("songCount".into(), "100".into()));
+    let s3: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&s3_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let songs = s3["subsonic-response"]["searchResult3"]["song"]
+        .as_array()
+        .unwrap();
+    assert_eq!(songs.len(), 2);
+    let mp3_song = songs
+        .iter()
+        .find(|s| s["title"] == "Midnight Pulse")
+        .unwrap()
+        .clone();
+    let mp3_id = mp3_song["id"].as_str().unwrap().to_string();
+    let album_id = mp3_song["albumId"].as_str().unwrap().to_string();
+    let artist_id = mp3_song["artistId"].as_str().unwrap().to_string();
+
+    let genres_xml = http
+        .get(format!("{base}/rest/getGenres.view"))
+        .query(&subsonic_qs("admin", "admin123", "xml"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(genres_xml.contains(">Electronic</genre>"));
+
+    // 5. Album, Artist, ArtistInfo2, MusicDirectory, AlbumList2 byYear & byGenre
+    let mut al_params = subsonic_qs("admin", "admin123", "json");
+    al_params.push(("id".into(), album_id.clone()));
+    let album_res: Value = http
+        .get(format!("{base}/rest/getAlbum.view"))
+        .query(&al_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(album_res["subsonic-response"]["album"]["songCount"], 2);
+
+    let mut ar_params = subsonic_qs("admin", "admin123", "json");
+    ar_params.push(("id".into(), artist_id.clone()));
+    let artist_res: Value = http
+        .get(format!("{base}/rest/getArtist.view"))
+        .query(&ar_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(artist_res["subsonic-response"]["artist"]["name"], "Daft Demo");
+
+    // 5b. Additional Symfonium & Web UI browse endpoints
+    let lic_res: Value = http
+        .get(format!("{base}/rest/getLicense.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lic_res["subsonic-response"]["license"]["valid"], true);
+
+    let mf_res: Value = http
+        .get(format!("{base}/rest/getMusicFolders.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mf_res["subsonic-response"]["musicFolders"]["musicFolder"][0]["id"], 1);
+
+    let scan_status: Value = http
+        .get(format!("{base}/rest/getScanStatus.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scan_status["subsonic-response"]["scanStatus"]["count"], 2);
+
+    let artists_res: Value = http
+        .get(format!("{base}/rest/getArtists.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(artists_res["subsonic-response"]["artists"]["index"][0]["name"], "D");
+
+    let mut by_year_params = subsonic_qs("admin", "admin123", "json");
+    by_year_params.push(("type".into(), "byYear".into()));
+    by_year_params.push(("fromYear".into(), "2020".into()));
+    by_year_params.push(("toYear".into(), "2026".into()));
+    let by_year_res: Value = http
+        .get(format!("{base}/rest/getAlbumList2.view"))
+        .query(&by_year_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_year_res["subsonic-response"]["albumList2"]["album"].as_array().unwrap().len(), 1);
+
+    let mut by_genre_params = subsonic_qs("admin", "admin123", "json");
+    by_genre_params.push(("type".into(), "byGenre".into()));
+    by_genre_params.push(("genre".into(), "Electronic".into()));
+    let by_genre_res: Value = http
+        .get(format!("{base}/rest/getAlbumList2.view"))
+        .query(&by_genre_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_genre_res["subsonic-response"]["albumList2"]["album"].as_array().unwrap().len(), 1);
+
+    let mut s2_params = subsonic_qs("admin", "admin123", "json");
+    s2_params.push(("query".into(), "Midnight".into()));
+    let s2_res: Value = http
+        .get(format!("{base}/rest/search2.view"))
+        .query(&s2_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s2_res["subsonic-response"]["searchResult2"]["song"].as_array().unwrap().len(), 1);
+
+    let mut dir_params = subsonic_qs("admin", "admin123", "json");
+    dir_params.push(("id".into(), "1".into()));
+    let dir_res: Value = http
+        .get(format!("{base}/rest/getMusicDirectory.view"))
+        .query(&dir_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dir_res["subsonic-response"]["directory"]["child"][0]["isDir"], true);
+
+    let mut random_params = subsonic_qs("admin", "admin123", "json");
+    random_params.push(("size".into(), "5".into()));
+    let rand_res: Value = http
+        .get(format!("{base}/rest/getRandomSongs.view"))
+        .query(&random_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rand_res["subsonic-response"]["randomSongs"]["song"].as_array().unwrap().len(), 2);
+
+    let mut top_params = subsonic_qs("admin", "admin123", "json");
+    top_params.push(("artist".into(), "Daft Demo".into()));
+    let top_res: Value = http
+        .get(format!("{base}/rest/getTopSongs.view"))
+        .query(&top_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(top_res["subsonic-response"]["topSongs"]["song"].as_array().unwrap().len(), 2);
+
+    let mut sim_params = subsonic_qs("admin", "admin123", "json");
+    sim_params.push(("id".into(), mp3_id.clone()));
+    let sim_res: Value = http
+        .get(format!("{base}/rest/getSimilarSongs2.view"))
+        .query(&sim_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!sim_res["subsonic-response"]["similarSongs2"]["song"].as_array().unwrap().is_empty());
+
+    // 6. Media: Range 206 stream, ffmpeg transcode, resized CoverArt + cache, synced lyrics
+    let mut stream_params = subsonic_qs("admin", "admin123", "json");
+    stream_params.push(("id".into(), mp3_id.clone()));
+    let partial = http
+        .get(format!("{base}/rest/stream.view"))
+        .query(&stream_params)
+        .header("Range", "bytes=0-255")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert!(partial
+        .headers()
+        .get("content-range")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("bytes 0-255/"));
+    assert_eq!(partial.bytes().await.unwrap().len(), 256);
+
+    let mut transcode_params = subsonic_qs("admin", "admin123", "json");
+    transcode_params.push(("id".into(), mp3_id.clone()));
+    transcode_params.push(("format".into(), "opus".into()));
+    transcode_params.push(("maxBitRate".into(), "64".into()));
+    transcode_params.push(("timeOffset".into(), "1".into()));
+    let tc_res = http
+        .get(format!("{base}/rest/stream.view"))
+        .query(&transcode_params)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tc_res.status(), reqwest::StatusCode::OK);
+    assert!(!tc_res.bytes().await.unwrap().is_empty());
+
+    let mut art_params = subsonic_qs("admin", "admin123", "json");
+    art_params.push(("id".into(), album_id.clone()));
+    art_params.push(("size".into(), "128".into()));
+    let art_res = http
+        .get(format!("{base}/rest/getCoverArt.view"))
+        .query(&art_params)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(art_res.headers().get("content-type").unwrap(), "image/jpeg");
+    let art_bytes = art_res.bytes().await.unwrap();
+    assert!(!art_bytes.is_empty());
+    let cover_cache_count = std::fs::read_dir(data_dir.join("cache").join("covers"))
+        .unwrap()
+        .count();
+    assert_eq!(cover_cache_count, 1);
+
+    let mut lyr_params = subsonic_qs("admin", "admin123", "json");
+    lyr_params.push(("id".into(), mp3_id.clone()));
+    let lyr_res: Value = http
+        .get(format!("{base}/rest/getLyricsBySongId.view"))
+        .query(&lyr_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sl = &lyr_res["subsonic-response"]["lyricsList"]["structuredLyrics"][0];
+    assert_eq!(sl["synced"], true);
+    assert_eq!(sl["line"][0]["start"], 500);
+    assert_eq!(sl["line"][0]["value"], "Neon lights awaken");
+
+    // 7. Stars, ratings, playlists, play queue, shares
+    let mut star_params = subsonic_qs("admin", "admin123", "json");
+    star_params.push(("id".into(), mp3_id.clone()));
+    http.get(format!("{base}/rest/star.view"))
+        .query(&star_params)
+        .send()
+        .await
+        .unwrap();
+
+    let starred: Value = http
+        .get(format!("{base}/rest/getStarred2.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred["subsonic-response"]["starred2"]["song"].as_array().unwrap().len(), 1);
+
+    let mut share_params = subsonic_qs("admin", "admin123", "json");
+    share_params.push(("id".into(), mp3_id.clone()));
+    share_params.push(("description".into(), "E2E Mix".into()));
+    let created_share: Value = http
+        .get(format!("{base}/rest/createShare.view"))
+        .query(&share_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_id = created_share["subsonic-response"]["shares"]["share"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let share_html = http
+        .get(format!("{base}/share/{share_id}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(share_html.contains("Midnight Pulse"));
+
+    let share_stream = http
+        .get(format!("{base}/share/{share_id}/stream/{mp3_id}"))
+        .header("Range", "bytes=0-127")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_stream.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(share_stream.bytes().await.unwrap().len(), 128);
+
+    // 7b. Download attachment, setRating, PlayQueue, Playlists CRUD, Radio CRUD, Legacy Lyrics
+    let dl_res = http
+        .get(format!("{base}/rest/download.view"))
+        .query(&stream_params)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_res.status(), reqwest::StatusCode::OK);
+    assert!(dl_res
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("attachment"));
+
+    let mut rate_params = subsonic_qs("admin", "admin123", "json");
+    rate_params.push(("id".into(), mp3_id.clone()));
+    rate_params.push(("rating".into(), "5".into()));
+    http.get(format!("{base}/rest/setRating.view")).query(&rate_params).send().await.unwrap();
+
+    let mut pq_params = subsonic_qs("admin", "admin123", "json");
+    pq_params.push(("id".into(), mp3_id.clone()));
+    pq_params.push(("current".into(), mp3_id.clone()));
+    pq_params.push(("position".into(), "1200".into()));
+    http.get(format!("{base}/rest/savePlayQueue.view")).query(&pq_params).send().await.unwrap();
+    let pq_res: Value = http
+        .get(format!("{base}/rest/getPlayQueue.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pq_res["subsonic-response"]["playQueue"]["current"], mp3_id);
+    assert_eq!(pq_res["subsonic-response"]["playQueue"]["position"], 1200);
+
+    let mut cp_params = subsonic_qs("admin", "admin123", "json");
+    cp_params.push(("name".into(), "Workout Mix".into()));
+    cp_params.push(("songId".into(), mp3_id.clone()));
+    let cp_res: Value = http
+        .get(format!("{base}/rest/createPlaylist.view"))
+        .query(&cp_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_id = cp_res["subsonic-response"]["playlist"]["id"].as_str().unwrap().to_string();
+    assert_eq!(cp_res["subsonic-response"]["playlist"]["songCount"], 1);
+
+    let mut dp_params = subsonic_qs("admin", "admin123", "json");
+    dp_params.push(("id".into(), pl_id));
+    http.get(format!("{base}/rest/deletePlaylist.view")).query(&dp_params).send().await.unwrap();
+
+    let mut radio_params = subsonic_qs("admin", "admin123", "json");
+    radio_params.push(("name".into(), "Nightwave FM".into()));
+    radio_params.push(("streamUrl".into(), "https://example.com/stream.mp3".into()));
+    http.get(format!("{base}/rest/createInternetRadioStation.view")).query(&radio_params).send().await.unwrap();
+    let radios_res: Value = http
+        .get(format!("{base}/rest/getInternetRadioStations.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(radios_res["subsonic-response"]["internetRadioStations"]["internetRadioStation"].as_array().unwrap().len(), 1);
+
+    let mut leg_lyr_params = subsonic_qs("admin", "admin123", "json");
+    leg_lyr_params.push(("artist".into(), "Daft Demo".into()));
+    leg_lyr_params.push(("title".into(), "Midnight Pulse".into()));
+    let leg_lyr: Value = http
+        .get(format!("{base}/rest/getLyrics.view"))
+        .query(&leg_lyr_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(leg_lyr["subsonic-response"]["lyrics"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("Neon lights awaken"));
+
+    // Now Playing before scrobble
+    let mut np_params = subsonic_qs("admin", "admin123", "json");
+    np_params.push(("id".into(), mp3_id.clone()));
+    np_params.push(("submission".into(), "false".into()));
+    http.get(format!("{base}/rest/scrobble.view")).query(&np_params).send().await.unwrap();
+    let np_res: Value = http
+        .get(format!("{base}/rest/getNowPlaying.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(np_res["subsonic-response"]["nowPlaying"]["entry"].as_array().unwrap().len(), 1);
+
+    // 8. Scrobble triggers Webhook Plugin
+    let mut scr_params = subsonic_qs("admin", "admin123", "json");
+    scr_params.push(("id".into(), mp3_id.clone()));
+    scr_params.push(("submission".into(), "true".into()));
+    http.get(format!("{base}/rest/scrobble.view"))
+        .query(&scr_params)
+        .send()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    {
+        let evs = received_events.lock().await;
+        assert!(!evs.is_empty(), "Webhook plugin did not receive track.scrobbled");
+        assert_eq!(evs[0]["type"], "track.scrobbled");
+        assert_eq!(evs[0]["song_id"], mp3_id);
+    }
+
+    // 9. Instant single-file zero-scan indexing
+    let instant_file = album_dir.join("03 - Instant Track.opus");
+    generate_fixture_opus(
+        &instant_file,
+        "Daft Demo",
+        "Neon Horizons",
+        "Instant Track",
+        "3",
+    );
+    let indexed = state.scanner.index_single_file(&instant_file).await.unwrap();
+    let mut song_params = subsonic_qs("admin", "admin123", "json");
+    song_params.push(("id".into(), indexed.song_id.clone()));
+    let song_res: Value = http
+        .get(format!("{base}/rest/getSong.view"))
+        .query(&song_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(song_res["subsonic-response"]["song"]["title"], "Instant Track");
+
+    // 10. Companion /api/ytdlp + /api/plugins + /api/admin/users auth against local SQLite
+    let salt = "hdrsalt";
+    let tok = md5_hex(&format!("admin123{salt}"));
+    let ytdlp_status: Value = http
+        .get(format!("{base}/api/ytdlp/status"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ytdlp_status["ffmpegAvailable"].as_bool().unwrap());
+
+    let created_user = http
+        .post(format!("{base}/api/admin/users"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .json(&json!({ "username": "guest", "password": "guestpass", "isAdmin": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_user.status(), reqwest::StatusCode::CREATED);
+    let created_json: Value = created_user.json().await.unwrap();
+    let guest_id = created_json["user"]["id"].as_str().unwrap().to_string();
+
+    let guest_ping: Value = http
+        .get(format!("{base}/rest/ping.view"))
+        .query(&subsonic_qs("guest", "guestpass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guest_ping["subsonic-response"]["status"], "ok");
+
+    // Non-admin RBAC forbidden on admin routes
+    let guest_tok = md5_hex(&format!("guestpass{salt}"));
+    let forbidden_res = http
+        .get(format!("{base}/api/admin/users"))
+        .header("x-subsonic-user", "guest")
+        .header("x-subsonic-token", &guest_tok)
+        .header("x-subsonic-salt", salt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Plugin list + toggle builtin.ytdlp -> 503 then 200
+    let plugins_res: Value = http
+        .get(format!("{base}/api/plugins"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plist = plugins_res["plugins"].as_array().unwrap();
+    assert!(plist.iter().any(|p| p["id"] == "builtin.ytdlp" && p["enabled"] == true));
+    assert!(plist.iter().any(|p| p["id"] == "e2e-webhook" && p["enabled"] == true));
+
+    let disable_res = http
+        .post(format!("{base}/api/plugins/builtin.ytdlp/toggle"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_res.status(), reqwest::StatusCode::OK);
+
+    let ytdlp_disabled = http
+        .get(format!("{base}/api/ytdlp/status"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ytdlp_disabled.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    let enable_res = http
+        .post(format!("{base}/api/plugins/builtin.ytdlp/toggle"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable_res.status(), reqwest::StatusCode::OK);
+
+    let del_user = http
+        .delete(format!("{base}/api/admin/users/{guest_id}"))
+        .header("x-subsonic-user", "admin")
+        .header("x-subsonic-token", &tok)
+        .header("x-subsonic-salt", salt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_user.status(), reqwest::StatusCode::OK);
+}
