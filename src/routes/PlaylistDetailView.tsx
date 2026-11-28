@@ -1,0 +1,124 @@
+import { useEffect, useState } from 'react';
+import { useNavigate, useParams } from '@tanstack/react-router';
+import { Check, Pencil, Play, Shuffle, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { formatDuration } from '@/lib/utils';
+import {
+  useDeletePlaylistMutation,
+  usePlaylistQuery,
+  useUpdatePlaylistMutation,
+} from '@/lib/subsonic/queries';
+import { usePlayerStore } from '@/stores/playerStore';
+import { Artwork } from '@/components/shared/Artwork';
+import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
+
+export function PlaylistDetailView() {
+  const { playlistId } = useParams({ strict: false }) as { playlistId: string };
+  const navigate = useNavigate();
+  const { data: playlist, isLoading } = usePlaylistQuery(playlistId);
+  const updatePlaylist = useUpdatePlaylistMutation();
+  const deletePlaylist = useDeletePlaylistMutation();
+  const playTracks = usePlayerStore((s) => s.playTracks);
+
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState('');
+  const [comment, setComment] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
+
+  useEffect(() => {
+    if (playlist) {
+      setName(playlist.name);
+      setComment(playlist.comment ?? '');
+      setIsPublic(Boolean(playlist.public));
+    }
+  }, [playlist]);
+
+  if (isLoading) return <div className="text-xs text-muted-foreground">Loading playlist...</div>;
+  if (!playlist) return <div className="text-xs text-muted-foreground">Playlist not found.</div>;
+
+  const songs = playlist.entry ?? [];
+
+  const handleSaveMeta = async () => {
+    await updatePlaylist.mutateAsync({
+      playlistId: playlist.id,
+      name: name.trim() || playlist.name,
+      comment,
+      public: isPublic,
+    });
+    setEditing(false);
+    toast.success('Playlist updated');
+  };
+
+  const handleDelete = async () => {
+    await deletePlaylist.mutateAsync(playlist.id);
+    navigate({ to: '/playlists' });
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-5 rounded-xl border border-border bg-card/60 p-6 sm:flex-row sm:items-end">
+        <Artwork coverArtId={playlist.coverArt} alt={playlist.name} size={400} className="h-40 w-40 shrink-0" />
+        <div className="min-w-0 flex-1 space-y-3">
+          {editing ? (
+            <div className="space-y-2.5 max-w-md">
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Playlist name" />
+              <Input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Description" />
+              <div className="flex items-center gap-2">
+                <Switch checked={isPublic} onCheckedChange={setIsPublic} id="pl-public" />
+                <Label htmlFor="pl-public">Public playlist</Label>
+              </div>
+              <Button size="sm" onClick={handleSaveMeta}>
+                <Check className="h-3.5 w-3.5" /> Save Changes
+              </Button>
+            </div>
+          ) : (
+            <>
+              <div>
+                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                  {playlist.public ? 'Public Playlist' : 'Private Playlist'}
+                </p>
+                <h1 className="text-2xl font-semibold tracking-tight">{playlist.name}</h1>
+                {playlist.comment && <p className="mt-1 text-xs text-muted-foreground">{playlist.comment}</p>}
+                <p className="mt-1 font-mono text-xs text-zinc-400">
+                  {playlist.songCount} tracks · {formatDuration(playlist.duration)}
+                </p>
+              </div>
+            </>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" onClick={() => playTracks(songs, 0)} disabled={songs.length === 0}>
+              <Play className="h-3.5 w-3.5 fill-current" /> Play
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={songs.length === 0}
+              onClick={() => playTracks(songs.slice().sort(() => Math.random() - 0.5), 0)}
+            >
+              <Shuffle className="h-3.5 w-3.5" /> Shuffle
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}>
+              <Pencil className="h-3.5 w-3.5" /> Edit
+            </Button>
+            <Button size="sm" variant="ghost" className="text-red-400 hover:text-red-300" onClick={handleDelete}>
+              <Trash2 className="h-3.5 w-3.5" /> Delete
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      <VirtualizedSongTable
+        songs={songs}
+        maxHeight="calc(100vh - 340px)"
+        onRemoveAtIndex={(idx) =>
+          updatePlaylist.mutate({ playlistId: playlist.id, songIndexToRemove: [idx] })
+        }
+      />
+    </div>
+  );
+}

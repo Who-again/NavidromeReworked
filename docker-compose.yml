@@ -1,0 +1,33 @@
+services:
+  navidrome:
+    image: deluan/navidrome:latest
+    container_name: navidrome
+    restart: unless-stopped
+    ports:
+      - "4533:4533"
+    environment:
+      ND_SCANSCHEDULE: 1h
+      ND_LOGLEVEL: info
+      ND_SESSIONTIMEOUT: 24h
+    volumes:
+      - ./data:/data
+      - ./music:/music
+
+  navidrome-reworked:
+    build: .
+    container_name: navidrome-reworked
+    restart: unless-stopped
+    depends_on:
+      - navidrome
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: 3000
+      MUSIC_LIBRARY_PATH: /music
+      # Bypasses Cloudflare hairpin NAT / WAF when verifying Subsonic credentials
+      NAVIDROME_INTERNAL_URL: http://navidrome:4533
+      YTDLP_PATH: yt-dlp
+      FFMPEG_PATH: ffmpeg
+    volumes:
+      # Shared music volume with Navidrome so yt-dlp imports are indexed automatically
+      - ./music:/music

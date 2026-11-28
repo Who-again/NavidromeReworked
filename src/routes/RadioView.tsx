@@ -1,0 +1,143 @@
+import { useState } from 'react';
+import { ExternalLink, Play, Plus, Radio, Trash2 } from 'lucide-react';
+import { useRadioMutations, useRadioStationsQuery } from '@/lib/subsonic/queries';
+import { usePlayerStore } from '@/stores/playerStore';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+
+export function RadioView() {
+  const { data: stations = [], isLoading } = useRadioStationsQuery();
+  const { create, remove } = useRadioMutations();
+  const { radioStation, playRadio } = usePlayerStore();
+
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [streamUrl, setStreamUrl] = useState('');
+  const [homepageUrl, setHomepageUrl] = useState('');
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !streamUrl.trim()) return;
+    await create.mutateAsync({
+      name: name.trim(),
+      streamUrl: streamUrl.trim(),
+      homepageUrl: homepageUrl.trim() || undefined,
+    });
+    setName('');
+    setStreamUrl('');
+    setHomepageUrl('');
+    setOpen(false);
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Internet Radio</h1>
+          <p className="text-xs text-muted-foreground">Manage and stream live radio URLs saved on Navidrome</p>
+        </div>
+        <Button size="sm" onClick={() => setOpen(true)}>
+          <Plus className="h-3.5 w-3.5" /> Add Station
+        </Button>
+      </div>
+
+      {isLoading ? (
+        <div className="text-xs text-muted-foreground">Loading stations...</div>
+      ) : stations.length === 0 ? (
+        <div className="flex h-48 flex-col items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
+          <Radio className="mb-2 h-6 w-6 opacity-40" />
+          No internet radio stations configured
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {stations.map((st) => {
+            const active = radioStation?.id === st.id;
+            return (
+              <Card key={st.id} className={active ? 'border-zinc-500' : undefined}>
+                <CardHeader className="pb-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <CardTitle className="truncate text-sm">{st.name}</CardTitle>
+                      <CardDescription className="mt-1 truncate font-mono text-[11px]">
+                        {st.streamUrl}
+                      </CardDescription>
+                    </div>
+                    <Button
+                      size="icon"
+                      variant={active ? 'default' : 'secondary'}
+                      className="h-8 w-8 shrink-0 rounded-full"
+                      onClick={() => playRadio(st)}
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                    </Button>
+                  </div>
+                </CardHeader>
+                <CardContent className="flex items-center justify-between pt-0">
+                  {st.homePageUrl ? (
+                    <a
+                      href={st.homePageUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-zinc-100"
+                    >
+                      Website <ExternalLink className="h-3 w-3" />
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-zinc-600">Live Stream</span>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-zinc-500 hover:text-red-400"
+                    onClick={() => remove.mutate(st.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Add Radio Station</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleAdd} className="space-y-3">
+            <div className="space-y-1">
+              <Label>Station Name</Label>
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="SomaFM Groove Salad" required />
+            </div>
+            <div className="space-y-1">
+              <Label>Stream URL</Label>
+              <Input value={streamUrl} onChange={(e) => setStreamUrl(e.target.value)} placeholder="https://ice1.somafm.com/groovesalad-128-mp3" required />
+            </div>
+            <div className="space-y-1">
+              <Label>Homepage URL (optional)</Label>
+              <Input value={homepageUrl} onChange={(e) => setHomepageUrl(e.target.value)} placeholder="https://somafm.com" />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={create.isPending}>
+                Save Station
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

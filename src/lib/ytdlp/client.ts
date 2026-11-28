@@ -1,0 +1,208 @@
+import { getSubsonicAuthHeaders } from '@/stores/authStore';
+
+export type YtdlpAudioFormat = 'opus' | 'mp3' | 'm4a' | 'flac' | 'best';
+
+export interface YtdlpPresetOptions {
+  audioFormat: YtdlpAudioFormat;
+  embedMetadata: boolean;
+  embedThumbnail: boolean;
+  squareCropThumbnail: boolean;
+  writeSyncedLyrics: boolean;
+  sponsorBlock: boolean;
+  organizeByArtistAlbum: boolean;
+  autoScan: boolean;
+}
+
+export interface YtdlpSearchCandidate {
+  id: string;
+  url: string;
+  rawTitle: string;
+  uploader?: string;
+  duration?: number;
+  thumbnail?: string;
+  artist: string;
+  album: string;
+  title: string;
+}
+
+export interface YtdlpInspectResult {
+  isPlaylist: boolean;
+  playlistTitle?: string;
+  items: YtdlpSearchCandidate[];
+}
+
+export type YtdlpJobStatus = 'queued' | 'downloading' | 'processing' | 'completed' | 'failed' | 'cancelled';
+
+export interface YtdlpDownloadJob {
+  id: string;
+  url: string;
+  artist: string;
+  album: string;
+  title: string;
+  customSubfolder?: string;
+  thumbnail?: string;
+  options: YtdlpPresetOptions;
+  status: YtdlpJobStatus;
+  stage: string;
+  percent: number;
+  speed?: string;
+  eta?: string;
+  outputPath?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface YtdlpSystemStatus {
+  ytdlpAvailable: boolean;
+  ytdlpVersion: string | null;
+  ffmpegAvailable: boolean;
+  ffmpegVersion: string | null;
+  musicLibraryPath: string;
+  musicLibraryWritable: boolean;
+  internalNavidromeUrl: string | null;
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...getSubsonicAuthHeaders(),
+      ...(init.headers ?? {}),
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export function fetchYtdlpStatus(): Promise<YtdlpSystemStatus> {
+  return apiFetch('/api/ytdlp/status');
+}
+
+export function searchYtdlp(query: string, limit = 10): Promise<{ items: YtdlpSearchCandidate[] }> {
+  return apiFetch('/api/ytdlp/search', {
+    method: 'POST',
+    body: JSON.stringify({ query, limit }),
+  });
+}
+
+export function inspectYtdlpUrl(url: string): Promise<YtdlpInspectResult> {
+  return apiFetch('/api/ytdlp/inspect', {
+    method: 'POST',
+    body: JSON.stringify({ url }),
+  });
+}
+
+export function fetchYtdlpJobs(): Promise<{ jobs: YtdlpDownloadJob[] }> {
+  return apiFetch('/api/ytdlp/jobs');
+}
+
+export function enqueueYtdlpDownload(payload: {
+  url: string;
+  artist: string;
+  album: string;
+  title: string;
+  customSubfolder?: string;
+  thumbnail?: string;
+  options: YtdlpPresetOptions;
+}): Promise<{ job: YtdlpDownloadJob }> {
+  return apiFetch('/api/ytdlp/download', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function cancelYtdlpJob(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/ytdlp/jobs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/**
+ * Uses fetch() streaming instead of EventSource so Subsonic auth headers
+ * stay in HTTP headers rather than Caddy/Cloudflare URL query logs.
+ */
+export function subscribeYtdlpEvents(handlers: {
+  onSnapshot: (jobs: YtdlpDownloadJob[]) => void;
+  onJobUpdate: (job: YtdlpDownloadJob) => void;
+  onConnectionChange?: (connected: boolean) => void;
+}): () => void {
+  let stopped = false;
+  let activeController: AbortController | null = null;
+  let backoffMs = 2000;
+
+  const connect = async () => {
+    while (!stopped) {
+      activeController = new AbortController();
+      try {
+        const res = await fetch('/api/ytdlp/events', {
+          headers: getSubsonicAuthHeaders(),
+          signal: activeController.signal,
+        });
+
+        if (res.status === 401) {
+          handlers.onConnectionChange?.(false);
+          break;
+        }
+
+        if (!res.ok || !res.body) {
+          throw new Error(`SSE HTTP ${res.status}`);
+        }
+
+        backoffMs = 2000;
+        handlers.onConnectionChange?.(true);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!stopped) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop() ?? '';
+
+          for (const block of blocks) {
+            if (!block.trim() || block.startsWith(':')) continue;
+            let eventType = 'message';
+            const dataLines: string[] = [];
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length === 0) continue;
+            const jsonText = dataLines.join('\n');
+            if (eventType === 'snapshot') {
+              const parsed = JSON.parse(jsonText) as { jobs: YtdlpDownloadJob[] };
+              handlers.onSnapshot(parsed.jobs);
+            } else if (eventType === 'job') {
+              const parsed = JSON.parse(jsonText) as YtdlpDownloadJob;
+              handlers.onJobUpdate(parsed);
+            }
+          }
+        }
+      } catch {
+        handlers.onConnectionChange?.(false);
+        if (stopped) break;
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 30_000);
+      }
+    }
+  };
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    activeController?.abort();
+  };
+}

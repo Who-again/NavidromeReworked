@@ -1,0 +1,51 @@
+# Caddy + Cloudflare Reverse Proxy Examples for NavidromeReworked
+# Requires Caddy built with the Cloudflare DNS module (caddy-dns/cloudflare)
+# if using TLS DNS-01 challenges, or standard HTTP->Cloudflare Origin certs.
+
+# ==============================================================================
+# Option A: Unified Single Domain (Recommended)
+# Proxies /rest/* to Navidrome and everything else to NavidromeReworked.
+# Eliminates cross-origin requests and Mixed Content issues completely.
+# ==============================================================================
+music.yourdomain.com {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
+
+    # Subsonic + OpenSubsonic API -> Navidrome
+    handle /rest/* {
+        reverse_proxy navidrome:4533
+    }
+
+    # Live SSE progress stream for yt-dlp (disable proxy buffering)
+    handle /api/ytdlp/events {
+        reverse_proxy navidrome-reworked:3000 {
+            flush_interval -1
+        }
+    }
+
+    # NavidromeReworked SPA + companion yt-dlp API
+    handle {
+        reverse_proxy navidrome-reworked:3000
+    }
+}
+
+# ==============================================================================
+# Option B: Dedicated Subdomain
+# Use this if Navidrome already lives on navidrome.yourdomain.com
+# ==============================================================================
+# player.yourdomain.com {
+#     tls {
+#         dns cloudflare {env.CF_API_TOKEN}
+#     }
+#
+#     handle /api/ytdlp/events {
+#         reverse_proxy 127.0.0.1:3000 {
+#             flush_interval -1
+#         }
+#     }
+#
+#     handle {
+#         reverse_proxy 127.0.0.1:3000
+#     }
+# }

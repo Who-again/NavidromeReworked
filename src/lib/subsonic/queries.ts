@@ -1,0 +1,389 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import { useAuthStore } from '@/stores/authStore';
+import { usePlayerStore } from '@/stores/playerStore';
+import type { AlbumListType } from './types';
+
+function useSubsonicClient() {
+  const session = useAuthStore((s) => s.getActiveSession());
+  const client = useAuthStore((s) => s.getClient());
+  return { session, client };
+}
+
+export function useMusicFoldersQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['musicFolders', session?.id],
+    queryFn: () => client!.getMusicFolders(),
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 10,
+  });
+}
+
+export function useExtensionsQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['extensions', session?.id],
+    queryFn: () => client!.getOpenSubsonicExtensions(),
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 10,
+  });
+}
+
+export function useScanStatusQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['scanStatus', session?.id],
+    queryFn: () => client!.getScanStatus(),
+    enabled: Boolean(client),
+    refetchInterval: (query) => (query.state.data?.scanning ? 2500 : false),
+  });
+}
+
+export function useStartScanMutation() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => client!.startScan(),
+    onSuccess: () => {
+      toast.success('Navidrome library scan started');
+      qc.invalidateQueries({ queryKey: ['scanStatus'] });
+      setTimeout(() => {
+        qc.invalidateQueries({ queryKey: ['albums'] });
+        qc.invalidateQueries({ queryKey: ['artists'] });
+        qc.invalidateQueries({ queryKey: ['songs'] });
+      }, 3500);
+    },
+    onError: (err: Error) => toast.error(`Scan failed: ${err.message}`),
+  });
+}
+
+export function useAlbumsQuery(params: {
+  type: AlbumListType;
+  size?: number;
+  offset?: number;
+  fromYear?: number;
+  toYear?: number;
+  genre?: string;
+}) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['albums', session?.id, session?.musicFolderId, params],
+    queryFn: () => client!.getAlbumList2(params),
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useAlbumQuery(albumId?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['album', session?.id, albumId],
+    queryFn: () => client!.getAlbum(albumId!),
+    enabled: Boolean(client && albumId),
+  });
+}
+
+export function useArtistsQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['artists', session?.id, session?.musicFolderId],
+    queryFn: () => client!.getArtists(),
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 5,
+  });
+}
+
+export function useArtistQuery(artistId?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['artist', session?.id, artistId],
+    queryFn: () => client!.getArtist(artistId!),
+    enabled: Boolean(client && artistId),
+  });
+}
+
+export function useArtistInfoQuery(artistId?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['artistInfo', session?.id, artistId],
+    queryFn: () => client!.getArtistInfo2(artistId!),
+    enabled: Boolean(client && artistId),
+    staleTime: 1000 * 60 * 10,
+  });
+}
+
+export function useTopSongsQuery(artistName?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['topSongs', session?.id, artistName],
+    queryFn: () => client!.getTopSongs(artistName!, 15),
+    enabled: Boolean(client && artistName),
+  });
+}
+
+export function useGenresQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['genres', session?.id],
+    queryFn: () => client!.getGenres(),
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 5,
+  });
+}
+
+export function useSongsQuery(genre?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['songs', session?.id, session?.musicFolderId, genre ?? 'all'],
+    queryFn: async () => {
+      if (genre) {
+        return client!.getSongsByGenre(genre, 500, 0);
+      }
+      const res = await client!.search3('', { songCount: 1000, albumCount: 0, artistCount: 0 });
+      if (res.song && res.song.length > 0) return res.song;
+      return client!.getRandomSongs({ size: 200 });
+    },
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useSearchQuery(query: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['search3', session?.id, session?.musicFolderId, query],
+    queryFn: () => client!.search3(query, { artistCount: 8, albumCount: 12, songCount: 25 }),
+    enabled: Boolean(client && query.trim().length > 0),
+    staleTime: 1000 * 30,
+  });
+}
+
+export function usePlaylistsQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['playlists', session?.id],
+    queryFn: () => client!.getPlaylists(),
+    enabled: Boolean(client),
+  });
+}
+
+export function usePlaylistQuery(playlistId?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['playlist', session?.id, playlistId],
+    queryFn: () => client!.getPlaylist(playlistId!),
+    enabled: Boolean(client && playlistId),
+  });
+}
+
+export function useStarredQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['starred', session?.id, session?.musicFolderId],
+    queryFn: () => client!.getStarred2(),
+    enabled: Boolean(client),
+  });
+}
+
+export function useLyricsQuery(songId?: string, artist?: string, title?: string) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['lyrics', session?.id, songId],
+    queryFn: () => client!.getLyricsBySongId(songId!, artist, title),
+    enabled: Boolean(client && songId),
+    staleTime: 1000 * 60 * 30,
+  });
+}
+
+export function useRadioStationsQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['radioStations', session?.id],
+    queryFn: () => client!.getInternetRadioStations(),
+    enabled: Boolean(client),
+  });
+}
+
+export function useSharesQuery() {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['shares', session?.id],
+    queryFn: () => client!.getShares(),
+    enabled: Boolean(client),
+  });
+}
+
+export function useToggleStarMutation() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    onMutate: (opts: {
+      id?: string;
+      albumId?: string;
+      artistId?: string;
+      currentlyStarred: boolean;
+    }) => {
+      const prevStarred = opts.id ? usePlayerStore.getState().currentTrack?.starred : undefined;
+      if (opts.id) {
+        usePlayerStore.getState().patchTrackMetadata(opts.id, {
+          starred: opts.currentlyStarred ? undefined : new Date().toISOString(),
+        });
+      }
+      return { prevStarred };
+    },
+    mutationFn: async (opts: {
+      id?: string;
+      albumId?: string;
+      artistId?: string;
+      currentlyStarred: boolean;
+    }) => {
+      if (opts.currentlyStarred) {
+        await client!.unstar({ id: opts.id, albumId: opts.albumId, artistId: opts.artistId });
+      } else {
+        await client!.star({ id: opts.id, albumId: opts.albumId, artistId: opts.artistId });
+      }
+      return !opts.currentlyStarred;
+    },
+    onSuccess: (isNowStarred) => {
+      toast.success(isNowStarred ? 'Added to Favorites' : 'Removed from Favorites');
+      qc.invalidateQueries({ queryKey: ['starred'] });
+      qc.invalidateQueries({ queryKey: ['album'] });
+      qc.invalidateQueries({ queryKey: ['albums'] });
+      qc.invalidateQueries({ queryKey: ['songs'] });
+      qc.invalidateQueries({ queryKey: ['playlist'] });
+    },
+    onError: (err: Error, vars, ctx) => {
+      if (vars.id) {
+        usePlayerStore.getState().patchTrackMetadata(vars.id, { starred: ctx?.prevStarred });
+      }
+      toast.error(err.message);
+    },
+  });
+}
+
+export function useSetRatingMutation() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    onMutate: (vars: { id: string; rating: number }) => {
+      const store = usePlayerStore.getState();
+      const prevRating =
+        store.currentTrack?.id === vars.id
+          ? store.currentTrack.userRating
+          : store.queue.find((t) => t.id === vars.id)?.userRating;
+      store.patchTrackMetadata(vars.id, { userRating: vars.rating });
+      return { prevRating };
+    },
+    mutationFn: ({ id, rating }: { id: string; rating: number }) => client!.setRating(id, rating),
+    onSuccess: (_data, vars) => {
+      toast.success(vars.rating > 0 ? `Rated ${vars.rating}★` : 'Rating cleared');
+      qc.invalidateQueries({ queryKey: ['album'] });
+      qc.invalidateQueries({ queryKey: ['songs'] });
+      qc.invalidateQueries({ queryKey: ['playlist'] });
+    },
+    onError: (err: Error, vars, ctx) => {
+      usePlayerStore.getState().patchTrackMetadata(vars.id, { userRating: ctx?.prevRating });
+      toast.error(err.message);
+    },
+  });
+}
+
+export function useCreatePlaylistMutation() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ name, songIds }: { name: string; songIds?: string[] }) =>
+      client!.createPlaylist(name, songIds),
+    onSuccess: (_data, vars) => {
+      toast.success(`Created playlist "${vars.name}"`);
+      qc.invalidateQueries({ queryKey: ['playlists'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+}
+
+export function useUpdatePlaylistMutation() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: Parameters<NonNullable<typeof client>['updatePlaylist']>[0]) =>
+      client!.updatePlaylist(params),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ['playlists'] });
+      qc.invalidateQueries({ queryKey: ['playlist'] });
+      if (vars.songIdToAdd?.length) {
+        toast.success('Added to playlist');
+      }
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+}
+
+export function useDeletePlaylistMutation() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => client!.deletePlaylist(id),
+    onSuccess: () => {
+      toast.success('Playlist deleted');
+      qc.invalidateQueries({ queryKey: ['playlists'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+}
+
+export function useRadioMutations() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  const create = useMutation({
+    mutationFn: (params: { name: string; streamUrl: string; homepageUrl?: string }) =>
+      client!.createInternetRadioStation(params),
+    onSuccess: () => {
+      toast.success('Radio station added');
+      qc.invalidateQueries({ queryKey: ['radioStations'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const update = useMutation({
+    mutationFn: (params: { id: string; name: string; streamUrl: string; homepageUrl?: string }) =>
+      client!.updateInternetRadioStation(params),
+    onSuccess: () => {
+      toast.success('Radio station updated');
+      qc.invalidateQueries({ queryKey: ['radioStations'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => client!.deleteInternetRadioStation(id),
+    onSuccess: () => {
+      toast.success('Radio station deleted');
+      qc.invalidateQueries({ queryKey: ['radioStations'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  return { create, update, remove };
+}
+
+export function useShareMutations() {
+  const { client } = useSubsonicClient();
+  const qc = useQueryClient();
+  const create = useMutation({
+    mutationFn: ({ ids, description, expires }: { ids: string[]; description?: string; expires?: number }) =>
+      client!.createShare(ids, description, expires),
+    onSuccess: () => {
+      toast.success('Share link created');
+      qc.invalidateQueries({ queryKey: ['shares'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => client!.deleteShare(id),
+    onSuccess: () => {
+      toast.success('Share link deleted');
+      qc.invalidateQueries({ queryKey: ['shares'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  return { create, remove };
+}
