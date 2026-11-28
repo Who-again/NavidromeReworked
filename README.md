@@ -9,6 +9,13 @@ so i guess that'd be nice but i don't have much time at the moment because of ex
 
 **NavidromeReworked** is a modern, dark-first standalone web UI and `yt-dlp` library importer for [Navidrome](https://github.com/navidrome/navidrome). It replaces Navidrome's legacy React-Admin / Material UI interface with a sleek **shadcn/ui** (`#09090b` zinc + `#BCFF1F` accent) workspace while remaining **100% compatible with official Navidrome releases** through the **Subsonic v1.16.1 + OpenSubsonic API (`/rest/*`)**.
 
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/e42b3163-18f0-4661-a3da-821126553f78" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/4d483fd5-9a69-4795-962c-85f942c29a20" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/3f1ed806-fec6-4175-bcb1-675196de016d" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/43fcd0f3-950b-4c87-a046-c93f4105d23f" />
+
+
+
 ---
 
 ## Features
