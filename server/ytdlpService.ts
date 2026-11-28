@@ -4,11 +4,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   buildYtdlpArgs,
+  cleanPlaylistAlbumTitle,
   cleanYouTubeMetadata,
+  classifyYouTubeUrl,
   resolveOutputDirectory,
   sanitizePathSegment,
   type YtdlpPresetOptions,
 } from './metadataCleaner.js';
+
+export type InspectMode = 'auto' | 'single' | 'playlist';
 
 export interface SearchCandidate {
   id: string;
@@ -20,11 +24,16 @@ export interface SearchCandidate {
   artist: string;
   album: string;
   title: string;
+  trackNumber?: number;
 }
 
 export interface InspectResult {
   isPlaylist: boolean;
   playlistTitle?: string;
+  mode: 'single' | 'playlist';
+  hasPlaylist: boolean;
+  isAutoMix: boolean;
+  isAlbumPlaylist: boolean;
   items: SearchCandidate[];
 }
 
@@ -36,6 +45,7 @@ export interface DownloadJob {
   artist: string;
   album: string;
   title: string;
+  trackNumber?: number;
   customSubfolder?: string;
   thumbnail?: string;
   options: YtdlpPresetOptions;
@@ -182,12 +192,13 @@ interface RawYtdlpItem {
   thumbnail?: string;
   thumbnails?: { url?: string }[];
   playlist_title?: string;
+  playlist_index?: number;
 }
 
-function mapRawItem(item: RawYtdlpItem, fallbackUrl?: string): SearchCandidate {
+function mapRawItem(item: RawYtdlpItem, fallbackUrl?: string, fallbackAlbum?: string): SearchCandidate {
   const rawTitle = item.track || item.title || 'Untitled';
   const uploader = item.artist || item.uploader || item.channel;
-  const cleaned = cleanYouTubeMetadata(rawTitle, uploader, item.album);
+  const cleaned = cleanYouTubeMetadata(rawTitle, uploader, item.album || fallbackAlbum);
   const resolvedUrl =
     item.webpage_url ||
     (item.url && item.url.startsWith('http') ? item.url : undefined) ||
@@ -208,6 +219,10 @@ function mapRawItem(item: RawYtdlpItem, fallbackUrl?: string): SearchCandidate {
     artist: cleaned.artist,
     album: cleaned.album,
     title: cleaned.title,
+    trackNumber:
+      typeof item.playlist_index === 'number' && item.playlist_index > 0
+        ? item.playlist_index
+        : undefined,
   };
 }
 
@@ -234,17 +249,35 @@ export async function searchYouTube(query: string, limit = 10): Promise<SearchCa
     .map((line) => mapRawItem(JSON.parse(line) as RawYtdlpItem));
 }
 
-export async function inspectUrl(rawUrl: string): Promise<InspectResult> {
+export async function inspectUrl(
+  rawUrl: string,
+  mode: InspectMode = 'auto',
+): Promise<InspectResult> {
   const safeUrl = assertSafeRemoteUrl(rawUrl);
-  const args = [
-    '--dump-json',
-    '--flat-playlist',
-    '--playlist-end',
-    '100',
-    '--no-warnings',
-    '--skip-download',
-    safeUrl,
-  ];
+  const info = classifyYouTubeUrl(safeUrl);
+  const effectiveMode: 'single' | 'playlist' =
+    mode === 'single'
+      ? 'single'
+      : mode === 'playlist'
+        ? 'playlist'
+        : info.hasVideoId && info.isAutoMix
+          ? 'single'
+          : info.hasPlaylist
+            ? 'playlist'
+            : 'single';
+
+  const args =
+    effectiveMode === 'single'
+      ? ['--dump-json', '--no-playlist', '--no-warnings', '--skip-download', safeUrl]
+      : [
+          '--dump-json',
+          '--flat-playlist',
+          '--playlist-end',
+          '100',
+          '--no-warnings',
+          '--skip-download',
+          safeUrl,
+        ];
 
   const res = await runCommandCollect(getYtdlpBin(), args, 30_000);
   if (res.code !== 0 && !res.stdout.trim()) {
@@ -256,17 +289,84 @@ export async function inspectUrl(rawUrl: string): Promise<InspectResult> {
     .filter((line) => line.trim().startsWith('{'))
     .map((line) => JSON.parse(line) as RawYtdlpItem);
 
-  const playlistTitle = parsedItems[0]?.playlist_title;
-  const items = parsedItems.map((raw) => mapRawItem(raw, safeUrl));
+  const playlistTitle = effectiveMode === 'playlist' ? parsedItems[0]?.playlist_title : undefined;
+  const fallbackAlbum =
+    effectiveMode === 'playlist' ? cleanPlaylistAlbumTitle(playlistTitle) : undefined;
+  const items = parsedItems.map((raw) => mapRawItem(raw, safeUrl, fallbackAlbum));
 
   return {
-    isPlaylist: items.length > 1 || Boolean(playlistTitle),
+    isPlaylist: effectiveMode === 'playlist' && (items.length > 1 || Boolean(playlistTitle)),
     playlistTitle,
+    mode: effectiveMode,
+    hasPlaylist: info.hasPlaylist,
+    isAutoMix: info.isAutoMix,
+    isAlbumPlaylist: info.isAlbumPlaylist,
     items,
   };
 }
 
-export type JobListener = (event: { type: 'job'; job: DownloadJob }) => void;
+/**
+ * Normalizes yt-dlp's language-tagged `.lrc` sidecars (e.g. `Track.en-orig.lrc`, `Track.en.lrc`)
+ * into a single `Track.lrc` file matching Navidrome's sidecar convention.
+ */
+export async function normalizeSyncedLyricsFile(audioFilePath: string): Promise<string | null> {
+  try {
+    const dir = path.dirname(audioFilePath);
+    const stem = path.basename(audioFilePath, path.extname(audioFilePath));
+    const exactName = `${stem}.lrc`;
+    const prefix = `${stem}.`.toLowerCase();
+
+    const entries = await fs.readdir(dir);
+    const candidates = entries.filter((name) => {
+      const lower = name.toLowerCase();
+      return lower.startsWith(prefix) && lower.endsWith('.lrc') && lower !== exactName.toLowerCase();
+    });
+
+    if (candidates.length === 0) {
+      return entries.some((n) => n.toLowerCase() === exactName.toLowerCase())
+        ? path.join(dir, exactName)
+        : null;
+    }
+
+    const preferenceOrder = [
+      `${stem}.en.lrc`,
+      `${stem}.en-orig.lrc`,
+      `${stem}.en-US.lrc`,
+      `${stem}.en-GB.lrc`,
+    ];
+
+    let chosen = candidates[0];
+    for (const pref of preferenceOrder) {
+      const match = candidates.find((c) => c.toLowerCase() === pref.toLowerCase());
+      if (match) {
+        chosen = match;
+        break;
+      }
+    }
+    if (!preferenceOrder.some((p) => p.toLowerCase() === chosen.toLowerCase())) {
+      chosen = [...candidates].sort()[0];
+    }
+
+    const targetPath = path.join(dir, exactName);
+    await fs.rename(path.join(dir, chosen), targetPath);
+
+    for (const extra of candidates) {
+      if (extra !== chosen) {
+        await fs.unlink(path.join(dir, extra)).catch(() => undefined);
+      }
+    }
+
+    return targetPath;
+  } catch {
+    return null;
+  }
+}
+
+export type JobEvent =
+  | { type: 'job'; job: DownloadJob }
+  | { type: 'snapshot'; jobs: DownloadJob[] };
+
+export type JobListener = (event: JobEvent) => void;
 
 class YtdlpJobManager {
   private jobs = new Map<string, DownloadJob>();
@@ -292,11 +392,19 @@ class YtdlpJobManager {
     }
   }
 
+  private emitSnapshot() {
+    const jobs = this.listJobs();
+    for (const listener of this.listeners) {
+      listener({ type: 'snapshot', jobs });
+    }
+  }
+
   enqueue(input: {
     url: string;
     artist: string;
     album: string;
     title: string;
+    trackNumber?: number;
     customSubfolder?: string;
     thumbnail?: string;
     options: YtdlpPresetOptions;
@@ -309,6 +417,7 @@ class YtdlpJobManager {
       artist: input.artist.trim() || 'Unknown Artist',
       album: input.album.trim() || 'Singles',
       title: input.title.trim() || 'Untitled Track',
+      trackNumber: input.trackNumber,
       customSubfolder: input.customSubfolder?.trim() || undefined,
       thumbnail: input.thumbnail,
       options: input.options,
@@ -342,8 +451,23 @@ class YtdlpJobManager {
       this.emit(job);
     } else {
       this.jobs.delete(jobId);
+      this.emitSnapshot();
     }
     return true;
+  }
+
+  clearFinished(): number {
+    let cleared = 0;
+    for (const [id, job] of this.jobs.entries()) {
+      if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+        this.jobs.delete(id);
+        cleared++;
+      }
+    }
+    if (cleared > 0) {
+      this.emitSnapshot();
+    }
+    return cleared;
   }
 
   private pumpQueue() {
@@ -360,38 +484,6 @@ class YtdlpJobManager {
         this.activeCount--;
         this.pumpQueue();
       });
-  }
-
-  private async applyFfmpegTagOverrides(filePath: string, job: DownloadJob) {
-    const ext = path.extname(filePath);
-    const dir = path.dirname(filePath);
-    const tmpPath = path.join(dir, `.nd-tag-${Date.now()}${ext}`);
-
-    const args = [
-      '-y',
-      '-i',
-      filePath,
-      '-c',
-      'copy',
-      '-map_metadata',
-      '0',
-      '-metadata',
-      `title=${job.title}`,
-      '-metadata',
-      `artist=${job.artist}`,
-      '-metadata',
-      `album_artist=${job.artist}`,
-      '-metadata',
-      `album=${job.album}`,
-      tmpPath,
-    ];
-
-    const res = await runCommandCollect(getFfmpegBin(), args, 60_000);
-    if (res.code === 0) {
-      await fs.rename(tmpPath, filePath);
-    } else {
-      await fs.unlink(tmpPath).catch(() => undefined);
-    }
   }
 
   private isCancelled(job: DownloadJob): boolean {
@@ -415,6 +507,13 @@ class YtdlpJobManager {
         outputTemplate,
         ffmpegPath: getFfmpegBin(),
         options: job.options,
+        metadata: {
+          title: job.title,
+          artist: job.artist,
+          album: job.album,
+          albumArtist: job.artist,
+          trackNumber: job.trackNumber,
+        },
       });
 
       job.status = 'downloading';
@@ -500,20 +599,24 @@ class YtdlpJobManager {
           if (code === 0) {
             resolve(detectedPath);
           } else {
-            reject(new Error(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' ') || `yt-dlp exited with ${code}`));
+            const errorLines = Array.from(
+              new Set(
+                stderrBuf
+                  .trim()
+                  .split(/\r?\n/)
+                  .map((l) => l.trim())
+                  .filter(Boolean),
+              ),
+            );
+            reject(new Error(errorLines.slice(-3).join(' ') || `yt-dlp exited with ${code}`));
           }
         });
       });
 
       if (this.isCancelled(job)) return;
 
-      if (finalPath && job.options.embedMetadata) {
-        job.status = 'processing';
-        job.stage = 'Applying custom metadata tags';
-        job.percent = 99;
-        job.updatedAt = Date.now();
-        this.emit(job);
-        await this.applyFfmpegTagOverrides(finalPath, job);
+      if (finalPath && job.options.writeSyncedLyrics) {
+        await normalizeSyncedLyricsFile(finalPath);
       }
 
       job.status = 'completed';

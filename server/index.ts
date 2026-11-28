@@ -27,6 +27,7 @@ const downloadBodySchema = z.object({
   artist: z.string().min(1).max(200),
   album: z.string().min(1).max(200),
   title: z.string().min(1).max(200),
+  trackNumber: z.number().int().min(1).max(999).optional(),
   customSubfolder: z.string().max(200).optional(),
   thumbnail: z.string().url().optional(),
   options: presetsSchema,
@@ -57,12 +58,17 @@ app.post('/api/ytdlp/search', async (c) => {
 
 app.post('/api/ytdlp/inspect', async (c) => {
   const body = await c.req.json().catch(() => null);
-  const parsed = z.object({ url: z.string().url() }).safeParse(body);
+  const parsed = z
+    .object({
+      url: z.string().url(),
+      mode: z.enum(['auto', 'single', 'playlist']).optional(),
+    })
+    .safeParse(body);
   if (!parsed.success) {
     return c.json({ error: 'Invalid URL' }, 400);
   }
   try {
-    const result = await inspectUrl(parsed.data.url);
+    const result = await inspectUrl(parsed.data.url, parsed.data.mode ?? 'auto');
     return c.json(result);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : 'Inspect failed' }, 500);
@@ -71,6 +77,11 @@ app.post('/api/ytdlp/inspect', async (c) => {
 
 app.get('/api/ytdlp/jobs', (c) => {
   return c.json({ jobs: ytdlpJobManager.listJobs() });
+});
+
+app.delete('/api/ytdlp/jobs', (c) => {
+  const cleared = ytdlpJobManager.clearFinished();
+  return c.json({ cleared });
 });
 
 app.post('/api/ytdlp/download', async (c) => {
@@ -105,12 +116,21 @@ app.get('/api/ytdlp/events', (c) => {
     });
 
     const unsubscribe = ytdlpJobManager.subscribe((evt) => {
-      stream
-        .writeSSE({
-          event: 'job',
-          data: JSON.stringify(evt.job),
-        })
-        .catch(() => undefined);
+      if (evt.type === 'snapshot') {
+        stream
+          .writeSSE({
+            event: 'snapshot',
+            data: JSON.stringify({ jobs: evt.jobs }),
+          })
+          .catch(() => undefined);
+      } else {
+        stream
+          .writeSSE({
+            event: 'job',
+            data: JSON.stringify(evt.job),
+          })
+          .catch(() => undefined);
+      }
     });
 
     const heartbeat = setInterval(() => {

@@ -4,18 +4,22 @@ import {
   Download,
   FolderOpen,
   Link2,
+  ListMusic,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { formatDuration } from '@/lib/utils';
+import { cn, formatDuration } from '@/lib/utils';
 import { useStartScanMutation } from '@/lib/subsonic/queries';
 import {
   cancelYtdlpJob,
+  clearFinishedYtdlpJobs,
   enqueueYtdlpDownload,
   fetchYtdlpStatus,
   inspectYtdlpUrl,
@@ -23,6 +27,7 @@ import {
   subscribeYtdlpEvents,
   type YtdlpAudioFormat,
   type YtdlpDownloadJob,
+  type YtdlpInspectMode,
   type YtdlpPresetOptions,
   type YtdlpSearchCandidate,
   type YtdlpSystemStatus,
@@ -50,6 +55,33 @@ const DEFAULT_PRESETS: YtdlpPresetOptions = {
 
 interface EditableCandidate extends YtdlpSearchCandidate {
   customSubfolder?: string;
+}
+
+interface InspectMetaState {
+  url: string;
+  mode: 'single' | 'playlist';
+  hasPlaylist: boolean;
+  isAutoMix: boolean;
+  isAlbumPlaylist: boolean;
+  hasVideoId: boolean;
+}
+
+function urlHasVideoId(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return Boolean(parsed.searchParams.get('v') || parsed.hostname.toLowerCase() === 'youtu.be');
+  } catch {
+    return false;
+  }
+}
+
+function getJobOptionPills(opts: YtdlpPresetOptions): string[] {
+  const pills = [opts.audioFormat.toUpperCase()];
+  if (opts.embedThumbnail && opts.squareCropThumbnail) pills.push('1:1 Art');
+  else if (opts.embedThumbnail) pills.push('Art');
+  if (opts.writeSyncedLyrics) pills.push('LRC');
+  if (opts.sponsorBlock) pills.push('SB');
+  return pills;
 }
 
 const CHECKBOX_OPTIONS: {
@@ -113,8 +145,12 @@ export function ImporterView() {
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<EditableCandidate[]>([]);
   const [playlistTitle, setPlaylistTitle] = useState<string | null>(null);
+  const [inspectMeta, setInspectMeta] = useState<InspectMetaState | null>(null);
+  const [batchArtist, setBatchArtist] = useState('');
+  const [batchAlbum, setBatchAlbum] = useState('');
   const [jobs, setJobs] = useState<YtdlpDownloadJob[]>([]);
   const scannedJobIdsRef = useRef<Set<string>>(new Set());
+  const scanDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(presets));
@@ -147,35 +183,75 @@ export function ImporterView() {
           !scannedJobIdsRef.current.has(updated.id)
         ) {
           scannedJobIdsRef.current.add(updated.id);
-          toast.success(`Imported "${updated.title}" — triggering Navidrome scan`);
-          startScan.mutate();
+          if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+          scanDebounceRef.current = setTimeout(() => {
+            scanDebounceRef.current = null;
+            toast.success('Imports finished — triggering Navidrome scan');
+            startScan.mutate();
+          }, 2500);
         } else if (updated.status === 'failed') {
           toast.error(`Failed "${updated.title}": ${updated.error ?? 'Unknown error'}`);
         }
       },
     });
 
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+    };
   }, []);
+
+  const runInspect = async (url: string, mode: YtdlpInspectMode = 'auto') => {
+    setSearching(true);
+    setPlaylistTitle(null);
+    try {
+      const res = await inspectYtdlpUrl(url, mode);
+      setCandidates(res.items);
+      setPlaylistTitle(res.playlistTitle ?? null);
+      setInspectMeta({
+        url,
+        mode: res.mode,
+        hasPlaylist: res.hasPlaylist,
+        isAutoMix: res.isAutoMix,
+        isAlbumPlaylist: res.isAlbumPlaylist,
+        hasVideoId: urlHasVideoId(url),
+      });
+      if (res.items.length > 1) {
+        const first = res.items[0];
+        setBatchArtist(first?.artist ?? '');
+        setBatchAlbum(first?.album ?? '');
+      } else {
+        setBatchArtist('');
+        setBatchAlbum('');
+      }
+      if (res.items.length === 0) toast.info('No media items found at URL');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Lookup failed');
+    } finally {
+      setSearching(false);
+    }
+  };
 
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = queryInput.trim();
     if (!raw) return;
+    if (/^https?:\/\//i.test(raw)) {
+      await runInspect(raw, 'auto');
+      return;
+    }
+
     setSearching(true);
     setPlaylistTitle(null);
+    setInspectMeta(null);
     try {
-      const isUrl = /^https?:\/\//i.test(raw);
-      if (isUrl) {
-        const res = await inspectYtdlpUrl(raw);
-        setCandidates(res.items);
-        setPlaylistTitle(res.playlistTitle ?? null);
-        if (res.items.length === 0) toast.info('No media items found at URL');
-      } else {
-        const res = await searchYtdlp(raw, 10);
-        setCandidates(res.items);
-        if (res.items.length === 0) toast.info('No results found');
+      const res = await searchYtdlp(raw, 10);
+      setCandidates(res.items);
+      if (res.items.length > 1) {
+        setBatchArtist(res.items[0]?.artist ?? '');
+        setBatchAlbum(res.items[0]?.album ?? '');
       }
+      if (res.items.length === 0) toast.info('No results found');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Lookup failed');
     } finally {
@@ -187,28 +263,81 @@ export function ImporterView() {
     setCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
   };
 
-  const handleImportOne = async (item: EditableCandidate) => {
+  const handleApplyBatchTags = () => {
+    const nextArtist = batchArtist.trim();
+    const nextAlbum = batchAlbum.trim();
+    if (!nextArtist && !nextAlbum) return;
+    setCandidates((prev) =>
+      prev.map((c) => ({
+        ...c,
+        ...(nextArtist ? { artist: nextArtist } : {}),
+        ...(nextAlbum ? { album: nextAlbum } : {}),
+      })),
+    );
+    toast.success(`Updated tags for ${candidates.length} tracks`);
+  };
+
+  const handleImportOne = async (item: EditableCandidate, quiet = false) => {
     try {
       await enqueueYtdlpDownload({
         url: item.url,
         artist: item.artist,
         album: item.album,
         title: item.title,
+        trackNumber: item.trackNumber,
         customSubfolder: item.customSubfolder,
         thumbnail: item.thumbnail,
         options: presets,
       });
-      toast.success(`Queued "${item.title}"`);
+      if (!quiet) toast.success(`Queued "${item.title}"`);
+      return true;
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to queue download');
+      if (!quiet) toast.error(err instanceof Error ? err.message : 'Failed to queue download');
+      return false;
     }
   };
 
   const handleImportAll = async () => {
+    let queued = 0;
     for (const item of candidates) {
-      await handleImportOne(item);
+      if (await handleImportOne(item, true)) queued++;
+    }
+    if (queued > 0) {
+      toast.success(`Queued ${queued} ${queued === 1 ? 'track' : 'tracks'} for import`);
+    } else {
+      toast.error('Failed to queue tracks');
     }
   };
+
+  const handleRetryJob = async (job: YtdlpDownloadJob) => {
+    try {
+      await enqueueYtdlpDownload({
+        url: job.url,
+        artist: job.artist,
+        album: job.album,
+        title: job.title,
+        trackNumber: job.trackNumber,
+        customSubfolder: job.customSubfolder,
+        thumbnail: job.thumbnail,
+        options: presets,
+      });
+      toast.success(`Re-queued "${job.title}"`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Retry failed');
+    }
+  };
+
+  const handleClearFinished = async () => {
+    try {
+      await clearFinishedYtdlpJobs();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to clear finished jobs');
+    }
+  };
+
+  const hasFinishedJobs = jobs.some(
+    (j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled',
+  );
 
   return (
     <div className="space-y-6">
@@ -288,23 +417,102 @@ export function ImporterView() {
             </CardContent>
           </Card>
 
+          {inspectMeta?.hasPlaylist && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2 text-xs">
+              <div className="flex items-center gap-2 text-zinc-300">
+                <ListMusic className="h-3.5 w-3.5 text-brand shrink-0" />
+                {inspectMeta.mode === 'single' ? (
+                  <span>
+                    {inspectMeta.isAutoMix
+                      ? 'YouTube Mix detected — showing single track'
+                      : 'Playlist link detected — showing single track'}
+                  </span>
+                ) : (
+                  <span>
+                    {inspectMeta.isAutoMix
+                      ? 'Showing full YouTube Mix (up to 100 tracks)'
+                      : 'Showing full playlist'}
+                  </span>
+                )}
+              </div>
+              {inspectMeta.mode === 'single' ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={searching}
+                  onClick={() => runInspect(inspectMeta.url, 'playlist')}
+                >
+                  {inspectMeta.isAutoMix ? 'Load Full Mix' : 'Load Full Playlist'}
+                </Button>
+              ) : inspectMeta.hasVideoId ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={searching}
+                  onClick={() => runInspect(inspectMeta.url, 'single')}
+                >
+                  Single Track Only
+                </Button>
+              ) : null}
+            </div>
+          )}
+
           {candidates.length > 0 && (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <h2 className="truncate text-sm font-semibold">
                     {playlistTitle ? `Playlist: ${playlistTitle}` : `Results (${candidates.length})`}
                   </h2>
-                  <Badge variant="secondary" className="text-[10px]">
+                  <Badge variant="secondary" className="shrink-0 text-[10px]">
                     <Sparkles className="mr-1 h-3 w-3" /> Auto-Cleaned Tags
                   </Badge>
                 </div>
                 {candidates.length > 1 && (
-                  <Button size="sm" variant="outline" onClick={handleImportAll}>
+                  <Button size="sm" variant="outline" className="shrink-0" onClick={handleImportAll}>
                     <Download className="h-3.5 w-3.5" /> Import All ({candidates.length})
                   </Button>
                 )}
               </div>
+
+              {candidates.length > 1 && (
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 sm:grid-cols-12 sm:items-end">
+                  <div className="space-y-1 sm:col-span-4">
+                    <Label htmlFor="batch-artist" className="text-[10px] text-muted-foreground">
+                      Batch Artist
+                    </Label>
+                    <Input
+                      id="batch-artist"
+                      value={batchArtist}
+                      onChange={(e) => setBatchArtist(e.target.value)}
+                      placeholder="Set artist for all"
+                      className="h-7 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1 sm:col-span-5">
+                    <Label htmlFor="batch-album" className="text-[10px] text-muted-foreground">
+                      Batch Album
+                    </Label>
+                    <Input
+                      id="batch-album"
+                      value={batchAlbum}
+                      onChange={(e) => setBatchAlbum(e.target.value)}
+                      placeholder="Set album for all"
+                      className="h-7 text-xs"
+                    />
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 text-xs sm:col-span-3"
+                    onClick={handleApplyBatchTags}
+                  >
+                    Apply to All
+                  </Button>
+                </div>
+              )}
 
               <div className="space-y-3">
                 {candidates.map((item) => (
@@ -315,8 +523,13 @@ export function ImporterView() {
                           {item.thumbnail ? (
                             <img src={item.thumbnail} alt={item.title} className="h-full w-full object-cover" />
                           ) : null}
+                          {item.trackNumber !== undefined && (
+                            <span className="absolute left-1 top-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-brand">
+                              #{String(item.trackNumber).padStart(2, '0')}
+                            </span>
+                          )}
                           {item.duration && (
-                            <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+                            <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 py-0.5 font-mono text-[10px] tabular-nums text-zinc-200">
                               {formatDuration(item.duration)}
                             </span>
                           )}
@@ -380,14 +593,21 @@ export function ImporterView() {
           )}
 
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between pb-3">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
               <div>
                 <CardTitle className="text-sm">Import Queue ({jobs.length})</CardTitle>
                 <CardDescription className="text-xs">Live progress via SSE</CardDescription>
               </div>
-              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => startScan.mutate()}>
-                <RefreshCw className="h-3 w-3" /> Scan Now
-              </Button>
+              <div className="flex items-center gap-1.5">
+                {hasFinishedJobs && (
+                  <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={handleClearFinished}>
+                    <Trash2 className="h-3 w-3" /> Clear Finished
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => startScan.mutate()}>
+                  <RefreshCw className="h-3 w-3" /> Scan Now
+                </Button>
+              </div>
             </CardHeader>
             <CardContent className="space-y-2.5">
               {jobs.length === 0 ? (
@@ -398,14 +618,35 @@ export function ImporterView() {
                 jobs.map((job) => (
                   <div key={job.id} className="space-y-2 rounded-md border border-border bg-zinc-950/60 p-3">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-1">
                         <p className="truncate text-xs font-medium text-zinc-100">{job.title}</p>
                         <p className="truncate text-[11px] text-muted-foreground">
                           {job.artist} · {job.album}
                         </p>
+                        <div className="flex flex-wrap gap-1">
+                          {getJobOptionPills(job.options).map((pill) => (
+                            <span
+                              key={pill}
+                              className="rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[9px] text-zinc-400"
+                            >
+                              {pill}
+                            </span>
+                          ))}
+                        </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {(job.status === 'failed' || job.status === 'cancelled') && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryJob(job)}
+                            className="p-0.5 text-zinc-400 hover:text-brand cursor-pointer"
+                            title="Retry with current options"
+                            aria-label={`Retry ${job.title}`}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {job.status === 'completed' ? (
                           <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                         ) : job.status === 'failed' || job.status === 'cancelled' ? (
@@ -418,6 +659,7 @@ export function ImporterView() {
                           onClick={() => cancelYtdlpJob(job.id)}
                           className="p-0.5 text-zinc-500 hover:text-zinc-100 cursor-pointer"
                           title={job.status === 'downloading' ? 'Cancel job' : 'Dismiss'}
+                          aria-label={job.status === 'downloading' ? `Cancel ${job.title}` : `Dismiss ${job.title}`}
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
@@ -427,11 +669,18 @@ export function ImporterView() {
                     <div className="space-y-1">
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                         <div
-                          className="h-full bg-zinc-100 transition-all duration-200"
+                          className={cn(
+                            'h-full transition-all duration-200',
+                            job.status === 'completed'
+                              ? 'bg-brand'
+                              : job.status === 'failed'
+                                ? 'bg-red-500'
+                                : 'bg-zinc-100',
+                          )}
                           style={{ width: `${job.percent}%` }}
                         />
                       </div>
-                      <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                      <div className="flex items-center justify-between font-mono text-[10px] tabular-nums text-muted-foreground">
                         <span>{job.stage}</span>
                         <span>
                           {job.percent.toFixed(0)}%
@@ -479,14 +728,23 @@ export function ImporterView() {
 
               <div className="space-y-3 border-t border-border pt-3">
                 {CHECKBOX_OPTIONS.map((opt) => {
+                  const isSquareCrop = opt.key === 'squareCropThumbnail';
+                  const isDisabled = isSquareCrop && !presets.embedThumbnail;
                   const checked = presets[opt.key];
                   return (
                     <label
                       key={opt.key}
-                      className="flex items-start gap-3 rounded-md border border-transparent p-1.5 transition-colors hover:border-border hover:bg-zinc-950/60 cursor-pointer"
+                      className={cn(
+                        'flex items-start gap-3 rounded-md border border-transparent p-1.5 transition-colors',
+                        isSquareCrop && 'ml-5 border-l border-zinc-800/80 pl-3',
+                        isDisabled
+                          ? 'opacity-45 cursor-not-allowed'
+                          : 'hover:border-border hover:bg-zinc-950/60 cursor-pointer',
+                      )}
                     >
                       <Checkbox
                         checked={checked}
+                        disabled={isDisabled}
                         onCheckedChange={(val) =>
                           setPresets((p) => ({ ...p, [opt.key]: Boolean(val) }))
                         }

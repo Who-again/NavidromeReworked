@@ -19,6 +19,85 @@ export interface CleanedMetadata {
   title: string;
 }
 
+export interface YtdlpMetadataOverrides {
+  title: string;
+  artist: string;
+  album: string;
+  albumArtist?: string;
+  trackNumber?: number;
+}
+
+export interface YouTubeUrlInfo {
+  isYouTube: boolean;
+  hasVideoId: boolean;
+  hasPlaylist: boolean;
+  isAutoMix: boolean;
+  isAlbumPlaylist: boolean;
+  videoId?: string;
+  listId?: string;
+}
+
+const YOUTUBE_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'music.youtube.com',
+  'm.youtube.com',
+  'youtu.be',
+]);
+
+export function quoteShlexArg(value: string): string {
+  const normalized = value.replace(/[\r\n]+/g, ' ').trim();
+  return `'${normalized.replace(/'/g, `'"'"'`)}'`;
+}
+
+export function classifyYouTubeUrl(rawUrl: string): YouTubeUrlInfo {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    const isYouTube = YOUTUBE_HOSTS.has(host);
+    if (!isYouTube) {
+      return {
+        isYouTube: false,
+        hasVideoId: false,
+        hasPlaylist: false,
+        isAutoMix: false,
+        isAlbumPlaylist: false,
+      };
+    }
+
+    const pathVideoId =
+      host === 'youtu.be' ? parsed.pathname.split('/').filter(Boolean)[0] || '' : '';
+    const videoId = parsed.searchParams.get('v')?.trim() || pathVideoId || undefined;
+    const listId = parsed.searchParams.get('list')?.trim() || undefined;
+
+    return {
+      isYouTube: true,
+      hasVideoId: Boolean(videoId),
+      hasPlaylist: Boolean(listId),
+      isAutoMix: Boolean(listId && /^RD/i.test(listId)),
+      isAlbumPlaylist: Boolean(listId && /^OLAK5uy_/i.test(listId)),
+      videoId,
+      listId,
+    };
+  } catch {
+    return {
+      isYouTube: false,
+      hasVideoId: false,
+      hasPlaylist: false,
+      isAutoMix: false,
+      isAlbumPlaylist: false,
+    };
+  }
+}
+
+export function cleanPlaylistAlbumTitle(playlistTitle?: string): string | undefined {
+  const trimmed = playlistTitle?.trim();
+  if (!trimmed) return undefined;
+  if (/^\s*Mix\s*[-–—]\s*/i.test(trimmed)) return undefined;
+  const cleaned = trimmed.replace(/^\s*Album\s*[-–—]\s*/i, '').trim();
+  return cleaned || undefined;
+}
+
 const NOISE_PATTERNS: RegExp[] = [
   /\s*[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?\s*video|visualizer|hd|4k|mv)|lyric(?:s)?\s*video|lyrics?|audio\s*only|visualizer|hd|4k|hq|remastered(?:\s+\d{4})?|explicit|clean)\s*[\)\]]/gi,
   /\s*【[^】]*】/g,
@@ -119,8 +198,9 @@ export function buildYtdlpArgs(params: {
   outputTemplate: string;
   ffmpegPath?: string;
   options: YtdlpPresetOptions;
+  metadata?: YtdlpMetadataOverrides;
 }): string[] {
-  const { url, outputTemplate, ffmpegPath, options } = params;
+  const { url, outputTemplate, ffmpegPath, options, metadata } = params;
   const args: string[] = [
     '--no-playlist',
     '--newline',
@@ -132,7 +212,7 @@ export function buildYtdlpArgs(params: {
     '-x',
   ];
 
-  if (ffmpegPath) {
+  if (ffmpegPath && (ffmpegPath.includes('/') || ffmpegPath.includes('\\'))) {
     args.push('--ffmpeg-location', ffmpegPath);
   }
 
@@ -157,17 +237,34 @@ export function buildYtdlpArgs(params: {
 
   if (options.embedMetadata) {
     args.push('--embed-metadata');
+    if (metadata) {
+      const metaTokens: string[] = [
+        '-metadata',
+        `title=${metadata.title}`,
+        '-metadata',
+        `artist=${metadata.artist}`,
+        '-metadata',
+        `album_artist=${metadata.albumArtist || metadata.artist}`,
+        '-metadata',
+        `album=${metadata.album}`,
+      ];
+      if (metadata.trackNumber && metadata.trackNumber > 0) {
+        metaTokens.push('-metadata', `track=${metadata.trackNumber}`);
+      }
+      args.push('--ppa', `Metadata:${metaTokens.map(quoteShlexArg).join(' ')}`);
+    }
   }
 
   if (options.embedThumbnail) {
     args.push('--embed-thumbnail', '--convert-thumbnails', 'jpg');
     if (options.squareCropThumbnail) {
-      args.push('--ppa', 'ThumbnailsConvertor:-vf crop=min(iw\\,ih):min(iw\\,ih)');
+      // Single-quote filter args inside double quotes so Python shlex preserves commas for ffmpeg AVFilterGraph
+      args.push('--ppa', `ThumbnailsConvertor:-vf "crop='min(iw,ih)':'min(iw,ih)'"`);
     }
   }
 
   if (options.writeSyncedLyrics) {
-    args.push('--write-subs', '--write-auto-subs', '--sub-langs', 'en.*', '--convert-subs', 'lrc');
+    args.push('--write-subs', '--write-auto-subs', '--sub-langs', 'en.*,-live_chat', '--convert-subs', 'lrc');
   }
 
   if (options.sponsorBlock) {

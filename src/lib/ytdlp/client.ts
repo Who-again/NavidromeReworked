@@ -13,6 +13,8 @@ export interface YtdlpPresetOptions {
   autoScan: boolean;
 }
 
+export type YtdlpInspectMode = 'auto' | 'single' | 'playlist';
+
 export interface YtdlpSearchCandidate {
   id: string;
   url: string;
@@ -23,11 +25,16 @@ export interface YtdlpSearchCandidate {
   artist: string;
   album: string;
   title: string;
+  trackNumber?: number;
 }
 
 export interface YtdlpInspectResult {
   isPlaylist: boolean;
   playlistTitle?: string;
+  mode: 'single' | 'playlist';
+  hasPlaylist: boolean;
+  isAutoMix: boolean;
+  isAlbumPlaylist: boolean;
   items: YtdlpSearchCandidate[];
 }
 
@@ -39,6 +46,7 @@ export interface YtdlpDownloadJob {
   artist: string;
   album: string;
   title: string;
+  trackNumber?: number;
   customSubfolder?: string;
   thumbnail?: string;
   options: YtdlpPresetOptions;
@@ -90,10 +98,13 @@ export function searchYtdlp(query: string, limit = 10): Promise<{ items: YtdlpSe
   });
 }
 
-export function inspectYtdlpUrl(url: string): Promise<YtdlpInspectResult> {
+export function inspectYtdlpUrl(
+  url: string,
+  mode: YtdlpInspectMode = 'auto',
+): Promise<YtdlpInspectResult> {
   return apiFetch('/api/ytdlp/inspect', {
     method: 'POST',
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, mode }),
   });
 }
 
@@ -101,11 +112,18 @@ export function fetchYtdlpJobs(): Promise<{ jobs: YtdlpDownloadJob[] }> {
   return apiFetch('/api/ytdlp/jobs');
 }
 
+export function clearFinishedYtdlpJobs(): Promise<{ cleared: number }> {
+  return apiFetch('/api/ytdlp/jobs', {
+    method: 'DELETE',
+  });
+}
+
 export function enqueueYtdlpDownload(payload: {
   url: string;
   artist: string;
   album: string;
   title: string;
+  trackNumber?: number;
   customSubfolder?: string;
   thumbnail?: string;
   options: YtdlpPresetOptions;
