@@ -269,7 +269,11 @@ export function PlayerBar() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  className={cn('h-7 w-7', shuffle ? 'text-brand' : 'text-zinc-500')}
+                  aria-pressed={shuffle}
+                  className={cn(
+                    'h-7 w-7 transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
+                    shuffle ? 'bg-brand/10 text-brand' : 'text-zinc-500',
+                  )}
                   onClick={toggleShuffle}
                   title="Shuffle (S)"
                 >
@@ -314,7 +318,12 @@ export function PlayerBar() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  className={cn('h-7 w-7', repeat !== 'off' ? 'text-brand' : 'text-zinc-500')}
+                  aria-pressed={repeat !== 'off'}
+                  data-repeat={repeat}
+                  className={cn(
+                    'h-7 w-7 transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
+                    repeat !== 'off' ? 'bg-brand/10 text-brand' : 'text-zinc-500',
+                  )}
                   onClick={cycleRepeat}
                   title={`Repeat: ${repeat} (R)`}
                 >
@@ -433,9 +442,13 @@ export function PlayerBar() {
               </div>
 
               <Button
-                variant={playerPinned ? 'secondary' : 'ghost'}
+                variant="ghost"
                 size="icon"
-                className={cn('h-7 w-7', playerPinned ? 'text-brand' : 'text-zinc-500')}
+                aria-pressed={playerPinned}
+                className={cn(
+                  'h-7 w-7 transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
+                  playerPinned ? 'bg-brand/10 text-brand' : 'text-zinc-500',
+                )}
                 onClick={togglePlayerPinned}
                 aria-label={playerPinned ? 'Unpin player (auto-hide)' : 'Pin player'}
                 title={playerPinned ? 'Unpin player (enable auto-hide) (P)' : 'Pin player always visible (P)'}

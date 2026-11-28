@@ -7,26 +7,27 @@ import { AlbumCard } from '@/components/shared/AlbumCard';
 import { Button } from '@/components/ui/button';
 import { GradientBackground } from '@/components/ui/gradient-background';
 import { Skeleton } from '@/components/ui/skeleton';
-import type { SubsonicAlbum } from '@/lib/subsonic/types';
+import type { AlbumListType, SubsonicAlbum } from '@/lib/subsonic/types';
 
 function AlbumShelf({
   title,
   albums,
   loading,
-  viewAllTo,
+  viewAllSort,
 }: {
   title: string;
   albums: SubsonicAlbum[];
   loading: boolean;
-  viewAllTo?: string;
+  viewAllSort?: AlbumListType;
 }) {
   return (
     <section className="space-y-3">
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold tracking-tight text-zinc-100">{title}</h3>
-        {viewAllTo && (
+        {viewAllSort && (
           <Link
-            to={viewAllTo}
+            to="/albums"
+            search={{ sort: viewAllSort }}
             className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-zinc-100"
           >
             View all <ArrowRight className="h-3 w-3" />
@@ -114,10 +115,10 @@ export function HomeView() {
         </div>
       </GradientBackground>
 
-      <AlbumShelf title="Recently Added" albums={newest.data ?? []} loading={newest.isLoading} viewAllTo="/albums" />
-      <AlbumShelf title="Recently Played" albums={recent.data ?? []} loading={recent.isLoading} viewAllTo="/albums" />
-      <AlbumShelf title="Most Played" albums={frequent.data ?? []} loading={frequent.isLoading} viewAllTo="/albums" />
-      <AlbumShelf title="Random Picks" albums={random.data ?? []} loading={random.isLoading} viewAllTo="/albums" />
+      <AlbumShelf title="Recently Added" albums={newest.data ?? []} loading={newest.isLoading} viewAllSort="newest" />
+      <AlbumShelf title="Recently Played" albums={recent.data ?? []} loading={recent.isLoading} viewAllSort="recent" />
+      <AlbumShelf title="Most Played" albums={frequent.data ?? []} loading={frequent.isLoading} viewAllSort="frequent" />
+      <AlbumShelf title="Random Picks" albums={random.data ?? []} loading={random.isLoading} viewAllSort="random" />
     </div>
   );
 }

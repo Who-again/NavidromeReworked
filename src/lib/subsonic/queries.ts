@@ -50,6 +50,8 @@ export function useStartScanMutation() {
       qc.invalidateQueries({ queryKey: ['scanStatus'] });
       setTimeout(() => {
         qc.invalidateQueries({ queryKey: ['albums'] });
+        qc.invalidateQueries({ queryKey: ['allAlbums'] });
+        qc.invalidateQueries({ queryKey: ['genreAlbumIds'] });
         qc.invalidateQueries({ queryKey: ['artists'] });
         qc.invalidateQueries({ queryKey: ['songs'] });
       }, 3500);
@@ -71,6 +73,71 @@ export function useAlbumsQuery(params: {
     queryKey: ['albums', session?.id, session?.musicFolderId, params],
     queryFn: () => client!.getAlbumList2(params),
     enabled: Boolean(client),
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+const ALBUM_CHUNK_SIZE = 500;
+const ALBUM_MAX_FETCH = 5000;
+
+export function useAllAlbumsQuery(type: AlbumListType) {
+  const { session, client } = useSubsonicClient();
+  return useQuery({
+    queryKey: ['allAlbums', session?.id, session?.musicFolderId, type],
+    queryFn: async () => {
+      const seen = new Set<string>();
+      const collected = [];
+      for (let offset = 0; offset < ALBUM_MAX_FETCH; offset += ALBUM_CHUNK_SIZE) {
+        const chunk = await client!.getAlbumList2({
+          type,
+          size: ALBUM_CHUNK_SIZE,
+          offset,
+        });
+        for (const album of chunk) {
+          if (!seen.has(album.id)) {
+            seen.add(album.id);
+            collected.push(album);
+          }
+        }
+        if (type === 'random' || chunk.length < ALBUM_CHUNK_SIZE) {
+          break;
+        }
+      }
+      return collected;
+    },
+    enabled: Boolean(client),
+    staleTime: 1000 * 60 * 2,
+  });
+}
+
+export function useGenreAlbumIdsQuery(genre?: string) {
+  const { session, client } = useSubsonicClient();
+  const activeGenre = genre && genre !== 'all' ? genre : undefined;
+  return useQuery({
+    queryKey: ['genreAlbumIds', session?.id, session?.musicFolderId, activeGenre],
+    queryFn: async () => {
+      const ids: string[] = [];
+      const seen = new Set<string>();
+      for (let offset = 0; offset < ALBUM_MAX_FETCH; offset += ALBUM_CHUNK_SIZE) {
+        const chunk = await client!.getAlbumList2({
+          type: 'byGenre',
+          genre: activeGenre,
+          size: ALBUM_CHUNK_SIZE,
+          offset,
+        });
+        for (const album of chunk) {
+          if (!seen.has(album.id)) {
+            seen.add(album.id);
+            ids.push(album.id);
+          }
+        }
+        if (chunk.length < ALBUM_CHUNK_SIZE) {
+          break;
+        }
+      }
+      return ids;
+    },
+    enabled: Boolean(client && activeGenre),
     staleTime: 1000 * 60 * 2,
   });
 }
@@ -250,6 +317,7 @@ export function useToggleStarMutation() {
       qc.invalidateQueries({ queryKey: ['starred'] });
       qc.invalidateQueries({ queryKey: ['album'] });
       qc.invalidateQueries({ queryKey: ['albums'] });
+      qc.invalidateQueries({ queryKey: ['allAlbums'] });
       qc.invalidateQueries({ queryKey: ['songs'] });
       qc.invalidateQueries({ queryKey: ['playlist'] });
     },

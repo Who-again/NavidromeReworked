@@ -1,5 +1,6 @@
 import { createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
 import { AppShell } from '@/components/layout/AppShell';
+import { parseAlbumsSearch, type AlbumsSearchParams } from '@/lib/subsonic/albumsFilter';
 import { HomeView } from '@/routes/HomeView';
 import { AlbumsView } from '@/routes/AlbumsView';
 import { AlbumDetailView } from '@/routes/AlbumDetailView';
@@ -20,7 +21,12 @@ const rootRoute = createRootRoute({
 });
 
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: '/', component: HomeView });
-const albumsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/albums', component: AlbumsView });
+const albumsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/albums',
+  validateSearch: (search: Record<string, unknown>): AlbumsSearchParams => parseAlbumsSearch(search),
+  component: AlbumsView,
+});
 const albumDetailRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/albums/$albumId',
