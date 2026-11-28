@@ -1,3 +1,10 @@
+I just want to share some ideas of mine here if thats ok, if you want to set up the server then skip this section
+im planning to add a setting to allow the users to customize the website directly on the website itself without having to touch any codes
+as well as adding modular menus to add moreplugins (like in this case i already pre-installed yt-dlp into the server however you currently can't add more plugins at the moment)
+so i guess that'd be nice but i don't have much time at the moment because of exams coming up soon. so maybe ill work on it in a week or two
+
+
+
 # NavidromeReworked
 
 **NavidromeReworked** is a modern, dark-first standalone web UI and `yt-dlp` library importer for [Navidrome](https://github.com/navidrome/navidrome). It replaces Navidrome's legacy React-Admin / Material UI interface with a sleek **shadcn/ui** (`#09090b` zinc + `#BCFF1F` accent) workspace while remaining **100% compatible with official Navidrome releases** through the **Subsonic v1.16.1 + OpenSubsonic API (`/rest/*`)**.
