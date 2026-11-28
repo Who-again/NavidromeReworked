@@ -4,12 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n web,api -c cyan,green \"vite\" \"cargo run --manifest-path server/Cargo.toml\"",
+    "dev": "concurrently -n web,api -c cyan,green \"vite\" \"cargo run --manifest-path server/Cargo.toml --target-dir server/target/cli\"",
     "build": "vite build && cargo build --release --manifest-path server/Cargo.toml",
     "build:client": "vite build",
     "start": "server/target/release/navidrome-reworked-server",
     "typecheck": "tsc -p tsconfig.app.json --noEmit",
-    "test": "vitest run && cargo test --manifest-path server/Cargo.toml"
+    "test": "vitest run && cargo test --manifest-path server/Cargo.toml --target-dir server/target/cli"
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.1.4",
