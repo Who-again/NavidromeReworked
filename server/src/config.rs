@@ -115,10 +115,10 @@ impl AppConfig {
         let admin_user = non_empty_env("ADMIN_USER");
         let admin_pass = non_empty_env("ADMIN_PASS");
 
-        let scan_on_boot = match non_empty_env("SCAN_ON_BOOT") {
-            Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => false,
-            _ => true,
-        };
+        let scan_on_boot = !matches!(
+            non_empty_env("SCAN_ON_BOOT"),
+            Some(v) if v.eq_ignore_ascii_case("false") || v == "0"
+        );
         let scan_interval_secs = non_empty_env("SCAN_INTERVAL_SECS")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(3600);

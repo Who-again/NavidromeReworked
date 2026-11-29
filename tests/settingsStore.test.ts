@@ -29,6 +29,9 @@ describe('settingsStore & settings registry', () => {
     expect(document.documentElement.classList.contains('light')).toBe(true);
     expect(document.documentElement.style.getPropertyValue('--nr-background')).toBe('#d0d0d0');
     expect(document.documentElement.style.getPropertyValue('--nr-brand')).toBe('#54b443');
+    expect(document.documentElement.style.getPropertyValue('--background')).toBe('#d0d0d0');
+    expect(document.documentElement.style.getPropertyValue('--sidebar')).toBe(lightState.resolvedTheme.tokens.card);
+    expect(document.documentElement.style.getPropertyValue('--sidebar-primary')).toBe('#54b443');
 
     useSettingsStore.getState().applyPreset('dark');
     const darkState = useSettingsStore.getState();
@@ -37,6 +40,9 @@ describe('settingsStore & settings registry', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     expect(document.documentElement.style.getPropertyValue('--nr-background')).toBe('#09090b');
     expect(document.documentElement.style.getPropertyValue('--nr-brand')).toBe('#bcff1f');
+    expect(document.documentElement.style.getPropertyValue('--background')).toBe('#09090b');
+    expect(document.documentElement.style.getPropertyValue('--sidebar')).toBe('#0c0c0f');
+    expect(document.documentElement.style.getPropertyValue('--sidebar-primary')).toBe('#bcff1f');
   });
 
   it('supports manual overrides, per-token resets, and Custom CSS injection', () => {

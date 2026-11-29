@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
 import { ColorField } from './ColorField';
 
 export function AppearanceSettingsSection() {
@@ -243,7 +244,7 @@ export function AppearanceSettingsSection() {
                 Core Colors & Adaptive Shade Scale
               </CardTitle>
               <CardDescription className="text-xs">
-                Pick any Base Surface and Brand Accent color. All shades, borders, text contrast, WebGL hero aurora, and soundwave bars align automatically in OKLCH space.
+                Pick any Base Surface and Brand Accent color. All shades, borders, text contrast, hero ambient gradient, and soundwave bars align automatically in OKLCH space.
               </CardDescription>
             </div>
             <Badge variant="outline" className="font-mono text-[10px] capitalize">
@@ -438,7 +439,7 @@ export function AppearanceSettingsSection() {
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
-          <textarea
+          <Textarea
             id="custom-css-editor"
             name="customCss"
             value={cssDraft}
@@ -447,7 +448,7 @@ export function AppearanceSettingsSection() {
             rows={6}
             placeholder={`:root {\n  /* Example: customize border radius or variables */\n  --radius-lg: 0.75rem;\n}`}
             aria-label="Custom CSS editor"
-            className="w-full rounded-md border border-input bg-background/70 p-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="bg-background/70 font-mono text-xs"
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] text-muted-foreground">
@@ -536,7 +537,7 @@ export function AppearanceSettingsSection() {
             >
               <Upload className="h-3.5 w-3.5" /> Choose JSON File
             </Button>
-            <textarea
+            <Textarea
               id="import-theme-json"
               name="importThemeJson"
               value={importText}
@@ -544,7 +545,7 @@ export function AppearanceSettingsSection() {
               rows={7}
               spellCheck={false}
               placeholder='{ "app": "NavidromeReworked", "schemaVersion": 1, "appearance": { ... } }'
-              className="w-full rounded-md border border-input bg-background/70 p-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="bg-background/70 font-mono text-xs"
             />
           </div>
           <DialogFooter>

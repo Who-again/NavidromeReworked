@@ -4,16 +4,19 @@ import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { filterSettingsSections, SETTINGS_SECTIONS } from '@/lib/settings/registry';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { Button } from '@/components/ui/button';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 
 export function SettingsView() {
   const [search, setSearch] = useState('');
@@ -45,28 +48,31 @@ export function SettingsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-56">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
+          <InputGroup className="h-8 w-full sm:w-56">
+            <InputGroupAddon align="inline-start">
+              <Search className="size-3.5" />
+            </InputGroupAddon>
+            <InputGroupInput
               id="settings-search"
               name="settingsSearch"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search settings..."
               aria-label="Search settings"
-              className="h-8 pl-8 pr-7 text-xs"
+              className="text-xs"
             />
             {search && (
-              <button
-                type="button"
-                onClick={() => setSearch('')}
-                aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton
+                  size="icon-xs"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                >
+                  <X className="size-3.5" />
+                </InputGroupButton>
+              </InputGroupAddon>
             )}
-          </div>
+          </InputGroup>
 
           <Button
             type="button"
@@ -75,22 +81,30 @@ export function SettingsView() {
             className="h-8 text-xs"
             onClick={() => setConfirmResetAll(true)}
           >
-            <RotateCcw className="h-3.5 w-3.5" /> Revert All to Original
+            <RotateCcw className="size-3.5" /> Revert All to Original
           </Button>
         </div>
       </div>
 
       {filteredSections.length === 0 || !activeSection || !ActiveComponent ? (
-        <div className="rounded-xl border border-dashed border-border p-10 text-center space-y-2">
-          <p className="text-sm font-medium text-foreground">No settings match “{search}”</p>
-          <p className="text-xs text-muted-foreground">Try searching for theme, accent, playback, or server.</p>
-          <Button type="button" variant="outline" size="sm" onClick={() => setSearch('')}>
-            Clear Search
-          </Button>
-        </div>
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Search />
+            </EmptyMedia>
+            <EmptyTitle>No settings match “{search}”</EmptyTitle>
+            <EmptyDescription>
+              Try searching for theme, accent, playback, or server.
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button type="button" variant="outline" size="sm" onClick={() => setSearch('')}>
+              Clear Search
+            </Button>
+          </EmptyContent>
+        </Empty>
       ) : (
         <div className="flex flex-col gap-6 md:flex-row md:items-start">
-          {/* Category Navigation (horizontal pills on mobile, vertical rail on md+) */}
           <nav
             aria-label="Settings categories"
             className="flex flex-row gap-1 overflow-x-auto pb-1 md:w-56 md:shrink-0 md:flex-col md:overflow-visible md:pb-0"
@@ -111,14 +125,13 @@ export function SettingsView() {
                       : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
                   )}
                 >
-                  <Icon className={cn('h-4 w-4 shrink-0', isActive && 'text-brand')} />
+                  <Icon className={cn('size-4 shrink-0', isActive && 'text-brand')} />
                   <span className="truncate">{section.shortTitle}</span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Active Category Content */}
           <div className="min-w-0 flex-1 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -138,7 +151,7 @@ export function SettingsView() {
                     toast.success(`${activeSection.shortTitle} reverted to original defaults`);
                   }}
                 >
-                  <RotateCcw className="h-3 w-3" /> {activeSection.resetLabel ?? 'Revert Section'}
+                  <RotateCcw className="size-3" /> {activeSection.resetLabel ?? 'Revert Section'}
                 </Button>
               )}
             </div>
@@ -148,25 +161,23 @@ export function SettingsView() {
         </div>
       )}
 
-      <Dialog open={confirmResetAll} onOpenChange={setConfirmResetAll}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>Revert All Settings?</DialogTitle>
-            <DialogDescription className="text-xs">
+      <AlertDialog open={confirmResetAll} onOpenChange={setConfirmResetAll}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revert All Settings?</AlertDialogTitle>
+            <AlertDialogDescription>
               This will restore the original Dark Mode theme (<code className="font-mono">#09090b</code> /{' '}
               <code className="font-mono">#BCFF1F</code>), clear manual overrides and custom CSS, and reset audio playback &amp; ReplayGain settings to their defaults. Your server sign-in session will not be affected.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setConfirmResetAll(false)}>
-              Cancel
-            </Button>
-            <Button type="button" variant="destructive" onClick={handleConfirmResetAll}>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={handleConfirmResetAll}>
               Revert Everything
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

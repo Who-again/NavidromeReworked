@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Link } from '@tanstack/react-router';
-import { Heart, Pause, Play, Trash2 } from 'lucide-react';
+import { Heart, Music2, Pause, Play, Trash2 } from 'lucide-react';
 import type { SubsonicSong } from '@/lib/subsonic/types';
 import { cn, formatAudioSpecs, formatDuration } from '@/lib/utils';
 import { usePlayerStore } from '@/stores/playerStore';
@@ -10,6 +10,7 @@ import { Artwork } from './Artwork';
 import { StarRating } from './StarRating';
 import { TrackContextMenu } from './TrackContextMenu';
 import { Badge } from '@/components/ui/badge';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 
 export function VirtualizedSongTable({
   songs,
@@ -38,15 +39,23 @@ export function VirtualizedSongTable({
 
   if (songs.length === 0) {
     return (
-      <div className="flex h-40 items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
-        No tracks found
-      </div>
+      <Empty className="border border-dashed border-border py-10">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <Music2 />
+          </EmptyMedia>
+          <EmptyTitle className="text-xs">No tracks found</EmptyTitle>
+          <EmptyDescription className="text-[11px]">
+            Try adjusting your filter or importing tracks into this library.
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
     );
   }
 
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card/40">
-      <div className="grid grid-cols-[40px_1fr_auto] md:grid-cols-[44px_minmax(220px,2fr)_minmax(140px,1.2fr)_130px_100px_68px_60px] items-center gap-3 border-b border-border bg-zinc-950/70 px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+      <div className="grid grid-cols-[40px_1fr_auto] md:grid-cols-[44px_minmax(220px,2fr)_minmax(140px,1.2fr)_130px_100px_68px_60px] items-center gap-3 border-b border-border bg-muted/50 px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
         <span className="text-center">#</span>
         <span>Title</span>
         {showAlbum ? <span className="hidden md:block">Album</span> : <span className="hidden md:block" />}

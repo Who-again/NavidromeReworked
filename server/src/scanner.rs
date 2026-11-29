@@ -568,27 +568,24 @@ pub fn parse_audio_file(
                 let Some(val) = item.value().text() else {
                     continue;
                 };
-                match item.key() {
-                    ItemKey::Unknown(k) => {
-                        let ku = k.to_ascii_uppercase();
-                        if ku == "REPLAYGAIN_TRACK_GAIN" && rg_track_gain.is_none() {
-                            rg_track_gain = parse_rg_db(val);
-                        } else if ku == "REPLAYGAIN_ALBUM_GAIN" && rg_album_gain.is_none() {
-                            rg_album_gain = parse_rg_db(val);
-                        } else if ku == "REPLAYGAIN_TRACK_PEAK" && rg_track_peak.is_none() {
-                            rg_track_peak = parse_rg_peak(val);
-                        } else if ku == "REPLAYGAIN_ALBUM_PEAK" && rg_album_peak.is_none() {
-                            rg_album_peak = parse_rg_peak(val);
-                        } else if (ku == "COMPILATION" || ku == "TCMP") && !is_compilation {
-                            let t = val.trim();
-                            is_compilation = t == "1" || t.eq_ignore_ascii_case("true");
-                        } else if ku == "ALBUMARTIST" && album_artist_list.is_empty() {
-                            if let Some(c) = clean_opt(Some(val)) {
-                                album_artist_list.push(c);
-                            }
+                if let ItemKey::Unknown(k) = item.key() {
+                    let ku = k.to_ascii_uppercase();
+                    if ku == "REPLAYGAIN_TRACK_GAIN" && rg_track_gain.is_none() {
+                        rg_track_gain = parse_rg_db(val);
+                    } else if ku == "REPLAYGAIN_ALBUM_GAIN" && rg_album_gain.is_none() {
+                        rg_album_gain = parse_rg_db(val);
+                    } else if ku == "REPLAYGAIN_TRACK_PEAK" && rg_track_peak.is_none() {
+                        rg_track_peak = parse_rg_peak(val);
+                    } else if ku == "REPLAYGAIN_ALBUM_PEAK" && rg_album_peak.is_none() {
+                        rg_album_peak = parse_rg_peak(val);
+                    } else if (ku == "COMPILATION" || ku == "TCMP") && !is_compilation {
+                        let t = val.trim();
+                        is_compilation = t == "1" || t.eq_ignore_ascii_case("true");
+                    } else if ku == "ALBUMARTIST" && album_artist_list.is_empty() {
+                        if let Some(c) = clean_opt(Some(val)) {
+                            album_artist_list.push(c);
                         }
                     }
-                    _ => {}
                 }
             }
         }

@@ -356,7 +356,7 @@ pub fn resolve_output_directory(
     let mut added = false;
 
     if let Some(sub) = custom_subfolder.map(str::trim).filter(|s| !s.is_empty()) {
-        for seg in sub.split(|c| c == '/' || c == '\\') {
+        for seg in sub.split(['/', '\\']) {
             let trimmed = seg.trim();
             if !trimmed.is_empty() {
                 target.push(sanitize_path_segment(trimmed, "Imports"));

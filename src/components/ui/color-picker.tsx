@@ -11,7 +11,9 @@ import {
   rgbToHex,
   type HsvColor,
 } from '@/lib/theme/colorMath';
+import { InputGroup, InputGroupAddon } from '@/components/ui/input-group';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 
 export type ColorPickerFormat = 'hex' | 'rgb' | 'hsl';
 
@@ -131,18 +133,22 @@ export function ColorPicker({
 
 export function ColorPickerControl({
   className,
+  children,
   ...props
-}: React.HTMLAttributes<HTMLDivElement>) {
+}: React.ComponentProps<typeof InputGroup>) {
   const { disabled } = useColorPickerContext();
   return (
-    <div
+    <InputGroup
+      data-disabled={disabled ? 'true' : undefined}
       className={cn(
-        'flex h-9 w-full items-center gap-1.5 rounded-md border border-input bg-background/70 px-1.5 shadow-xs transition-colors focus-within:ring-1 focus-within:ring-ring',
+        'h-9 bg-background/70 px-1.5 gap-1',
         disabled && 'cursor-not-allowed opacity-60',
         className,
       )}
       {...props}
-    />
+    >
+      {children}
+    </InputGroup>
   );
 }
 
@@ -153,19 +159,21 @@ export function ColorPickerTrigger({
 }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
   const { disabled } = useColorPickerContext();
   return (
-    <PopoverTrigger asChild>
-      <button
-        type="button"
-        disabled={disabled}
-        className={cn(
-          'inline-flex shrink-0 items-center justify-center rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer disabled:cursor-not-allowed',
-          className,
-        )}
-        {...props}
-      >
-        {children}
-      </button>
-    </PopoverTrigger>
+    <InputGroupAddon align="inline-start" className="p-0">
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          disabled={disabled}
+          className={cn(
+            'inline-flex shrink-0 items-center justify-center rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer disabled:cursor-not-allowed',
+            className,
+          )}
+          {...props}
+        >
+          {children}
+        </button>
+      </PopoverTrigger>
+    </InputGroupAddon>
   );
 }
 
@@ -459,27 +467,28 @@ export function ColorPickerFormatSelect({ className }: { className?: string }) {
   const formats: readonly ColorPickerFormat[] = ['hex', 'rgb', 'hsl'];
 
   return (
-    <div
-      role="group"
+    <ToggleGroup
+      type="single"
+      value={format}
+      onValueChange={(next) => {
+        if (next) setFormat(next as ColorPickerFormat);
+      }}
+      variant="outline"
+      size="sm"
+      spacing={0}
       aria-label="Color format"
-      className={cn('inline-flex rounded-md border border-border bg-secondary/50 p-0.5', className)}
+      className={cn(className)}
     >
       {formats.map((f) => (
-        <button
+        <ToggleGroupItem
           key={f}
-          type="button"
-          onClick={() => setFormat(f)}
-          className={cn(
-            'rounded px-2 py-0.5 font-mono text-[10px] uppercase transition-colors cursor-pointer',
-            format === f
-              ? 'bg-background text-foreground shadow-xs font-semibold'
-              : 'text-muted-foreground hover:text-foreground',
-          )}
+          value={f}
+          className="h-6 px-2 font-mono text-[10px] uppercase"
         >
           {f}
-        </button>
+        </ToggleGroupItem>
       ))}
-    </div>
+    </ToggleGroup>
   );
 }
 

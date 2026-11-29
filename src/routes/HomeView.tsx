@@ -1,10 +1,11 @@
 import { Link } from '@tanstack/react-router';
-import { ArrowRight, DownloadCloud, Shuffle } from 'lucide-react';
+import { ArrowRight, Disc3, DownloadCloud, Shuffle } from 'lucide-react';
 import { useAlbumsQuery, useStartScanMutation } from '@/lib/subsonic/queries';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
 import { AlbumCard } from '@/components/shared/AlbumCard';
 import { Button } from '@/components/ui/button';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { GradientBackground } from '@/components/ui/gradient-background';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { AlbumListType, SubsonicAlbum } from '@/lib/subsonic/types';
@@ -46,9 +47,17 @@ function AlbumShelf({
           ))}
         </div>
       ) : albums.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-          No albums in this section yet.
-        </div>
+        <Empty className="border border-dashed border-border py-6">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Disc3 />
+            </EmptyMedia>
+            <EmptyTitle className="text-xs">No albums in this section yet</EmptyTitle>
+            <EmptyDescription className="text-[11px]">
+              Scan your library or import tracks to populate this shelf.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
           {albums.slice(0, 6).map((album) => (

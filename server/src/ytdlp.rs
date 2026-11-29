@@ -115,7 +115,7 @@ pub struct YtdlpSystemStatus {
 
 #[derive(Debug, Clone)]
 pub enum JobEvent {
-    Job(DownloadJob),
+    Job(Box<DownloadJob>),
     Snapshot(Vec<DownloadJob>),
 }
 
@@ -147,39 +147,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-#[allow(dead_code)]
-fn get_ytdlp_bin() -> String {
-    std::env::var("YTDLP_PATH")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "yt-dlp".to_string())
-}
-
-#[allow(dead_code)]
-fn get_ffmpeg_bin() -> String {
-    std::env::var("FFMPEG_PATH")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "ffmpeg".to_string())
-}
-
-#[allow(dead_code)]
-pub fn get_music_library_path() -> PathBuf {
-    let raw = std::env::var("MUSIC_LIBRARY_PATH")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "./music".to_string());
-    let path = PathBuf::from(raw);
-    if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir().map(|c| c.join(&path)).unwrap_or(path)
-    }
 }
 
 pub fn assert_safe_remote_url(raw_url: &str) -> Result<String, String> {
@@ -572,12 +539,12 @@ impl YtdlpJobManager {
     pub async fn list_jobs(&self) -> Vec<DownloadJob> {
         let map = self.jobs.read().await;
         let mut list: Vec<DownloadJob> = map.values().cloned().collect();
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         list
     }
 
     fn emit_job(&self, job: &DownloadJob) {
-        let _ = self.events_tx.send(JobEvent::Job(job.clone()));
+        let _ = self.events_tx.send(JobEvent::Job(Box::new(job.clone())));
     }
 
     async fn emit_snapshot(&self) {
@@ -834,9 +801,7 @@ impl YtdlpJobManager {
         let job_id_lines = job_id.clone();
 
         let stdout_task = async {
-            let Some(out) = stdout else {
-                return None;
-            };
+            let out = stdout?;
             let mut found_path: Option<String> = None;
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {

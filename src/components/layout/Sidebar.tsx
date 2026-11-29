@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link, useRouterState } from '@tanstack/react-router';
 import {
+  ChevronsUpDown,
   Disc3,
   DownloadCloud,
   Heart,
@@ -26,10 +27,8 @@ import {
   useScanStatusQuery,
   useStartScanMutation,
 } from '@/lib/subsonic/queries';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Separator } from '@/components/ui/separator';
 import {
   Dialog,
   DialogContent,
@@ -37,7 +36,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -46,6 +44,30 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Sidebar as ShadcnSidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupAction,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarSeparator,
+} from '@/components/ui/sidebar';
 
 const PRIMARY_NAV = [
   { to: '/', label: 'Home', icon: Home },
@@ -81,194 +103,240 @@ export function Sidebar() {
   };
 
   return (
-    <div className="flex h-full flex-col bg-card text-card-foreground select-none">
-      {/* Server Switcher Header */}
-      <div className="flex h-12 items-center justify-between border-b border-border px-3">
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-accent cursor-pointer"
-            >
-              <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-border bg-zinc-900">
-                <Disc3 className="h-3.5 w-3.5 text-zinc-100" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold text-zinc-100">
-                  {activeSession?.name ?? 'Navidrome'}
-                </p>
-                <p className="truncate font-mono text-[10px] text-muted-foreground">
-                  {activeSession?.username}
-                </p>
-              </div>
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-56">
-            <DropdownMenuLabel>Connected Servers</DropdownMenuLabel>
-            {sessions.map((s) => (
-              <DropdownMenuItem key={s.id} onClick={() => switchSession(s.id)}>
-                <div className="flex flex-col">
-                  <span className="font-medium text-zinc-100">{s.name}</span>
-                  <span className="font-mono text-[10px] text-muted-foreground">{s.serverUrl}</span>
-                </div>
-              </DropdownMenuItem>
-            ))}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={logout} className="text-danger focus:text-danger">
-              <LogOut className="h-3.5 w-3.5" /> Switch / Sign Out
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+    <>
+      <ShadcnSidebar
+        variant="floating"
+        collapsible="icon"
+        className="select-none [&_[data-slot=sidebar-inner]]:rounded-xl [&_[data-slot=sidebar-inner]]:border [&_[data-slot=sidebar-inner]]:border-border/80 [&_[data-slot=sidebar-inner]]:ring-0"
+      >
+        {/* Server Switcher Header */}
+        <SidebarHeader className="border-b border-border/80">
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <div className="flex items-center gap-1">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <SidebarMenuButton
+                      size="lg"
+                      tooltip={activeSession?.name ?? 'Navidrome'}
+                      className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground"
+                    >
+                      <Avatar className="size-7 rounded-md border border-border">
+                        <AvatarFallback className="rounded-md bg-secondary text-brand">
+                          <Disc3 className="size-3.5" />
+                        </AvatarFallback>
+                      </Avatar>
+                      <div className="grid flex-1 text-left text-xs leading-tight">
+                        <span className="truncate font-semibold text-foreground">
+                          {activeSession?.name ?? 'Navidrome'}
+                        </span>
+                        <span className="truncate font-mono text-[10px] text-muted-foreground">
+                          {activeSession?.username}
+                        </span>
+                      </div>
+                      <ChevronsUpDown className="ml-auto size-3.5 text-muted-foreground group-data-[collapsible=icon]:hidden" />
+                    </SidebarMenuButton>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-56">
+                    <DropdownMenuLabel>Connected Servers</DropdownMenuLabel>
+                    {sessions.map((s) => (
+                      <DropdownMenuItem key={s.id} onClick={() => switchSession(s.id)}>
+                        <div className="flex flex-col">
+                          <span className="font-medium text-foreground">{s.name}</span>
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            {s.serverUrl}
+                          </span>
+                        </div>
+                      </DropdownMenuItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onClick={logout} className="text-danger focus:text-danger">
+                      <LogOut className="size-3.5" /> Switch / Sign Out
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
 
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7 shrink-0 text-muted-foreground"
-          title={scanStatus?.scanning ? 'Scanning library...' : 'Scan Navidrome library'}
-          onClick={() => startScan.mutate()}
-          disabled={startScan.isPending || scanStatus?.scanning}
-        >
-          <RefreshCw className={cn('h-3.5 w-3.5', scanStatus?.scanning && 'animate-spin text-brand')} />
-        </Button>
-      </div>
-
-      {/* Multi-Library Selector */}
-      {folders.length > 1 && (
-        <div className="border-b border-border px-3 py-2">
-          <Select
-            value={activeSession?.musicFolderId ?? 'all'}
-            onValueChange={(val) => setMusicFolderId(val === 'all' ? undefined : val)}
-          >
-            <SelectTrigger className="h-7 text-xs">
-              <Library className="mr-1.5 h-3 w-3 text-muted-foreground" />
-              <SelectValue placeholder="All Libraries" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Libraries</SelectItem>
-              {folders.map((f) => (
-                <SelectItem key={String(f.id)} value={String(f.id)}>
-                  {f.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      )}
-
-      <ScrollArea className="flex-1 px-2 py-3">
-        <div className="space-y-4">
-          {/* Primary Library Nav */}
-          <div className="space-y-0.5">
-            <p className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-              Library
-            </p>
-            {PRIMARY_NAV.map((item) => {
-              const active =
-                item.to === '/' ? pathname === '/' : pathname === item.to || pathname.startsWith(`${item.to}/`);
-              const Icon = item.icon;
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  className={cn(
-                    'relative flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
-                    active
-                      ? 'bg-accent text-zinc-50 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand'
-                      : 'text-zinc-400 hover:bg-accent/50 hover:text-zinc-100',
-                  )}
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden"
+                  title={scanStatus?.scanning ? 'Scanning library...' : 'Scan library'}
+                  aria-label="Scan library"
+                  onClick={() => startScan.mutate()}
+                  disabled={startScan.isPending || scanStatus?.scanning}
                 >
-                  <Icon className={cn('h-3.5 w-3.5 shrink-0', active && 'text-brand')} />
-                  <span>{item.label}</span>
-                </Link>
-              );
-            })}
-          </div>
+                  <RefreshCw
+                    className={cn('size-3.5', scanStatus?.scanning && 'animate-spin text-brand')}
+                  />
+                </Button>
+              </div>
+            </SidebarMenuItem>
+          </SidebarMenu>
 
-          <Separator />
+          {/* Multi-Library Selector */}
+          {folders.length > 1 && (
+            <div className="pt-1 group-data-[collapsible=icon]:hidden">
+              <Select
+                value={activeSession?.musicFolderId ?? 'all'}
+                onValueChange={(val) => setMusicFolderId(val === 'all' ? undefined : val)}
+              >
+                <SelectTrigger className="h-7 text-xs">
+                  <Library className="mr-1.5 size-3 text-muted-foreground" />
+                  <SelectValue placeholder="All Libraries" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Libraries</SelectItem>
+                  {folders.map((f) => (
+                    <SelectItem key={String(f.id)} value={String(f.id)}>
+                      {f.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+        </SidebarHeader>
+
+        <SidebarContent>
+          {/* Primary Library Nav */}
+          <SidebarGroup>
+            <SidebarGroupLabel>Library</SidebarGroupLabel>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {PRIMARY_NAV.map((item) => {
+                  const active =
+                    item.to === '/'
+                      ? pathname === '/'
+                      : pathname === item.to || pathname.startsWith(`${item.to}/`);
+                  const Icon = item.icon;
+                  return (
+                    <SidebarMenuItem key={item.to}>
+                      <SidebarMenuButton
+                        asChild
+                        size="sm"
+                        isActive={active}
+                        tooltip={item.label}
+                        className={cn(
+                          'relative text-xs',
+                          active &&
+                            'before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand',
+                        )}
+                      >
+                        <Link to={item.to}>
+                          <Icon className={cn(active && 'text-brand')} />
+                          <span>{item.label}</span>
+                        </Link>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+
+          <SidebarSeparator />
 
           {/* Studio Tools */}
-          <div className="space-y-0.5">
-            <p className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-              Tools
-            </p>
-            <Link
-              to="/importer"
-              className={cn(
-                'relative flex items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
-                pathname.startsWith('/importer')
-                  ? 'bg-accent text-zinc-50 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand'
-                  : 'text-zinc-400 hover:bg-accent/50 hover:text-zinc-100',
-              )}
-            >
-              <span className="flex items-center gap-2.5">
-                <DownloadCloud className={cn('h-3.5 w-3.5 shrink-0', pathname.startsWith('/importer') && 'text-brand')} />
-                yt-dlp Importer
-              </span>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
-                DL
-              </span>
-            </Link>
-            <Link
-              to="/settings"
-              className={cn(
-                'relative flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors',
-                pathname.startsWith('/settings')
-                  ? 'bg-accent text-zinc-50 before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand'
-                  : 'text-zinc-400 hover:bg-accent/50 hover:text-zinc-100',
-              )}
-            >
-              <Settings className={cn('h-3.5 w-3.5 shrink-0', pathname.startsWith('/settings') && 'text-brand')} />
-              <span>Settings</span>
-            </Link>
-          </div>
-
-          <Separator />
-
-          {/* Playlists */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between px-2.5">
-              <Link
-                to="/playlists"
-                className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground hover:text-zinc-200"
-              >
-                Playlists ({playlists.length})
-              </Link>
-              <button
-                type="button"
-                onClick={() => setNewPlOpen(true)}
-                className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-zinc-100 cursor-pointer"
-                title="Create playlist"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="space-y-0.5">
-              {playlists.map((pl) => {
-                const active = pathname === `/playlists/${pl.id}`;
-                return (
-                  <Link
-                    key={pl.id}
-                    to="/playlists/$playlistId"
-                    params={{ playlistId: pl.id }}
+          <SidebarGroup>
+            <SidebarGroupLabel>Tools</SidebarGroupLabel>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                <SidebarMenuItem>
+                  <SidebarMenuButton
+                    asChild
+                    size="sm"
+                    isActive={pathname.startsWith('/importer')}
+                    tooltip="yt-dlp Importer"
                     className={cn(
-                      'flex items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors',
-                      active
-                        ? 'bg-accent font-medium text-zinc-50'
-                        : 'text-zinc-400 hover:bg-accent/50 hover:text-zinc-100',
+                      'relative text-xs',
+                      pathname.startsWith('/importer') &&
+                        'before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand',
                     )}
                   >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <ListMusic className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                      <span className="truncate">{pl.name}</span>
-                    </span>
-                    <span className="ml-2 font-mono text-[10px] text-zinc-500">{pl.songCount}</span>
-                  </Link>
-                );
-              })}
-            </div>
+                    <Link to="/importer">
+                      <DownloadCloud className={cn(pathname.startsWith('/importer') && 'text-brand')} />
+                      <span>yt-dlp Importer</span>
+                    </Link>
+                  </SidebarMenuButton>
+                  <SidebarMenuBadge className="rounded bg-secondary px-1.5 font-mono text-[9px] text-secondary-foreground">
+                    DL
+                  </SidebarMenuBadge>
+                </SidebarMenuItem>
+
+                <SidebarMenuItem>
+                  <SidebarMenuButton
+                    asChild
+                    size="sm"
+                    isActive={pathname.startsWith('/settings')}
+                    tooltip="Settings"
+                    className={cn(
+                      'relative text-xs',
+                      pathname.startsWith('/settings') &&
+                        'before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand',
+                    )}
+                  >
+                    <Link to="/settings">
+                      <Settings className={cn(pathname.startsWith('/settings') && 'text-brand')} />
+                      <span>Settings</span>
+                    </Link>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+
+          <SidebarSeparator />
+
+          {/* Playlists */}
+          <SidebarGroup>
+            <SidebarGroupLabel asChild>
+              <Link to="/playlists" className="hover:text-foreground">
+                Playlists ({playlists.length})
+              </Link>
+            </SidebarGroupLabel>
+            <SidebarGroupAction
+              onClick={() => setNewPlOpen(true)}
+              title="Create playlist"
+              aria-label="Create playlist"
+            >
+              <Plus />
+            </SidebarGroupAction>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {playlists.map((pl) => {
+                  const active = pathname === `/playlists/${pl.id}`;
+                  return (
+                    <SidebarMenuItem key={pl.id}>
+                      <SidebarMenuButton
+                        asChild
+                        size="sm"
+                        isActive={active}
+                        tooltip={pl.name}
+                        className="text-xs"
+                      >
+                        <Link to="/playlists/$playlistId" params={{ playlistId: pl.id }}>
+                          <ListMusic className={cn(active ? 'text-brand' : 'opacity-70')} />
+                          <span>{pl.name}</span>
+                        </Link>
+                      </SidebarMenuButton>
+                      <SidebarMenuBadge className="font-mono text-[10px] text-muted-foreground">
+                        {pl.songCount}
+                      </SidebarMenuBadge>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        </SidebarContent>
+
+        <SidebarFooter className="border-t border-border/60 p-2 group-data-[collapsible=icon]:hidden">
+          <div className="flex items-center justify-between px-1 text-[10px] font-mono text-muted-foreground">
+            <span>OpenSubsonic</span>
+            <span>v1.16.1</span>
           </div>
-        </div>
-      </ScrollArea>
+        </SidebarFooter>
+      </ShadcnSidebar>
 
       <Dialog open={newPlOpen} onOpenChange={setNewPlOpen}>
         <DialogContent className="max-w-sm">
@@ -276,12 +344,16 @@ export function Sidebar() {
             <DialogTitle>New Playlist</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleCreatePlaylist} className="space-y-4">
-            <Input
-              placeholder="Late Night Synth..."
-              value={newPlName}
-              onChange={(e) => setNewPlName(e.target.value)}
-              autoFocus
-            />
+            <Field>
+              <FieldLabel htmlFor="new-playlist-name">Playlist Name</FieldLabel>
+              <Input
+                id="new-playlist-name"
+                placeholder="Late Night Synth..."
+                value={newPlName}
+                onChange={(e) => setNewPlName(e.target.value)}
+                autoFocus
+              />
+            </Field>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setNewPlOpen(false)}>
                 Cancel
@@ -293,6 +365,6 @@ export function Sidebar() {
           </form>
         </DialogContent>
       </Dialog>
-    </div>
+    </>
   );
 }

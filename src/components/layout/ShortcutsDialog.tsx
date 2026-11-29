@@ -5,6 +5,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Kbd, KbdGroup } from '@/components/ui/kbd';
 
 const SHORTCUT_GROUPS = [
   {
@@ -30,6 +31,7 @@ const SHORTCUT_GROUPS = [
     title: 'Navigation & Dock',
     items: [
       { keys: ['⌘K'], label: 'Open Command Palette search' },
+      { keys: ['Ctrl / ⌘', 'B'], label: 'Collapse / Expand Sidebar' },
       { keys: ['F'], label: 'Toggle Fullscreen Player' },
       { keys: ['P'], label: 'Pin / Auto-Hide Floating Player' },
       { keys: ['?'], label: 'Show / Hide this shortcuts sheet' },
@@ -60,20 +62,15 @@ export function ShortcutsDialog({
               <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                 {group.title}
               </p>
-              <div className="divide-y divide-border/50 rounded-lg border border-border bg-zinc-950/60">
+              <div className="divide-y divide-border/50 rounded-lg border border-border bg-background/60">
                 {group.items.map((item) => (
                   <div key={item.label} className="flex items-center justify-between px-3 py-2 text-xs">
-                    <span className="text-zinc-200">{item.label}</span>
-                    <div className="flex items-center gap-1">
+                    <span className="text-foreground">{item.label}</span>
+                    <KbdGroup>
                       {item.keys.map((k) => (
-                        <kbd
-                          key={k}
-                          className="rounded border border-border bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
-                        >
-                          {k}
-                        </kbd>
+                        <Kbd key={k}>{k}</Kbd>
                       ))}
-                    </div>
+                    </KbdGroup>
                   </div>
                 ))}
               </div>

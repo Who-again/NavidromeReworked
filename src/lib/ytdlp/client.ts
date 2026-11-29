@@ -108,10 +108,6 @@ export function inspectYtdlpUrl(
   });
 }
 
-export function fetchYtdlpJobs(): Promise<{ jobs: YtdlpDownloadJob[] }> {
-  return apiFetch('/api/ytdlp/jobs');
-}
-
 export function clearFinishedYtdlpJobs(): Promise<{ cleared: number }> {
   return apiFetch('/api/ytdlp/jobs', {
     method: 'DELETE',

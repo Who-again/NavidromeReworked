@@ -37,7 +37,7 @@ export function hexToRgb(hex: string): [number, number, number] {
   return [r, g, b];
 }
 
-/** Parses a hex color into normalized 0..1 floats (suitable for WebGL uniforms). */
+/** Parses a hex color into normalized 0..1 sRGB floats. */
 export function hexToNormalizedRgb(hex: string): [number, number, number] {
   const [r, g, b] = hexToRgb(hex);
   return [r / 255, g / 255, b / 255];

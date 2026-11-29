@@ -12,7 +12,9 @@ import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
 import { AlbumCard } from '@/components/shared/AlbumCard';
 import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
 
 export function ArtistDetailView() {
@@ -35,7 +37,17 @@ export function ArtistDetailView() {
   }
 
   if (!artist) {
-    return <div className="text-sm text-muted-foreground">Artist not found.</div>;
+    return (
+      <Empty className="border border-dashed border-border">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <User />
+          </EmptyMedia>
+          <EmptyTitle>Artist not found</EmptyTitle>
+          <EmptyDescription>The requested artist could not be loaded.</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
   }
 
   const albums = artist.album ?? [];
@@ -50,28 +62,23 @@ export function ArtistDetailView() {
   return (
     <div className="space-y-8">
       <div className="flex flex-col gap-5 rounded-xl border border-border bg-card/60 p-6 sm:flex-row sm:items-center">
-        {info?.largeImageUrl ? (
-          <img
-            src={info.largeImageUrl}
-            alt={artist.name}
-            className="h-28 w-28 shrink-0 rounded-full border border-border object-cover"
-          />
-        ) : (
-          <div className="flex h-28 w-28 shrink-0 items-center justify-center rounded-full border border-border bg-zinc-900">
-            <User className="h-10 w-10 text-zinc-500" />
-          </div>
-        )}
+        <Avatar className="size-28 shrink-0 border border-border">
+          {info?.largeImageUrl && <AvatarImage src={info.largeImageUrl} alt={artist.name} className="object-cover" />}
+          <AvatarFallback className="bg-secondary text-muted-foreground">
+            <User className="size-10" />
+          </AvatarFallback>
+        </Avatar>
 
         <div className="min-w-0 flex-1 space-y-3">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">{artist.name}</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{artist.name}</h1>
             <p className="font-mono text-xs text-muted-foreground">
               {albums.length} {albums.length === 1 ? 'album' : 'albums'}
             </p>
           </div>
           {info?.biography && (
             <p
-              className="line-clamp-3 max-w-3xl text-xs leading-relaxed text-zinc-400"
+              className="line-clamp-3 max-w-3xl text-xs leading-relaxed text-muted-foreground"
               dangerouslySetInnerHTML={{ __html: info.biography.replace(/<a\b[^>]*>.*?<\/a>/gi, '') }}
             />
           )}
@@ -123,7 +130,7 @@ export function ArtistDetailView() {
                 key={sim.id}
                 to="/artists/$artistId"
                 params={{ artistId: sim.id }}
-                className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-600 hover:text-white"
+                className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-ring hover:text-foreground"
               >
                 {sim.name}
               </Link>

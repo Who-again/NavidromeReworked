@@ -11,8 +11,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 
 export function RadioView() {
   const { data: stations = [], isLoading } = useRadioStationsQuery();
@@ -53,10 +54,20 @@ export function RadioView() {
       {isLoading ? (
         <div className="text-xs text-muted-foreground">Loading stations...</div>
       ) : stations.length === 0 ? (
-        <div className="flex h-48 flex-col items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
-          <Radio className="mb-2 h-6 w-6 opacity-40" />
-          No internet radio stations configured
-        </div>
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Radio />
+            </EmptyMedia>
+            <EmptyTitle>No internet radio stations configured</EmptyTitle>
+            <EmptyDescription>Add a stream URL to listen to live internet radio.</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button size="sm" onClick={() => setOpen(true)}>
+              <Plus className="size-3.5" /> Add Station
+            </Button>
+          </EmptyContent>
+        </Empty>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {stations.map((st) => {
@@ -115,18 +126,18 @@ export function RadioView() {
             <DialogTitle>Add Radio Station</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleAdd} className="space-y-3">
-            <div className="space-y-1">
-              <Label>Station Name</Label>
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="SomaFM Groove Salad" required />
-            </div>
-            <div className="space-y-1">
-              <Label>Stream URL</Label>
-              <Input value={streamUrl} onChange={(e) => setStreamUrl(e.target.value)} placeholder="https://ice1.somafm.com/groovesalad-128-mp3" required />
-            </div>
-            <div className="space-y-1">
-              <Label>Homepage URL (optional)</Label>
-              <Input value={homepageUrl} onChange={(e) => setHomepageUrl(e.target.value)} placeholder="https://somafm.com" />
-            </div>
+            <Field>
+              <FieldLabel htmlFor="radio-name">Station Name</FieldLabel>
+              <Input id="radio-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="SomaFM Groove Salad" required />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="radio-url">Stream URL</FieldLabel>
+              <Input id="radio-url" value={streamUrl} onChange={(e) => setStreamUrl(e.target.value)} placeholder="https://ice1.somafm.com/groovesalad-128-mp3" required />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="radio-home">Homepage URL (optional)</FieldLabel>
+              <Input id="radio-home" value={homepageUrl} onChange={(e) => setHomepageUrl(e.target.value)} placeholder="https://somafm.com" />
+            </Field>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 Cancel

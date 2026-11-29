@@ -10,8 +10,8 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useShareMutations } from '@/lib/subsonic/queries';
 
@@ -85,29 +85,31 @@ export function CreateShareDialog({
           </div>
         ) : (
           <form onSubmit={handleCreate} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="shareDesc">Description</Label>
-              <Input
-                id="shareDesc"
-                placeholder="Mixtape for friends..."
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Expiration</Label>
-              <Select value={expiryDays} onValueChange={setExpiryDays}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="1">24 Hours</SelectItem>
-                  <SelectItem value="7">7 Days</SelectItem>
-                  <SelectItem value="30">30 Days</SelectItem>
-                  <SelectItem value="0">Never Expires</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="shareDesc">Description</FieldLabel>
+                <Input
+                  id="shareDesc"
+                  placeholder="Mixtape for friends..."
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel>Expiration</FieldLabel>
+                <Select value={expiryDays} onValueChange={setExpiryDays}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="1">24 Hours</SelectItem>
+                    <SelectItem value="7">7 Days</SelectItem>
+                    <SelectItem value="30">30 Days</SelectItem>
+                    <SelectItem value="0">Never Expires</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </FieldGroup>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 Cancel

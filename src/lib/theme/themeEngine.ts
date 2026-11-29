@@ -1,7 +1,6 @@
 import {
   contrastRatio,
   ensureMinContrast,
-  hexToNormalizedRgb,
   hexToOklch,
   hexToRgb,
   mixOklabHex,
@@ -160,12 +159,6 @@ export interface ResolvedTheme {
     textOnBackground: number;
     mutedOnBackground: number;
     brandTextOnBrand: number;
-  };
-  gradient: {
-    c0: [number, number, number];
-    c1: [number, number, number];
-    c2: [number, number, number];
-    c3: [number, number, number];
   };
   soundwave: {
     baseRgb: [number, number, number];
@@ -401,7 +394,7 @@ export function deriveShadeScale(baseHexInput: string): {
   };
 }
 
-/** Resolves full CSS variables, contrast metrics, WebGL gradient stops, and canvas colors. */
+/** Resolves full CSS variables, contrast metrics, CSS theme tokens, and canvas colors. */
 export function resolveTheme(appearance: AppearanceSettings): ResolvedTheme {
   const accentColor = normalizeHex(appearance.accentColor) ?? DEFAULT_ACCENT_COLOR;
   const derived = deriveShadeScale(appearance.baseColor);
@@ -558,12 +551,6 @@ export function resolveTheme(appearance: AppearanceSettings): ResolvedTheme {
       mutedOnBackground: Number(contrastRatio(tokens.mutedForeground, tokens.background).toFixed(2)),
       brandTextOnBrand: Number(contrastRatio(tokens.brandForeground, tokens.brand).toFixed(2)),
     },
-    gradient: {
-      c0: hexToNormalizedRgb(tokens.background),
-      c1: hexToNormalizedRgb(mixOklabHex(tokens.background, tokens.brand, effectiveMode === 'dark' ? 0.14 : 0.12)),
-      c2: hexToNormalizedRgb(mixOklabHex(tokens.background, tokens.brand, effectiveMode === 'dark' ? 0.34 : 0.28)),
-      c3: hexToNormalizedRgb(tokens.brand),
-    },
     soundwave: {
       baseRgb: hexToRgb(tokens.foreground),
       peakRgb: hexToRgb(tokens.brand),
@@ -631,6 +618,34 @@ export function applyThemeToDocument(
     '--nr-success': tokens.success,
     '--nr-dock-shadow': shadows.dock,
     '--nr-pill-shadow': shadows.pill,
+    // Official shadcn/ui runtime CSS variables
+    '--background': tokens.background,
+    '--foreground': tokens.foreground,
+    '--card': tokens.card,
+    '--card-foreground': tokens.cardForeground,
+    '--popover': tokens.popover,
+    '--popover-foreground': tokens.popoverForeground,
+    '--primary': tokens.primary,
+    '--primary-foreground': tokens.primaryForeground,
+    '--secondary': tokens.secondary,
+    '--secondary-foreground': tokens.secondaryForeground,
+    '--muted': tokens.muted,
+    '--muted-foreground': tokens.mutedForeground,
+    '--accent': tokens.accent,
+    '--accent-foreground': tokens.accentForeground,
+    '--destructive': tokens.destructive,
+    '--destructive-foreground': tokens.destructiveForeground,
+    '--border': tokens.border,
+    '--input': tokens.input,
+    '--ring': tokens.ring,
+    '--sidebar': tokens.card,
+    '--sidebar-foreground': tokens.cardForeground,
+    '--sidebar-primary': tokens.brand,
+    '--sidebar-primary-foreground': tokens.brandForeground,
+    '--sidebar-accent': tokens.accent,
+    '--sidebar-accent-foreground': tokens.accentForeground,
+    '--sidebar-border': tokens.border,
+    '--sidebar-ring': tokens.ring,
   };
 
   for (const step of SHADE_STEPS) {

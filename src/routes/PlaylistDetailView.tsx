@@ -11,10 +11,21 @@ import {
 import { usePlayerStore } from '@/stores/playerStore';
 import { Artwork } from '@/components/shared/Artwork';
 import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
 
 export function PlaylistDetailView() {
   const { playlistId } = useParams({ strict: false }) as { playlistId: string };
@@ -103,11 +114,29 @@ export function PlaylistDetailView() {
               <Shuffle className="h-3.5 w-3.5" /> Shuffle
             </Button>
             <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}>
-              <Pencil className="h-3.5 w-3.5" /> Edit
+              <Pencil className="size-3.5" /> Edit
             </Button>
-            <Button size="sm" variant="ghost" className="text-danger hover:text-danger" onClick={handleDelete}>
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button size="sm" variant="ghost" className="text-danger hover:text-danger">
+                  <Trash2 className="size-3.5" /> Delete
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Delete “{playlist.name}”?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    This removes the playlist from your library. Your underlying audio files are not deleted.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction variant="destructive" onClick={handleDelete}>
+                    Delete Playlist
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
           </div>
         </div>
       </div>

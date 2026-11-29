@@ -318,7 +318,7 @@ pub async fn handle_endpoint(
                                 })
                             })
                             .collect();
-                        return subsonic_ok(
+                        subsonic_ok(
                             format,
                             json!({
                                 "directory": {
@@ -327,9 +327,9 @@ pub async fn handle_endpoint(
                                     "child": children
                                 }
                             }),
-                        );
+                        )
                     }
-                    Err(e) => return subsonic_error(format, 0, e),
+                    Err(e) => subsonic_error(format, 0, e),
                 }
             } else if id.starts_with("ar-") {
                 match state.db.get_artist(&user.id, id) {
@@ -353,7 +353,7 @@ pub async fn handle_endpoint(
                                 })
                             })
                             .collect();
-                        return subsonic_ok(
+                        subsonic_ok(
                             format,
                             json!({
                                 "directory": {
@@ -363,15 +363,15 @@ pub async fn handle_endpoint(
                                     "child": children
                                 }
                             }),
-                        );
+                        )
                     }
-                    Ok(None) => return subsonic_error(format, 70, "Directory not found"),
-                    Err(e) => return subsonic_error(format, 0, e),
+                    Ok(None) => subsonic_error(format, 70, "Directory not found"),
+                    Err(e) => subsonic_error(format, 0, e),
                 }
             } else {
                 match state.db.get_album(&user.id, id) {
                     Ok(Some(album)) => {
-                        return subsonic_ok(
+                        subsonic_ok(
                             format,
                             json!({
                                 "directory": {
@@ -381,10 +381,10 @@ pub async fn handle_endpoint(
                                     "child": album.song.unwrap_or_default()
                                 }
                             }),
-                        );
+                        )
                     }
-                    Ok(None) => return subsonic_error(format, 70, "Directory not found"),
-                    Err(e) => return subsonic_error(format, 0, e),
+                    Ok(None) => subsonic_error(format, 70, "Directory not found"),
+                    Err(e) => subsonic_error(format, 0, e),
                 }
             }
         }
@@ -660,7 +660,7 @@ pub async fn handle_endpoint(
                     if let Ok(mut val) = serde_json::to_value(&song) {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("username".to_string(), json!(item.username));
-                            let mins = ((now - item.updated_at_ms) / 60_000) as u64;
+                            let mins = (now - item.updated_at_ms) / 60_000;
                             obj.insert("minutesAgo".to_string(), json!(mins));
                             obj.insert("playerId".to_string(), json!(1));
                             obj.insert("playerName".to_string(), json!(item.player_name));

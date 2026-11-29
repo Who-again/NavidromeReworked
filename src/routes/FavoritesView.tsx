@@ -1,8 +1,9 @@
 import { Link } from '@tanstack/react-router';
-import { User } from 'lucide-react';
+import { Disc3, User, Users } from 'lucide-react';
 import { useStarredQuery } from '@/lib/subsonic/queries';
 import { AlbumCard } from '@/components/shared/AlbumCard';
 import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 export function FavoritesView() {
@@ -35,9 +36,15 @@ export function FavoritesView() {
 
           <TabsContent value="albums">
             {albums.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
-                No starred albums yet
-              </div>
+              <Empty className="border border-dashed border-border">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Disc3 />
+                  </EmptyMedia>
+                  <EmptyTitle>No starred albums yet</EmptyTitle>
+                  <EmptyDescription>Heart an album to pin it to your favorites.</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             ) : (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
                 {albums.map((album) => (
@@ -49,9 +56,15 @@ export function FavoritesView() {
 
           <TabsContent value="artists">
             {artists.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
-                No starred artists yet
-              </div>
+              <Empty className="border border-dashed border-border">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Users />
+                  </EmptyMedia>
+                  <EmptyTitle>No starred artists yet</EmptyTitle>
+                  <EmptyDescription>Star an artist from their page to access them quickly here.</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             ) : (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
                 {artists.map((artist) => (

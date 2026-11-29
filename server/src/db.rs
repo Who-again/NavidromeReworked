@@ -7,6 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub type SearchResults = (Vec<SubsonicArtistDto>, Vec<SubsonicAlbumDto>, Vec<SubsonicSongDto>);
+type PlayQueueRow = (Option<String>, Option<i64>, String, String, String);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserRecord {
@@ -1274,6 +1277,7 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_album_list(
         &self,
         user_id: &str,
@@ -1551,8 +1555,7 @@ impl Database {
         let rows = stmt
             .query_map(params![user_id, g, has_year as i64, fy, ty, size], Self::map_song_row)
             .map_err(|e| e.to_string())?;
-        let res = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
-        res
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
     pub fn get_songs_by_genre(
@@ -1572,8 +1575,7 @@ impl Database {
         let rows = stmt
             .query_map(params![user_id, genre.trim(), count, offset as i64], Self::map_song_row)
             .map_err(|e| e.to_string())?;
-        let res = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
-        res
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
     pub fn get_top_songs(
@@ -1596,8 +1598,7 @@ impl Database {
                 Self::map_song_row,
             )
             .map_err(|e| e.to_string())?;
-        let res = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
-        res
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
     pub fn get_similar_songs(
@@ -1634,10 +1635,10 @@ impl Database {
         let rows = stmt
             .query_map(params![user_id, id, count], Self::map_song_row)
             .map_err(|e| e.to_string())?;
-        let res = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
-        res
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         user_id: &str,
@@ -1648,7 +1649,7 @@ impl Database {
         album_offset: usize,
         song_count: usize,
         song_offset: usize,
-    ) -> Result<(Vec<SubsonicArtistDto>, Vec<SubsonicAlbumDto>, Vec<SubsonicSongDto>), String> {
+    ) -> Result<SearchResults, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let cleaned = raw_query.trim().trim_matches('"').trim();
 
@@ -1821,7 +1822,7 @@ impl Database {
     pub fn get_starred(
         &self,
         user_id: &str,
-    ) -> Result<(Vec<SubsonicArtistDto>, Vec<SubsonicAlbumDto>, Vec<SubsonicSongDto>), String> {
+    ) -> Result<SearchResults, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let ar_sql = Self::artist_select_sql("WHERE us.starred_at IS NOT NULL", "ORDER BY us.starred_at DESC");
         let artists = conn
@@ -1954,7 +1955,7 @@ impl Database {
     }
 
     pub fn get_play_queue(&self, user_id: &str, username: &str) -> Result<Option<PlayQueueDto>, String> {
-        let row: Option<(Option<String>, Option<i64>, String, String, String)> = {
+        let row: Option<PlayQueueRow> = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.query_row(
                 "SELECT current_song_id, position_ms, song_ids_json, changed_by, updated_at
@@ -2151,6 +2152,7 @@ impl Database {
             .ok_or_else(|| "Playlist disappeared after save".to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_playlist(
         &self,
         user_id: &str,

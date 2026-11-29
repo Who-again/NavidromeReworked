@@ -347,7 +347,7 @@ pub async fn api_auth_middleware(
     ) {
         Ok(authed) => {
             req.extensions_mut().insert(authed);
-            return next.run(req).await;
+            next.run(req).await
         }
         Err((_code, msg)) => {
             // Optional legacy fallback when NAVIDROME_INTERNAL_URL is explicitly set and user isn't local
@@ -375,7 +375,7 @@ pub async fn api_auth_middleware(
                     }
                 }
             }
-            return json_error(StatusCode::UNAUTHORIZED, msg);
+            json_error(StatusCode::UNAUTHORIZED, msg)
         }
     }
 }

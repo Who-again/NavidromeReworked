@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   Download,
+  DownloadCloud,
   FolderOpen,
   Link2,
   ListMusic,
-  Loader2,
   RefreshCw,
   RotateCcw,
   Search,
@@ -32,13 +33,18 @@ import {
   type YtdlpSearchCandidate,
   type YtdlpSystemStatus,
 } from '@/lib/ytdlp/client';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Label } from '@/components/ui/label';
+import { Progress } from '@/components/ui/progress';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Spinner } from '@/components/ui/spinner';
 
 const PRESET_STORAGE_KEY = 'navidrome-reworked-ytdlp-presets-v1';
 
@@ -368,16 +374,18 @@ export function ImporterView() {
       </div>
 
       {statusError && (
-        <div className="rounded-lg border border-danger-border bg-danger-surface p-3 text-xs font-medium text-danger-text">
-          Companion backend unavailable: {statusError}
-        </div>
+        <Alert variant="destructive">
+          <AlertCircle className="size-4" />
+          <AlertTitle className="text-xs">Companion Backend Unavailable</AlertTitle>
+          <AlertDescription className="text-xs">{statusError}</AlertDescription>
+        </Alert>
       )}
 
       {status && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/40 px-3.5 py-2 text-xs">
           <span className="flex items-center gap-2 text-muted-foreground">
-            <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
-            Destination: <code className="font-mono text-zinc-200">{status.musicLibraryPath}</code>
+            <FolderOpen className="size-3.5" />
+            Destination: <code className="font-mono text-foreground">{status.musicLibraryPath}</code>
           </span>
           <Badge variant={status.musicLibraryWritable ? 'success' : 'destructive'} className="text-[10px]">
             {status.musicLibraryWritable ? 'Writable' : 'Read-Only / Missing'}
@@ -392,25 +400,26 @@ export function ImporterView() {
             <CardHeader className="pb-3">
               <CardTitle className="text-sm">Search or Paste Media URL</CardTitle>
               <CardDescription className="text-xs">
-                Supports YouTube search queries, YouTube / YT Music tracks & playlists, SoundCloud, and Bandcamp
+                Supports YouTube search queries, YouTube / YT Music tracks &amp; playlists, SoundCloud, and Bandcamp
               </CardDescription>
             </CardHeader>
             <CardContent>
               <form onSubmit={handleLookup} className="flex gap-2">
-                <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-                  <Input
+                <InputGroup className="h-9 flex-1">
+                  <InputGroupAddon align="inline-start">
+                    <Search className="size-4" />
+                  </InputGroupAddon>
+                  <InputGroupInput
                     id="ytdlp-search"
                     name="ytdlpSearch"
                     aria-label="Search or Paste Media URL"
                     placeholder="Search 'Daft Punk Instant Crush' or paste https://..."
                     value={queryInput}
                     onChange={(e) => setQueryInput(e.target.value)}
-                    className="pl-9"
                   />
-                </div>
+                </InputGroup>
                 <Button type="submit" disabled={searching || !queryInput.trim()}>
-                  {searching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
+                  {searching ? <Spinner /> : <Link2 className="size-4" />}
                   {searching ? 'Fetching...' : 'Lookup'}
                 </Button>
               </form>
@@ -611,26 +620,35 @@ export function ImporterView() {
             </CardHeader>
             <CardContent className="space-y-2.5">
               {jobs.length === 0 ? (
-                <div className="rounded-md border border-dashed border-border py-8 text-center text-xs text-muted-foreground">
-                  No import jobs yet
-                </div>
+                <Empty className="border border-dashed border-border py-8">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <DownloadCloud />
+                    </EmptyMedia>
+                    <EmptyTitle className="text-xs">No import jobs yet</EmptyTitle>
+                    <EmptyDescription className="text-[11px]">
+                      Look up a track or playlist to queue downloads.
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
               ) : (
                 jobs.map((job) => (
-                  <div key={job.id} className="space-y-2 rounded-md border border-border bg-zinc-950/60 p-3">
+                  <div key={job.id} className="space-y-2 rounded-md border border-border bg-background/60 p-3">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 space-y-1">
-                        <p className="truncate text-xs font-medium text-zinc-100">{job.title}</p>
+                        <p className="truncate text-xs font-medium text-foreground">{job.title}</p>
                         <p className="truncate text-[11px] text-muted-foreground">
                           {job.artist} · {job.album}
                         </p>
                         <div className="flex flex-wrap gap-1">
                           {getJobOptionPills(job.options).map((pill) => (
-                            <span
+                            <Badge
                               key={pill}
-                              className="rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[9px] text-zinc-400"
+                              variant="outline"
+                              className="px-1.5 py-0 font-mono text-[9px] text-muted-foreground"
                             >
                               {pill}
-                            </span>
+                            </Badge>
                           ))}
                         </div>
                       </div>
@@ -640,46 +658,44 @@ export function ImporterView() {
                           <button
                             type="button"
                             onClick={() => handleRetryJob(job)}
-                            className="p-0.5 text-zinc-400 hover:text-brand cursor-pointer"
+                            className="p-0.5 text-muted-foreground hover:text-brand cursor-pointer"
                             title="Retry with current options"
                             aria-label={`Retry ${job.title}`}
                           >
-                            <RotateCcw className="h-3.5 w-3.5" />
+                            <RotateCcw className="size-3.5" />
                           </button>
                         )}
                         {job.status === 'completed' ? (
-                          <CheckCircle2 className="h-4 w-4 text-success" />
+                          <CheckCircle2 className="size-4 text-success" />
                         ) : job.status === 'failed' || job.status === 'cancelled' ? (
-                          <XCircle className="h-4 w-4 text-danger" />
+                          <XCircle className="size-4 text-danger" />
                         ) : (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-300" />
+                          <Spinner className="size-3.5 text-foreground" />
                         )}
                         <button
                           type="button"
                           onClick={() => cancelYtdlpJob(job.id)}
-                          className="p-0.5 text-zinc-500 hover:text-zinc-100 cursor-pointer"
+                          className="p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
                           title={job.status === 'downloading' ? 'Cancel job' : 'Dismiss'}
                           aria-label={job.status === 'downloading' ? `Cancel ${job.title}` : `Dismiss ${job.title}`}
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="size-3.5" />
                         </button>
                       </div>
                     </div>
 
                     <div className="space-y-1">
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                        <div
-                          className={cn(
-                            'h-full transition-all duration-200',
-                            job.status === 'completed'
-                              ? 'bg-brand'
-                              : job.status === 'failed'
-                                ? 'bg-destructive'
-                                : 'bg-zinc-100',
-                          )}
-                          style={{ width: `${job.percent}%` }}
-                        />
-                      </div>
+                      <Progress
+                        value={job.percent}
+                        className={cn(
+                          'h-1.5',
+                          job.status === 'completed'
+                            ? '[&_[data-slot=progress-indicator]]:bg-brand'
+                            : job.status === 'failed'
+                              ? '[&_[data-slot=progress-indicator]]:bg-destructive'
+                              : '[&_[data-slot=progress-indicator]]:bg-foreground',
+                        )}
+                      />
                       <div className="flex items-center justify-between font-mono text-[10px] tabular-nums text-muted-foreground">
                         <span>{job.stage}</span>
                         <span>
