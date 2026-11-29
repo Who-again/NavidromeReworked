@@ -124,7 +124,7 @@ export function RightDrawer() {
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-6 px-2 text-[11px] text-zinc-400 hover:text-red-400"
+                className="h-6 px-2 text-[11px] text-zinc-400 hover:text-danger"
                 disabled={queue.length === 0}
                 onClick={clearQueue}
               >
@@ -193,7 +193,7 @@ export function RightDrawer() {
                         <button
                           type="button"
                           onClick={() => removeFromQueue(idx)}
-                          className="p-0.5 text-zinc-500 hover:text-red-400 cursor-pointer"
+                          className="p-0.5 text-zinc-500 hover:text-danger cursor-pointer"
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -255,7 +255,7 @@ export function RightDrawer() {
                       className={cn(
                         'block w-full text-left text-sm leading-relaxed transition-all',
                         lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-zinc-100',
-                        isActive ? 'font-semibold text-white scale-[1.01]' : 'text-zinc-500',
+                        isActive ? 'font-semibold text-foreground scale-[1.01]' : 'text-zinc-500',
                       )}
                     >
                       {line.value || '···'}

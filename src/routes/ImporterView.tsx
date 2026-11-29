@@ -368,7 +368,7 @@ export function ImporterView() {
       </div>
 
       {statusError && (
-        <div className="rounded-lg border border-red-900/60 bg-red-950/30 p-3 text-xs text-red-300">
+        <div className="rounded-lg border border-danger-border bg-danger-surface p-3 text-xs font-medium text-danger-text">
           Companion backend unavailable: {statusError}
         </div>
       )}
@@ -648,9 +648,9 @@ export function ImporterView() {
                           </button>
                         )}
                         {job.status === 'completed' ? (
-                          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                          <CheckCircle2 className="h-4 w-4 text-success" />
                         ) : job.status === 'failed' || job.status === 'cancelled' ? (
-                          <XCircle className="h-4 w-4 text-red-400" />
+                          <XCircle className="h-4 w-4 text-danger" />
                         ) : (
                           <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-300" />
                         )}
@@ -674,7 +674,7 @@ export function ImporterView() {
                             job.status === 'completed'
                               ? 'bg-brand'
                               : job.status === 'failed'
-                                ? 'bg-red-500'
+                                ? 'bg-destructive'
                                 : 'bg-zinc-100',
                           )}
                           style={{ width: `${job.percent}%` }}
@@ -688,7 +688,7 @@ export function ImporterView() {
                           {job.eta ? ` · ETA ${job.eta}` : ''}
                         </span>
                       </div>
-                      {job.error && <p className="text-[11px] text-red-400">{job.error}</p>}
+                      {job.error && <p className="text-[11px] font-medium text-danger">{job.error}</p>}
                     </div>
                   </div>
                 ))

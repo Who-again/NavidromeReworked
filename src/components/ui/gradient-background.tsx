@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
+import { useSettingsStore } from '@/stores/settingsStore';
 
 const VERTEX_SHADER = `#version 300 es
 in vec2 a_position;
@@ -129,7 +130,15 @@ export function GradientBackground({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pointerRef = useRef({ x: 0.72, y: 0.35, targetX: 0.72, targetY: 0.35 });
+  const gradient = useSettingsStore((s) => s.resolvedTheme.gradient);
+  const gradientRef = useRef(gradient);
+  const redrawRef = useRef<(() => void) | null>(null);
   const [webglSupported, setWebglSupported] = useState(true);
+
+  useEffect(() => {
+    gradientRef.current = gradient;
+    redrawRef.current?.();
+  }, [gradient]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -210,18 +219,24 @@ export function GradientBackground({
       const p = pointerRef.current;
       p.x += (p.targetX - p.x) * 0.06;
       p.y += (p.targetY - p.y) * 0.06;
+      const g = gradientRef.current;
 
       gl.useProgram(program);
       gl.uniform1f(uTime, (nowMs - startMs) / 1000);
       gl.uniform2f(uRes, canvas.width, canvas.height);
       gl.uniform2f(uPointer, p.x, p.y);
-      // Dark Obsidian + #BCFF1F Lime Aurora palette
-      gl.uniform3f(uC0, 0.035, 0.035, 0.043); // #09090b
-      gl.uniform3f(uC1, 0.055, 0.085, 0.042); // #0e160b
-      gl.uniform3f(uC2, 0.145, 0.245, 0.065); // #253e11
-      gl.uniform3f(uC3, 0.737, 1.0, 0.122); // #BCFF1F
+      gl.uniform3f(uC0, g.c0[0], g.c0[1], g.c0[2]);
+      gl.uniform3f(uC1, g.c1[0], g.c1[1], g.c1[2]);
+      gl.uniform3f(uC2, g.c2[0], g.c2[1], g.c2[2]);
+      gl.uniform3f(uC3, g.c3[0], g.c3[1], g.c3[2]);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+
+    redrawRef.current = () => {
+      if (reducedMotion || !rafId) {
+        drawFrame(performance.now());
+      }
     };
 
     const loop = (nowMs: number) => {
@@ -256,6 +271,7 @@ export function GradientBackground({
     }
 
     return () => {
+      redrawRef.current = null;
       resizeObserver.disconnect();
       intersectionObserver.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
@@ -279,7 +295,8 @@ export function GradientBackground({
       }}
       className={cn(
         'relative overflow-hidden',
-        !webglSupported && 'bg-[radial-gradient(circle_at_85%_20%,rgba(188,255,31,0.18),rgba(9,9,11,0.96)_60%)]',
+        !webglSupported &&
+          'bg-[radial-gradient(circle_at_85%_20%,color-mix(in_oklab,var(--nr-brand)_22%,transparent),color-mix(in_oklab,var(--nr-background)_96%,transparent)_60%)]',
         className,
       )}
     >

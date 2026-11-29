@@ -22,7 +22,7 @@ export function AppShell() {
   });
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#050507] p-2 text-foreground">
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-frame p-2 text-foreground">
       <div className="flex-1 overflow-hidden">
         <ResizablePanelGroup direction="horizontal">
           <ResizablePanel

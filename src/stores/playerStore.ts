@@ -49,6 +49,7 @@ interface PlayerState {
   setStreamQuality: (quality: StreamQualityId) => void;
   setReplayGainMode: (mode: ReplayGainMode) => void;
   setReplayGainPreAmp: (db: number) => void;
+  resetPlaybackSettings: () => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
   toggleRightPanelTab: (tab: Exclude<RightPanelTab, null>) => void;
   setFullscreenOpen: (open: boolean) => void;
@@ -306,6 +307,16 @@ export const usePlayerStore = create<PlayerState>()(
       setReplayGainPreAmp: (db) => {
         set({ replayGainPreAmp: db });
         playerEngine.setReplayGain(get().replayGainMode, db);
+      },
+
+      resetPlaybackSettings: () => {
+        set({
+          streamQuality: 'raw',
+          replayGainMode: 'track',
+          replayGainPreAmp: 0,
+        });
+        playerEngine.setStreamQuality('raw');
+        playerEngine.setReplayGain('track', 0);
       },
 
       setRightPanelTab: (tab) => {

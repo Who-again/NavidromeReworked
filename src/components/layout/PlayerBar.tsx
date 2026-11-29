@@ -130,7 +130,7 @@ export function PlayerBar() {
           onMouseEnter={revealNow}
           aria-label="Show media player"
           className={cn(
-            'pointer-events-auto mb-0.5 flex items-center gap-2 rounded-full border border-zinc-800/90 bg-zinc-950/90 px-3.5 py-1.5 text-xs text-zinc-200 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-all duration-300 ease-out hover:border-zinc-700 hover:bg-zinc-900 cursor-pointer',
+            'pointer-events-auto mb-0.5 flex items-center gap-2 rounded-full border border-zinc-800/90 bg-zinc-950/90 px-3.5 py-1.5 text-xs text-zinc-200 shadow-[var(--nr-pill-shadow)] backdrop-blur-xl transition-all duration-300 ease-out hover:border-zinc-700 hover:bg-zinc-900 cursor-pointer',
             isShown
               ? 'pointer-events-none translate-y-4 opacity-0 scale-95'
               : 'translate-y-0 opacity-100 scale-100',
@@ -139,7 +139,7 @@ export function PlayerBar() {
           <span
             className={cn(
               'h-2 w-2 rounded-full',
-              isPlaying ? 'animate-pulse bg-brand shadow-[0_0_8px_#bcff1f]' : 'bg-zinc-500',
+              isPlaying ? 'animate-pulse bg-brand shadow-[0_0_8px_var(--nr-brand)]' : 'bg-zinc-500',
             )}
           />
           <span className="max-w-[240px] truncate font-medium">{miniLabel}</span>
@@ -158,7 +158,7 @@ export function PlayerBar() {
             setHovered(false);
           }}
           className={cn(
-            'pointer-events-auto relative w-full max-w-5xl overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/85 px-4 py-2.5 shadow-[0_20px_55px_rgba(0,0,0,0.8)] backdrop-blur-xl transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]',
+            'pointer-events-auto relative w-full max-w-5xl overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/85 px-4 py-2.5 shadow-[var(--nr-dock-shadow)] backdrop-blur-xl transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]',
             isShown
               ? 'translate-y-0 opacity-100 scale-100'
               : 'pointer-events-none translate-y-[calc(100%+28px)] opacity-0 scale-[0.98]',
@@ -241,7 +241,7 @@ export function PlayerBar() {
               ) : radioStation ? (
                 <div className="flex items-center gap-3">
                   <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-border bg-zinc-900">
-                    <Radio className="h-5 w-5 text-emerald-400" />
+                    <Radio className="h-5 w-5 text-success" />
                   </div>
                   <div className="min-w-0">
                     <p className="truncate text-xs font-semibold text-zinc-100">{radioStation.name}</p>
@@ -369,7 +369,7 @@ export function PlayerBar() {
                           className={cn(
                             'flex w-full items-center justify-between rounded px-2 py-1 text-xs cursor-pointer',
                             streamQuality === preset.id
-                              ? 'bg-accent font-medium text-white'
+                              ? 'bg-accent font-medium text-foreground'
                               : 'text-zinc-400 hover:bg-accent/50',
                           )}
                         >

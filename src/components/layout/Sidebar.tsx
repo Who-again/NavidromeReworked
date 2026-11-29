@@ -114,7 +114,7 @@ export function Sidebar() {
               </DropdownMenuItem>
             ))}
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={logout} className="text-red-400 focus:text-red-300">
+            <DropdownMenuItem onClick={logout} className="text-danger focus:text-danger">
               <LogOut className="h-3.5 w-3.5" /> Switch / Sign Out
             </DropdownMenuItem>
           </DropdownMenuContent>

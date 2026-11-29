@@ -105,7 +105,7 @@ export function PlaylistDetailView() {
             <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}>
               <Pencil className="h-3.5 w-3.5" /> Edit
             </Button>
-            <Button size="sm" variant="ghost" className="text-red-400 hover:text-red-300" onClick={handleDelete}>
+            <Button size="sm" variant="ghost" className="text-danger hover:text-danger" onClick={handleDelete}>
               <Trash2 className="h-3.5 w-3.5" /> Delete
             </Button>
           </div>

@@ -181,7 +181,7 @@ export function FullscreenPlayer() {
                       className={cn(
                         'block w-full text-left text-xl leading-snug transition-all duration-200',
                         lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-zinc-200',
-                        active ? 'font-semibold text-white' : 'text-zinc-600',
+                        active ? 'font-semibold text-foreground' : 'text-zinc-600',
                       )}
                     >
                       {line.value || '···'}

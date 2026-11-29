@@ -97,7 +97,7 @@ export function RadioView() {
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-zinc-500 hover:text-red-400"
+                    className="h-7 w-7 text-zinc-500 hover:text-danger"
                     onClick={() => remove.mutate(st.id)}
                   >
                     <Trash2 className="h-3.5 w-3.5" />

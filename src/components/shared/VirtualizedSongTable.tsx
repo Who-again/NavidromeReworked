@@ -190,7 +190,7 @@ export function VirtualizedSongTable({
                           e.stopPropagation();
                           onRemoveAtIndex(index);
                         }}
-                        className="p-1 text-zinc-500 hover:text-red-400 cursor-pointer"
+                        className="p-1 text-zinc-500 hover:text-danger cursor-pointer"
                         title="Remove from playlist"
                       >
                         <Trash2 className="h-3.5 w-3.5" />

@@ -47,7 +47,7 @@ export function LoginScreen() {
 
   return (
     <div className="relative flex min-h-screen w-full items-center justify-center bg-background p-4">
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_0%,rgba(255,255,255,0.05),transparent_55%)]" />
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_0%,color-mix(in_oklab,var(--nr-brand)_9%,transparent),transparent_55%)]" />
 
       <div className="relative z-10 w-full max-w-md space-y-4">
         <div className="flex items-center justify-between px-1">
@@ -97,8 +97,8 @@ export function LoginScreen() {
                   required
                 />
                 {showMixedContentWarning && (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-900/60 bg-amber-950/30 p-2.5 text-[11px] text-amber-200">
-                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <div className="flex items-start gap-2 rounded-md border border-warning-border bg-warning-surface p-2.5 text-[11px] text-warning-text">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
                     <span>
                       This page is loaded over HTTPS. Browsers block plain <code>http://</code> API requests
                       (Mixed Content). Use your HTTPS Caddy URL or same-origin proxy path.
@@ -178,7 +178,7 @@ export function LoginScreen() {
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="h-7 w-7 text-muted-foreground hover:text-red-400"
+                        className="h-7 w-7 text-muted-foreground hover:text-danger"
                         onClick={() => removeSession(s.id)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />

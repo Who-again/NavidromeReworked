@@ -63,7 +63,7 @@ export function SharesView() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="text-zinc-500 hover:text-red-400"
+                  className="text-zinc-500 hover:text-danger"
                   onClick={() => remove.mutate(share.id)}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
