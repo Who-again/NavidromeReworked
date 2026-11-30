@@ -10,7 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Sparkles,
+  Tags,
   Trash2,
   X,
   XCircle,
@@ -476,7 +476,7 @@ export function ImporterView() {
                     {playlistTitle ? `Playlist: ${playlistTitle}` : `Results (${candidates.length})`}
                   </h2>
                   <Badge variant="secondary" className="shrink-0 text-[10px]">
-                    <Sparkles className="mr-1 h-3 w-3" /> Auto-Cleaned Tags
+                    <Tags className="mr-1 h-3 w-3" /> Auto-Cleaned Tags
                   </Badge>
                 </div>
                 {candidates.length > 1 && (

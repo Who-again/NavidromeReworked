@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router';
-import { Heart, Play, Sparkles } from 'lucide-react';
+import { Heart, ListEnd, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SubsonicAlbum } from '@/lib/subsonic/types';
 import { useAuthStore } from '@/stores/authStore';
@@ -83,7 +83,7 @@ export function AlbumCard({ album }: { album: SubsonicAlbum }) {
           <Play className="h-3.5 w-3.5" /> Play Album
         </ContextMenuItem>
         <ContextMenuItem onClick={handleQueue}>
-          <Sparkles className="h-3.5 w-3.5" /> Add Album to Queue
+          <ListEnd className="h-3.5 w-3.5" /> Add Album to Queue
         </ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem

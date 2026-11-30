@@ -6,8 +6,10 @@ import { formatDuration } from '@/lib/utils';
 import {
   useDeletePlaylistMutation,
   usePlaylistQuery,
+  useReorderPlaylistMutation,
   useUpdatePlaylistMutation,
 } from '@/lib/subsonic/queries';
+import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
 import { Artwork } from '@/components/shared/Artwork';
 import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
@@ -30,8 +32,10 @@ import { Switch } from '@/components/ui/switch';
 export function PlaylistDetailView() {
   const { playlistId } = useParams({ strict: false }) as { playlistId: string };
   const navigate = useNavigate();
+  const activeSession = useAuthStore((s) => s.getActiveSession());
   const { data: playlist, isLoading } = usePlaylistQuery(playlistId);
   const updatePlaylist = useUpdatePlaylistMutation();
+  const reorderPlaylist = useReorderPlaylistMutation();
   const deletePlaylist = useDeletePlaylistMutation();
   const playTracks = usePlayerStore((s) => s.playTracks);
 
@@ -52,6 +56,31 @@ export function PlaylistDetailView() {
   if (!playlist) return <div className="text-xs text-muted-foreground">Playlist not found.</div>;
 
   const songs = playlist.entry ?? [];
+  const canEdit =
+    !playlist.owner ||
+    !activeSession?.username ||
+    playlist.owner.toLowerCase() === activeSession.username.toLowerCase();
+
+  const handleReorder = (fromIndex: number, toIndex: number) => {
+    if (
+      !canEdit ||
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= songs.length ||
+      toIndex >= songs.length
+    ) {
+      return;
+    }
+    const next = songs.slice();
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    reorderPlaylist.mutate({
+      playlistId: playlist.id,
+      songIds: next.map((s) => s.id),
+      optimisticEntries: next,
+    });
+  };
 
   const handleSaveMeta = async () => {
     await updatePlaylist.mutateAsync({
@@ -113,39 +142,47 @@ export function PlaylistDetailView() {
             >
               <Shuffle className="h-3.5 w-3.5" /> Shuffle
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}>
-              <Pencil className="size-3.5" /> Edit
-            </Button>
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button size="sm" variant="ghost" className="text-danger hover:text-danger">
-                  <Trash2 className="size-3.5" /> Delete
+            {canEdit && (
+              <>
+                <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}>
+                  <Pencil className="size-3.5" /> Edit
                 </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Delete “{playlist.name}”?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    This removes the playlist from your library. Your underlying audio files are not deleted.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction variant="destructive" onClick={handleDelete}>
-                    Delete Playlist
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+                <AlertDialog>
+                  <AlertDialogTrigger asChild>
+                    <Button size="sm" variant="ghost" className="text-danger hover:text-danger">
+                      <Trash2 className="size-3.5" /> Delete
+                    </Button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>Delete “{playlist.name}”?</AlertDialogTitle>
+                      <AlertDialogDescription>
+                        This removes the playlist from your library. Your underlying audio files are not deleted.
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>Cancel</AlertDialogCancel>
+                      <AlertDialogAction variant="destructive" onClick={handleDelete}>
+                        Delete Playlist
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
+              </>
+            )}
           </div>
         </div>
       </div>
 
       <VirtualizedSongTable
         songs={songs}
+        useRowIndex
         maxHeight="calc(100vh - 340px)"
-        onRemoveAtIndex={(idx) =>
-          updatePlaylist.mutate({ playlistId: playlist.id, songIndexToRemove: [idx] })
+        onReorder={canEdit ? handleReorder : undefined}
+        onRemoveAtIndex={
+          canEdit
+            ? (idx) => updatePlaylist.mutate({ playlistId: playlist.id, songIndexToRemove: [idx] })
+            : undefined
         }
       />
     </div>

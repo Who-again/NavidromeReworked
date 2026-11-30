@@ -909,3 +909,243 @@ async fn full_subsonic_opensubsonic_symfonium_and_plugins_e2e() {
         .unwrap();
     assert_eq!(del_user.status(), reqwest::StatusCode::OK);
 }
+
+fn create_solid_png(path: &Path, rgb: [u8; 3]) {
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb(rgb));
+    img.save(path).unwrap();
+}
+
+fn classify_quadrant_color(pixel: image::Rgb<u8>) -> &'static str {
+    let [r, g, b] = pixel.0;
+    if r > 180 && g < 80 && b < 80 {
+        "red"
+    } else if g > 180 && r < 80 && b < 80 {
+        "green"
+    } else if b > 180 && r < 80 && g < 80 {
+        "blue"
+    } else if r > 180 && g > 180 && b < 80 {
+        "yellow"
+    } else {
+        "other"
+    }
+}
+
+#[tokio::test]
+async fn playlist_collage_and_reordering_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-rust-pl-collage");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let artist_dir = music_dir.join("Palette Artist");
+    std::fs::create_dir_all(&artist_dir).unwrap();
+
+    let album_specs = [
+        ("Album Red", "Red Track", [240, 20, 20]),
+        ("Album Green", "Green Track", [20, 240, 20]),
+        ("Album Blue", "Blue Track", [20, 20, 240]),
+        ("Album Yellow", "Yellow Track", [240, 240, 20]),
+    ];
+
+    for (idx, (album, title, rgb)) in album_specs.iter().enumerate() {
+        let dir = artist_dir.join(album);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover = sandbox.path().join(format!("cover_{idx}.png"));
+        create_solid_png(&cover, *rgb);
+        let mp3 = dir.join(format!("01 - {title}.mp3"));
+        generate_fixture_mp3(&mp3, &cover, "Palette Artist", album, title, "1");
+    }
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    let scan_res = state.scanner.run_full_scan().await.unwrap();
+    assert_eq!(scan_res.count, 4);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Register initial admin user
+    http.post(format!("{base}/api/auth/setup"))
+        .json(&json!({ "username": "admin", "password": "admin123" }))
+        .send()
+        .await
+        .unwrap();
+
+    // Fetch song IDs via search3
+    let mut s_params = subsonic_qs("admin", "admin123", "json");
+    s_params.push(("query".into(), "".into()));
+    s_params.push(("songCount".into(), "20".into()));
+    let s_res: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&s_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let songs = s_res["subsonic-response"]["searchResult3"]["song"].as_array().unwrap();
+    let find_song = |title: &str| -> String {
+        songs
+            .iter()
+            .find(|s| s["title"] == title)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let s_red = find_song("Red Track");
+    let s_green = find_song("Green Track");
+    let s_blue = find_song("Blue Track");
+    let s_yellow = find_song("Yellow Track");
+
+    // 1. Create playlist with 1 track -> revisioned pl- coverArt
+    let mut cp_params = subsonic_qs("admin", "admin123", "json");
+    cp_params.push(("name".into(), "Collage Mix".into()));
+    cp_params.push(("songId".into(), s_red.clone()));
+    let cp: Value = http
+        .get(format!("{base}/rest/createPlaylist.view"))
+        .query(&cp_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_id = cp["subsonic-response"]["playlist"]["id"].as_str().unwrap().to_string();
+    let cover_1 = cp["subsonic-response"]["playlist"]["coverArt"].as_str().unwrap().to_string();
+    assert!(cover_1.starts_with(&format!("{pl_id}_")), "expected revisioned coverArt, got {cover_1}");
+
+    // Set comment & public flag to confirm reordering preserves them
+    let mut meta_params = subsonic_qs("admin", "admin123", "json");
+    meta_params.push(("playlistId".into(), pl_id.clone()));
+    meta_params.push(("comment".into(), "Studio collage".into()));
+    meta_params.push(("public".into(), "true".into()));
+    http.get(format!("{base}/rest/updatePlaylist.view"))
+        .query(&meta_params)
+        .send()
+        .await
+        .unwrap();
+
+    // Helper to fetch and decode cover art
+    let fetch_cover = |cover_id: String| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            let mut qs = subsonic_qs("admin", "admin123", "json");
+            qs.push(("id".into(), cover_id));
+            qs.push(("size".into(), "100".into()));
+            let resp = http
+                .get(format!("{base}/rest/getCoverArt.view"))
+                .query(&qs)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let bytes = resp.bytes().await.unwrap();
+            image::load_from_memory(&bytes).unwrap().to_rgb8()
+        }
+    };
+
+    // 2. Add 2nd distinct album -> checkerboard [red, green, green, red]
+    let mut add2 = subsonic_qs("admin", "admin123", "json");
+    add2.push(("playlistId".into(), pl_id.clone()));
+    add2.push(("songIdToAdd".into(), s_green.clone()));
+    http.get(format!("{base}/rest/updatePlaylist.view")).query(&add2).send().await.unwrap();
+
+    let mut gp_qs = subsonic_qs("admin", "admin123", "json");
+    gp_qs.push(("id".into(), pl_id.clone()));
+    let gp2: Value = http.get(format!("{base}/rest/getPlaylist.view")).query(&gp_qs).send().await.unwrap().json().await.unwrap();
+    let cover_2 = gp2["subsonic-response"]["playlist"]["coverArt"].as_str().unwrap().to_string();
+    assert_ne!(cover_2, cover_1);
+    let img2 = fetch_cover(cover_2.clone()).await;
+    assert_eq!(classify_quadrant_color(*img2.get_pixel(25, 25)), "red");
+    assert_eq!(classify_quadrant_color(*img2.get_pixel(75, 25)), "green");
+    assert_eq!(classify_quadrant_color(*img2.get_pixel(25, 75)), "green");
+    assert_eq!(classify_quadrant_color(*img2.get_pixel(75, 75)), "red");
+
+    // 3. Add 3rd distinct album -> [red, green, blue, red]
+    let mut add3 = subsonic_qs("admin", "admin123", "json");
+    add3.push(("playlistId".into(), pl_id.clone()));
+    add3.push(("songIdToAdd".into(), s_blue.clone()));
+    http.get(format!("{base}/rest/updatePlaylist.view")).query(&add3).send().await.unwrap();
+    let gp3: Value = http.get(format!("{base}/rest/getPlaylist.view")).query(&gp_qs).send().await.unwrap().json().await.unwrap();
+    let cover_3 = gp3["subsonic-response"]["playlist"]["coverArt"].as_str().unwrap().to_string();
+    assert_ne!(cover_3, cover_2);
+    let img3 = fetch_cover(cover_3.clone()).await;
+    assert_eq!(classify_quadrant_color(*img3.get_pixel(25, 25)), "red");
+    assert_eq!(classify_quadrant_color(*img3.get_pixel(75, 25)), "green");
+    assert_eq!(classify_quadrant_color(*img3.get_pixel(25, 75)), "blue");
+    assert_eq!(classify_quadrant_color(*img3.get_pixel(75, 75)), "red");
+
+    // 4. Add 4th distinct album -> 2x2 [red, green, blue, yellow] and check getPlaylists + bare pl-id
+    let mut add4 = subsonic_qs("admin", "admin123", "json");
+    add4.push(("playlistId".into(), pl_id.clone()));
+    add4.push(("songIdToAdd".into(), s_yellow.clone()));
+    http.get(format!("{base}/rest/updatePlaylist.view")).query(&add4).send().await.unwrap();
+
+    let pls: Value = http
+        .get(format!("{base}/rest/getPlaylists.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cover_4 = pls["subsonic-response"]["playlists"]["playlist"][0]["coverArt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(cover_4, cover_3);
+    let img4 = fetch_cover(cover_4.clone()).await;
+    assert_eq!(classify_quadrant_color(*img4.get_pixel(25, 25)), "red");
+    assert_eq!(classify_quadrant_color(*img4.get_pixel(75, 25)), "green");
+    assert_eq!(classify_quadrant_color(*img4.get_pixel(25, 75)), "blue");
+    assert_eq!(classify_quadrant_color(*img4.get_pixel(75, 75)), "yellow");
+
+    // Bare playlist ID without _rev must also serve the collage
+    let img_bare = fetch_cover(pl_id.clone()).await;
+    assert_eq!(classify_quadrant_color(*img_bare.get_pixel(75, 75)), "yellow");
+
+    // 5. Reorder via POST createPlaylist (application/x-www-form-urlencoded) -> reversed order
+    let mut form_body = vec![
+        ("playlistId".to_string(), pl_id.clone()),
+        ("songId".to_string(), s_yellow.clone()),
+        ("songId".to_string(), s_blue.clone()),
+        ("songId".to_string(), s_green.clone()),
+        ("songId".to_string(), s_red.clone()),
+    ];
+    let _ = &mut form_body;
+    let reordered: Value = http
+        .post(format!("{base}/rest/createPlaylist.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .form(&form_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_reordered = &reordered["subsonic-response"]["playlist"];
+    assert_eq!(pl_reordered["comment"], "Studio collage");
+    assert_eq!(pl_reordered["public"], true);
+    let entries = pl_reordered["entry"].as_array().unwrap();
+    assert_eq!(entries[0]["id"], s_yellow);
+    assert_eq!(entries[1]["id"], s_blue);
+    assert_eq!(entries[2]["id"], s_green);
+    assert_eq!(entries[3]["id"], s_red);
+
+    let cover_reordered = pl_reordered["coverArt"].as_str().unwrap().to_string();
+    assert_ne!(cover_reordered, cover_4);
+    let img_reordered = fetch_cover(cover_reordered).await;
+    assert_eq!(classify_quadrant_color(*img_reordered.get_pixel(25, 25)), "yellow");
+    assert_eq!(classify_quadrant_color(*img_reordered.get_pixel(75, 25)), "blue");
+    assert_eq!(classify_quadrant_color(*img_reordered.get_pixel(25, 75)), "green");
+    assert_eq!(classify_quadrant_color(*img_reordered.get_pixel(75, 75)), "red");
+}

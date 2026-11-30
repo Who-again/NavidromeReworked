@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
-import type { AlbumListType } from './types';
+import type { AlbumListType, SubsonicPlaylist, SubsonicSong } from './types';
 
 function useSubsonicClient() {
   const session = useAuthStore((s) => s.getActiveSession());
@@ -385,6 +385,48 @@ export function useUpdatePlaylistMutation() {
       }
     },
     onError: (err: Error) => toast.error(err.message),
+  });
+}
+
+export function useReorderPlaylistMutation() {
+  const { session, client } = useSubsonicClient();
+  const qc = useQueryClient();
+  return useMutation({
+    onMutate: async (vars: {
+      playlistId: string;
+      songIds: string[];
+      optimisticEntries: SubsonicSong[];
+    }) => {
+      const key = ['playlist', session?.id, vars.playlistId] as const;
+      await qc.cancelQueries({ queryKey: key });
+      const previous = qc.getQueryData<SubsonicPlaylist | null>(key);
+      if (previous) {
+        qc.setQueryData<SubsonicPlaylist>(key, {
+          ...previous,
+          entry: vars.optimisticEntries,
+        });
+      }
+      return { previous, key };
+    },
+    mutationFn: (vars: {
+      playlistId: string;
+      songIds: string[];
+      optimisticEntries: SubsonicSong[];
+    }) => client!.replacePlaylistTracks(vars.playlistId, vars.songIds),
+    onSuccess: (updated, vars) => {
+      if (updated) {
+        qc.setQueryData(['playlist', session?.id, vars.playlistId], updated);
+      } else {
+        qc.invalidateQueries({ queryKey: ['playlist', session?.id, vars.playlistId] });
+      }
+      qc.invalidateQueries({ queryKey: ['playlists'] });
+    },
+    onError: (err: Error, _vars, ctx) => {
+      if (ctx?.previous !== undefined) {
+        qc.setQueryData(ctx.key, ctx.previous);
+      }
+      toast.error(`Failed to reorder playlist: ${err.message}`);
+    },
   });
 }
 

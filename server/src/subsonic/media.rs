@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Cursor, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -8,9 +9,10 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
-use image::imageops::FilterType;
-use image::ImageFormat;
+use image::imageops::{overlay, FilterType};
+use image::{DynamicImage, ImageFormat, RgbImage};
 use lofty::file::TaggedFileExt;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio_util::io::ReaderStream;
@@ -303,15 +305,50 @@ pub async fn handle_get_cover_art(
     size: Option<u32>,
     resp_format: &ResponseFormat,
 ) -> Response {
-    let Ok(Some(info)) = db.resolve_cover_art_song_id(cover_id) else {
-        return subsonic_error(resp_format, 70, "Cover art not found");
-    };
-
     let clamped_size = size.filter(|&s| s > 0).map(|s| s.clamp(32, 2048));
     let cache_dir = data_dir.join("cache").join("covers");
     let size_suffix = clamped_size
         .map(|s| s.to_string())
         .unwrap_or_else(|| "orig".to_string());
+
+    let trimmed = cover_id.trim();
+    let is_explicit_playlist = trimmed.starts_with("pl-");
+    let playlist_songs = if is_explicit_playlist {
+        db.resolve_playlist_cover_art_songs(trimmed).ok().flatten()
+    } else {
+        None
+    };
+
+    if let Some(songs) = playlist_songs {
+        return serve_playlist_cover_collage(
+            music_root,
+            &cache_dir,
+            &songs,
+            clamped_size,
+            &size_suffix,
+            resp_format,
+        )
+        .await;
+    }
+
+    let info = match db.resolve_cover_art_song_id(cover_id) {
+        Ok(Some(info)) => info,
+        _ => {
+            if let Ok(Some(songs)) = db.resolve_playlist_cover_art_songs(trimmed) {
+                return serve_playlist_cover_collage(
+                    music_root,
+                    &cache_dir,
+                    &songs,
+                    clamped_size,
+                    &size_suffix,
+                    resp_format,
+                )
+                .await;
+            }
+            return subsonic_error(resp_format, 70, "Cover art not found");
+        }
+    };
+
     let cache_key = format!("{}_{}_{}", info.id, info.mtime_ms, size_suffix);
     let cache_path = cache_dir.join(&cache_key);
 
@@ -350,6 +387,169 @@ pub async fn handle_get_cover_art(
     }
 
     image_response(final_bytes, final_mime, &cache_key)
+}
+
+async fn serve_playlist_cover_collage(
+    music_root: &Path,
+    cache_dir: &Path,
+    songs: &[SongFileInfo],
+    clamped_size: Option<u32>,
+    size_suffix: &str,
+    resp_format: &ResponseFormat,
+) -> Response {
+    if songs.is_empty() {
+        return subsonic_error(resp_format, 70, "Cover art not found");
+    }
+
+    let mut hasher = Sha256::new();
+    for s in songs {
+        hasher.update(s.id.as_bytes());
+        hasher.update(b":");
+        hasher.update(s.mtime_ms.to_string().as_bytes());
+        hasher.update(b";");
+    }
+    let digest = hex::encode(hasher.finalize());
+    let cache_key = format!("plcollage_{}_{}", &digest[..16], size_suffix);
+    let cache_path = cache_dir.join(&cache_key);
+
+    if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
+        let mime = sniff_image_mime(&cached_bytes);
+        return image_response(cached_bytes, mime, &cache_key);
+    }
+
+    let root_owned = music_root.to_path_buf();
+    let songs_owned = songs.to_vec();
+    let generated = tokio::task::spawn_blocking(move || {
+        build_playlist_collage_bytes(&root_owned, &songs_owned, clamped_size)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((final_bytes, final_mime)) = generated else {
+        return subsonic_error(resp_format, 70, "Cover art not found");
+    };
+
+    if tokio::fs::create_dir_all(cache_dir).await.is_ok() {
+        let _ = tokio::fs::write(&cache_path, &final_bytes).await;
+    }
+
+    image_response(final_bytes, final_mime, &cache_key)
+}
+
+fn build_playlist_collage_bytes(
+    music_root: &Path,
+    songs: &[SongFileInfo],
+    clamped_size: Option<u32>,
+) -> Option<(Vec<u8>, &'static str)> {
+    let mut seen_hashes = HashSet::new();
+    let mut distinct_raw: Vec<(Vec<u8>, &'static str)> = Vec::with_capacity(4);
+
+    for info in songs {
+        if let Some((bytes, mime)) = extract_raw_cover_bytes(music_root, info) {
+            let hash = hex::encode(Sha256::digest(&bytes));
+            if seen_hashes.insert(hash) {
+                distinct_raw.push((bytes, mime));
+                if distinct_raw.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if distinct_raw.is_empty() {
+        return None;
+    }
+
+    if distinct_raw.len() == 1 {
+        let (raw_bytes, raw_mime) = distinct_raw.into_iter().next()?;
+        return if let Some(target_px) = clamped_size {
+            match resize_cover_jpeg(&raw_bytes, target_px) {
+                Some(bytes) => Some((bytes, "image/jpeg")),
+                None => Some((raw_bytes, raw_mime)),
+            }
+        } else {
+            Some((raw_bytes, raw_mime))
+        };
+    }
+
+    let mut decoded: Vec<DynamicImage> = Vec::with_capacity(distinct_raw.len());
+    let mut valid_raw: Vec<(Vec<u8>, &'static str)> = Vec::with_capacity(distinct_raw.len());
+    for (bytes, mime) in distinct_raw {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            decoded.push(img);
+            valid_raw.push((bytes, mime));
+        }
+    }
+
+    if decoded.is_empty() {
+        return None;
+    }
+    if decoded.len() == 1 {
+        let (raw_bytes, raw_mime) = valid_raw.into_iter().next()?;
+        return if let Some(target_px) = clamped_size {
+            match resize_cover_jpeg(&raw_bytes, target_px) {
+                Some(bytes) => Some((bytes, "image/jpeg")),
+                None => Some((raw_bytes, raw_mime)),
+            }
+        } else {
+            Some((raw_bytes, raw_mime))
+        };
+    }
+
+    let target_px = clamped_size.unwrap_or(600);
+    let collage_bytes = compose_playlist_collage(&decoded, target_px)?;
+    Some((collage_bytes, "image/jpeg"))
+}
+
+fn compose_playlist_collage(images: &[DynamicImage], target_px: u32) -> Option<Vec<u8>> {
+    if images.is_empty() || target_px == 0 {
+        return None;
+    }
+
+    if images.len() == 1 {
+        let single = images[0]
+            .resize_to_fill(target_px, target_px, FilterType::Triangle)
+            .to_rgb8();
+        let mut out = Cursor::new(Vec::new());
+        single.write_to(&mut out, ImageFormat::Jpeg).ok()?;
+        return Some(out.into_inner());
+    }
+
+    let indices: [usize; 4] = match images.len() {
+        2 => [0, 1, 1, 0],
+        3 => [0, 1, 2, 0],
+        _ => [0, 1, 2, 3],
+    };
+
+    let left = target_px / 2;
+    let right = target_px - left;
+    let top = target_px / 2;
+    let bottom = target_px - top;
+
+    let placements: [(usize, u32, u32, u32, u32); 4] = [
+        (indices[0], 0, 0, left, top),
+        (indices[1], left, 0, right, top),
+        (indices[2], 0, top, left, bottom),
+        (indices[3], left, top, right, bottom),
+    ];
+
+    let mut canvas = RgbImage::new(target_px, target_px);
+    for (img_idx, x, y, w, h) in placements {
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let tile = images[img_idx]
+            .resize_to_fill(w, h, FilterType::Triangle)
+            .to_rgb8();
+        overlay(&mut canvas, &tile, i64::from(x), i64::from(y));
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(canvas)
+        .write_to(&mut out, ImageFormat::Jpeg)
+        .ok()?;
+    Some(out.into_inner())
 }
 
 fn extract_raw_cover_bytes(music_root: &Path, info: &SongFileInfo) -> Option<(Vec<u8>, &'static str)> {
@@ -432,5 +632,71 @@ mod tests {
         assert!(safe_resolve_music_path(&root, "../etc/passwd").is_err());
         assert!(safe_resolve_music_path(&root, "/etc/passwd").is_err());
         assert!(safe_resolve_music_path(&root, "Artist/Album/track.mp3").is_ok());
+    }
+
+    fn solid_dynamic_image(rgb: [u8; 3]) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, image::Rgb(rgb)))
+    }
+
+    fn dominant_channel(pixel: image::Rgb<u8>) -> usize {
+        if pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80 {
+            0 // Red
+        } else if pixel[1] > 180 && pixel[0] < 80 && pixel[2] < 80 {
+            1 // Green
+        } else if pixel[2] > 180 && pixel[0] < 80 && pixel[1] < 80 {
+            2 // Blue
+        } else if pixel[0] > 180 && pixel[1] > 180 && pixel[2] < 80 {
+            3 // Yellow
+        } else {
+            99
+        }
+    }
+
+    #[test]
+    fn composes_playlist_collage_for_1_2_3_and_4_covers() {
+        let imgs = [
+            solid_dynamic_image([240, 20, 20]),
+            solid_dynamic_image([20, 240, 20]),
+            solid_dynamic_image([20, 20, 240]),
+            solid_dynamic_image([240, 240, 20]),
+        ];
+
+        // 1 cover: full square
+        let c1 = image::load_from_memory(&compose_playlist_collage(&imgs[..1], 100).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(c1.dimensions(), (100, 100));
+        assert_eq!(dominant_channel(*c1.get_pixel(25, 25)), 0);
+        assert_eq!(dominant_channel(*c1.get_pixel(75, 75)), 0);
+
+        // 2 covers: alternating checkerboard [0, 1, 1, 0]
+        let c2 = image::load_from_memory(&compose_playlist_collage(&imgs[..2], 100).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(c2.dimensions(), (100, 100));
+        assert_eq!(dominant_channel(*c2.get_pixel(25, 25)), 0);
+        assert_eq!(dominant_channel(*c2.get_pixel(75, 25)), 1);
+        assert_eq!(dominant_channel(*c2.get_pixel(25, 75)), 1);
+        assert_eq!(dominant_channel(*c2.get_pixel(75, 75)), 0);
+
+        // 3 covers: diagonal alternating [0, 1, 2, 0]
+        let c3 = image::load_from_memory(&compose_playlist_collage(&imgs[..3], 100).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(c3.dimensions(), (100, 100));
+        assert_eq!(dominant_channel(*c3.get_pixel(25, 25)), 0);
+        assert_eq!(dominant_channel(*c3.get_pixel(75, 25)), 1);
+        assert_eq!(dominant_channel(*c3.get_pixel(25, 75)), 2);
+        assert_eq!(dominant_channel(*c3.get_pixel(75, 75)), 0);
+
+        // 4 covers: 2x2 grid [0, 1, 2, 3] (also verify odd target_px = 99)
+        let c4 = image::load_from_memory(&compose_playlist_collage(&imgs[..4], 99).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(c4.dimensions(), (99, 99));
+        assert_eq!(dominant_channel(*c4.get_pixel(20, 20)), 0);
+        assert_eq!(dominant_channel(*c4.get_pixel(75, 20)), 1);
+        assert_eq!(dominant_channel(*c4.get_pixel(20, 75)), 2);
+        assert_eq!(dominant_channel(*c4.get_pixel(75, 75)), 3);
     }
 }

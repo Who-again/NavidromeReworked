@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
 import { usePlayerStore } from '../src/stores/playerStore';
-import { bootstrapTheme, useSettingsStore } from '../src/stores/settingsStore';
+import {
+  bootstrapTheme,
+  SETTINGS_STORAGE_KEY,
+  useSettingsStore,
+} from '../src/stores/settingsStore';
 import { filterSettingsSections, SETTINGS_SECTIONS } from '../src/lib/settings/registry';
 
 describe('settingsStore & settings registry', () => {
   beforeEach(() => {
     localStorage.clear();
+    useSettingsStore.setState({ savedPresets: [] });
     useSettingsStore.getState().resetAppearance();
     usePlayerStore.getState().resetPlaybackSettings();
   });
@@ -120,5 +125,98 @@ describe('settingsStore & settings registry', () => {
     expect(filterSettingsSections('replaygain').map((s) => s.id)).toContain('playback');
     expect(filterSettingsSections('subsonic').map((s) => s.id)).toContain('server');
     expect(filterSettingsSections('nonexistent-xyz')).toEqual([]);
+  });
+
+  it('saves, applies, updates, deletes, and persists multiple custom theme presets', async () => {
+    bootstrapTheme();
+
+    useSettingsStore.getState().setBaseColor('#090e1a');
+    useSettingsStore.getState().setAccentColor('#38bdf8');
+    useSettingsStore.getState().setTokenOverride('border', '#1e293b');
+    useSettingsStore.getState().setCustomCss('.nr-custom { opacity: 0.98; }');
+    useSettingsStore.getState().setCustomCssEnabled(true);
+
+    const p1 = useSettingsStore.getState().saveCustomPreset('Midnight Cyan', 'Navy + sky');
+    expect(p1).not.toBeNull();
+    expect(useSettingsStore.getState().savedPresets).toHaveLength(1);
+    expect(useSettingsStore.getState().appearance.presetId).toBe(p1!.id);
+
+    useSettingsStore.getState().applyPreset('light');
+    useSettingsStore.getState().setAccentColor('#f59e0b');
+    const p2 = useSettingsStore.getState().saveCustomPreset('Daylight Amber');
+    expect(p2).not.toBeNull();
+    expect(useSettingsStore.getState().savedPresets).toHaveLength(2);
+    expect(useSettingsStore.getState().appearance.presetId).toBe(p2!.id);
+
+    // Apply first preset and verify colors, overrides, and custom CSS restore
+    useSettingsStore.getState().applyPreset(p1!.id);
+    const afterApply = useSettingsStore.getState();
+    expect(afterApply.appearance.presetId).toBe(p1!.id);
+    expect(afterApply.appearance.baseColor).toBe('#090e1a');
+    expect(afterApply.appearance.accentColor).toBe('#38bdf8');
+    expect(afterApply.appearance.manualOverridesEnabled).toBe(true);
+    expect(afterApply.appearance.overrides.border).toBe('#1e293b');
+    expect(afterApply.appearance.customCssEnabled).toBe(true);
+    expect(afterApply.appearance.customCss).toContain('.nr-custom');
+
+    // Rename & overwrite p2 with current theme
+    expect(
+      useSettingsStore.getState().updateCustomPreset(p2!.id, {
+        name: 'Daylight Amber v2',
+        description: 'Updated snapshot',
+        overwriteWithCurrent: true,
+      }),
+    ).toBe(true);
+    const updatedP2 = useSettingsStore.getState().savedPresets.find((p) => p.id === p2!.id)!;
+    expect(updatedP2.name).toBe('Daylight Amber v2');
+    expect(updatedP2.description).toBe('Updated snapshot');
+    expect(updatedP2.appearance.baseColor).toBe('#090e1a');
+    expect(useSettingsStore.getState().appearance.presetId).toBe(p2!.id);
+
+    // Resetting appearance keeps saved presets intact
+    useSettingsStore.getState().resetAppearance();
+    expect(useSettingsStore.getState().appearance.presetId).toBe('dark');
+    expect(useSettingsStore.getState().savedPresets).toHaveLength(2);
+
+    // Reapply p1, persist to localStorage, and verify v2 rehydration preserves custom presetId
+    useSettingsStore.getState().applyPreset(p1!.id);
+    const rawPersisted = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    expect(rawPersisted).not.toBeNull();
+    await useSettingsStore.persist.rehydrate();
+    expect(useSettingsStore.getState().appearance.presetId).toBe(p1!.id);
+    expect(useSettingsStore.getState().savedPresets).toHaveLength(2);
+
+    // Delete active preset -> clears presetId without losing current colors
+    useSettingsStore.getState().deleteCustomPreset(p1!.id);
+    expect(useSettingsStore.getState().savedPresets).toHaveLength(1);
+    expect(useSettingsStore.getState().appearance.presetId).toBeNull();
+    expect(useSettingsStore.getState().appearance.baseColor).toBe('#090e1a');
+  });
+
+  it('migrates v1 persisted state cleanly with empty savedPresets', async () => {
+    localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        state: {
+          schemaVersion: 1,
+          appearance: {
+            presetId: 'light',
+            baseColor: '#d0d0d0',
+            accentColor: '#54b443',
+            manualOverridesEnabled: false,
+            overrides: {},
+            customCssEnabled: false,
+            customCss: '',
+          },
+        },
+        version: 1,
+      }),
+    );
+
+    await useSettingsStore.persist.rehydrate();
+    const s = useSettingsStore.getState();
+    expect(s.schemaVersion).toBe(2);
+    expect(s.savedPresets).toEqual([]);
+    expect(s.appearance.presetId).toBe('light');
   });
 });

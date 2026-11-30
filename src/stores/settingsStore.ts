@@ -13,22 +13,39 @@ import {
 } from '@/lib/theme/themeEngine';
 import { usePlayerStore } from './playerStore';
 
-export const SETTINGS_SCHEMA_VERSION = 1;
+export const SETTINGS_SCHEMA_VERSION = 2;
 export const SETTINGS_STORAGE_KEY = 'navidrome-reworked-settings';
+
+export interface SavedThemePreset {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+  appearance: Omit<AppearanceSettings, 'presetId'>;
+}
 
 export interface SettingsExportPayload {
   app: 'NavidromeReworked';
   schemaVersion: number;
   exportedAt: string;
   appearance: AppearanceSettings;
+  savedPresets?: SavedThemePreset[];
 }
 
 interface SettingsState {
   schemaVersion: number;
   appearance: AppearanceSettings;
+  savedPresets: SavedThemePreset[];
   resolvedTheme: ResolvedTheme;
 
-  applyPreset: (presetId: 'dark' | 'light') => void;
+  applyPreset: (presetId: string) => void;
+  saveCustomPreset: (name: string, description?: string) => SavedThemePreset | null;
+  updateCustomPreset: (
+    id: string,
+    updates: { name?: string; description?: string; overwriteWithCurrent?: boolean },
+  ) => boolean;
+  deleteCustomPreset: (id: string) => void;
   setAccentColor: (hex: string) => void;
   setBaseColor: (hex: string) => void;
   setManualOverridesEnabled: (enabled: boolean) => void;
@@ -52,7 +69,38 @@ function findMatchingPresetId(baseColor: string, accentColor: string): string | 
   return match ? match.id : null;
 }
 
-function sanitizeAppearance(input: unknown): AppearanceSettings {
+function isBuiltInPresetId(presetId: string | null): boolean {
+  return Boolean(presetId && THEME_PRESETS.some((p) => p.id === presetId));
+}
+
+function resolvePresetIdAfterModification(current: AppearanceSettings): string | null {
+  return isBuiltInPresetId(current.presetId)
+    ? current.presetId
+    : findMatchingPresetId(current.baseColor, current.accentColor);
+}
+
+function generateCustomPresetId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `custom-${globalThis.crypto.randomUUID()}`;
+  }
+  return `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function snapshotAppearance(appearance: AppearanceSettings): Omit<AppearanceSettings, 'presetId'> {
+  return {
+    baseColor: appearance.baseColor,
+    accentColor: appearance.accentColor,
+    manualOverridesEnabled: appearance.manualOverridesEnabled,
+    overrides: { ...appearance.overrides },
+    customCssEnabled: appearance.customCssEnabled,
+    customCss: appearance.customCss,
+  };
+}
+
+function sanitizeAppearance(
+  input: unknown,
+  savedPresets: readonly SavedThemePreset[] = [],
+): AppearanceSettings {
   if (!input || typeof input !== 'object') {
     return { ...DEFAULT_APPEARANCE, overrides: {} };
   }
@@ -78,9 +126,10 @@ function sanitizeAppearance(input: unknown): AppearanceSettings {
     }
   }
 
+  const rawPresetId = typeof obj.presetId === 'string' ? obj.presetId : null;
   const presetId =
-    typeof obj.presetId === 'string' && THEME_PRESETS.some((p) => p.id === obj.presetId)
-      ? findMatchingPresetId(baseColor, accentColor)
+    rawPresetId && savedPresets.some((p) => p.id === rawPresetId)
+      ? rawPresetId
       : findMatchingPresetId(baseColor, accentColor);
 
   return {
@@ -92,6 +141,55 @@ function sanitizeAppearance(input: unknown): AppearanceSettings {
     customCssEnabled: Boolean(obj.customCssEnabled),
     customCss: typeof obj.customCss === 'string' ? obj.customCss : '',
   };
+}
+
+function sanitizeSavedPresets(input: unknown): SavedThemePreset[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: SavedThemePreset[] = [];
+  const fallbackNow = new Date().toISOString();
+
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!id || !name || seen.has(id)) continue;
+
+    const appSource =
+      obj.appearance && typeof obj.appearance === 'object' ? obj.appearance : obj;
+    const appObj = appSource as Record<string, unknown>;
+    if (
+      typeof appObj.baseColor !== 'string' ||
+      !normalizeHex(appObj.baseColor) ||
+      typeof appObj.accentColor !== 'string' ||
+      !normalizeHex(appObj.accentColor)
+    ) {
+      continue;
+    }
+
+    const sanitizedApp = sanitizeAppearance(appSource);
+    const description =
+      typeof obj.description === 'string' && obj.description.trim()
+        ? obj.description.trim()
+        : undefined;
+    const createdAt =
+      typeof obj.createdAt === 'string' && obj.createdAt.trim() ? obj.createdAt : fallbackNow;
+    const updatedAt =
+      typeof obj.updatedAt === 'string' && obj.updatedAt.trim() ? obj.updatedAt : createdAt;
+
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      description,
+      createdAt,
+      updatedAt,
+      appearance: snapshotAppearance(sanitizedApp),
+    });
+  }
+
+  return out;
 }
 
 function commitAppearance(next: AppearanceSettings): {
@@ -107,22 +205,115 @@ export const useSettingsStore = create<SettingsState>()(
     (set, get) => ({
       schemaVersion: SETTINGS_SCHEMA_VERSION,
       appearance: { ...DEFAULT_APPEARANCE, overrides: {} },
+      savedPresets: [],
       resolvedTheme: resolveTheme(DEFAULT_APPEARANCE),
 
       applyPreset: (presetId) => {
-        const preset = THEME_PRESETS.find((p) => p.id === presetId);
-        if (!preset) return;
+        const builtIn = THEME_PRESETS.find((p) => p.id === presetId);
         const current = get().appearance;
+        if (builtIn) {
+          set(
+            commitAppearance({
+              ...current,
+              presetId: builtIn.id,
+              baseColor: builtIn.baseColor,
+              accentColor: builtIn.accentColor,
+              manualOverridesEnabled: false,
+              overrides: {},
+            }),
+          );
+          return;
+        }
+
+        const custom = get().savedPresets.find((p) => p.id === presetId);
+        if (!custom) return;
         set(
           commitAppearance({
-            ...current,
-            presetId: preset.id,
-            baseColor: preset.baseColor,
-            accentColor: preset.accentColor,
-            manualOverridesEnabled: false,
-            overrides: {},
+            presetId: custom.id,
+            baseColor: custom.appearance.baseColor,
+            accentColor: custom.appearance.accentColor,
+            manualOverridesEnabled: custom.appearance.manualOverridesEnabled,
+            overrides: { ...custom.appearance.overrides },
+            customCssEnabled: custom.appearance.customCssEnabled,
+            customCss: custom.appearance.customCss,
           }),
         );
+      },
+
+      saveCustomPreset: (name, description) => {
+        const trimmedName = name.trim();
+        if (!trimmedName) return null;
+        const trimmedDesc = description?.trim() ? description.trim() : undefined;
+        const now = new Date().toISOString();
+        const id = generateCustomPresetId();
+        const current = get().appearance;
+        const created: SavedThemePreset = {
+          id,
+          name: trimmedName,
+          description: trimmedDesc,
+          createdAt: now,
+          updatedAt: now,
+          appearance: snapshotAppearance(current),
+        };
+        set((state) => ({
+          savedPresets: [...state.savedPresets, created],
+          appearance: {
+            ...state.appearance,
+            presetId: id,
+          },
+        }));
+        return created;
+      },
+
+      updateCustomPreset: (id, updates) => {
+        const existing = get().savedPresets.find((p) => p.id === id);
+        if (!existing) return false;
+        const now = new Date().toISOString();
+        const nextName = updates.name !== undefined ? updates.name.trim() : existing.name;
+        if (!nextName) return false;
+        const nextDesc =
+          updates.description !== undefined
+            ? updates.description.trim() || undefined
+            : existing.description;
+        const currentAppearance = get().appearance;
+        const nextSnapshot = updates.overwriteWithCurrent
+          ? snapshotAppearance(currentAppearance)
+          : existing.appearance;
+
+        set((state) => ({
+          savedPresets: state.savedPresets.map((p) =>
+            p.id === id
+              ? {
+                  ...p,
+                  name: nextName,
+                  description: nextDesc,
+                  updatedAt: now,
+                  appearance: nextSnapshot,
+                }
+              : p,
+          ),
+          appearance: updates.overwriteWithCurrent
+            ? { ...state.appearance, presetId: id }
+            : state.appearance,
+        }));
+        return true;
+      },
+
+      deleteCustomPreset: (id) => {
+        set((state) => {
+          const nextPresets = state.savedPresets.filter((p) => p.id !== id);
+          const nextPresetId =
+            state.appearance.presetId === id
+              ? findMatchingPresetId(state.appearance.baseColor, state.appearance.accentColor)
+              : state.appearance.presetId;
+          return {
+            savedPresets: nextPresets,
+            appearance:
+              nextPresetId !== state.appearance.presetId
+                ? { ...state.appearance, presetId: nextPresetId }
+                : state.appearance,
+          };
+        });
       },
 
       setAccentColor: (hex) => {
@@ -157,6 +348,7 @@ export const useSettingsStore = create<SettingsState>()(
           commitAppearance({
             ...current,
             manualOverridesEnabled: enabled,
+            presetId: resolvePresetIdAfterModification(current),
           }),
         );
       },
@@ -169,6 +361,7 @@ export const useSettingsStore = create<SettingsState>()(
           commitAppearance({
             ...current,
             manualOverridesEnabled: true,
+            presetId: resolvePresetIdAfterModification(current),
             overrides: {
               ...current.overrides,
               [key]: normalized,
@@ -184,6 +377,7 @@ export const useSettingsStore = create<SettingsState>()(
         set(
           commitAppearance({
             ...current,
+            presetId: resolvePresetIdAfterModification(current),
             overrides: nextOverrides,
           }),
         );
@@ -194,6 +388,7 @@ export const useSettingsStore = create<SettingsState>()(
         set(
           commitAppearance({
             ...current,
+            presetId: resolvePresetIdAfterModification(current),
             overrides: {},
           }),
         );
@@ -205,6 +400,7 @@ export const useSettingsStore = create<SettingsState>()(
           appearance: {
             ...current,
             customCssEnabled: enabled,
+            presetId: resolvePresetIdAfterModification(current),
           },
         });
       },
@@ -215,6 +411,7 @@ export const useSettingsStore = create<SettingsState>()(
           appearance: {
             ...current,
             customCss: css,
+            presetId: resolvePresetIdAfterModification(current),
           },
         });
       },
@@ -234,7 +431,7 @@ export const useSettingsStore = create<SettingsState>()(
       },
 
       exportSettings: () => {
-        const { appearance } = get();
+        const { appearance, savedPresets } = get();
         return {
           app: 'NavidromeReworked',
           schemaVersion: SETTINGS_SCHEMA_VERSION,
@@ -243,6 +440,13 @@ export const useSettingsStore = create<SettingsState>()(
             ...appearance,
             overrides: { ...appearance.overrides },
           },
+          savedPresets: savedPresets.map((p) => ({
+            ...p,
+            appearance: {
+              ...p.appearance,
+              overrides: { ...p.appearance.overrides },
+            },
+          })),
         };
       },
 
@@ -292,8 +496,18 @@ export const useSettingsStore = create<SettingsState>()(
           }
         }
 
-        const sanitized = sanitizeAppearance(candidate);
-        set(commitAppearance(sanitized));
+        const importedPresets = sanitizeSavedPresets(record.savedPresets);
+        const existingPresets = get().savedPresets;
+        const mergedMap = new Map<string, SavedThemePreset>();
+        for (const p of existingPresets) mergedMap.set(p.id, p);
+        for (const p of importedPresets) mergedMap.set(p.id, p);
+        const mergedPresets = Array.from(mergedMap.values());
+
+        const sanitized = sanitizeAppearance(candidate, mergedPresets);
+        set({
+          ...commitAppearance(sanitized),
+          savedPresets: mergedPresets,
+        });
         return { ok: true };
       },
     }),
@@ -303,22 +517,27 @@ export const useSettingsStore = create<SettingsState>()(
       partialize: (state) => ({
         schemaVersion: state.schemaVersion,
         appearance: state.appearance,
+        savedPresets: state.savedPresets,
       }),
       migrate: (persistedState: unknown) => {
         const obj = (persistedState && typeof persistedState === 'object'
           ? persistedState
           : {}) as Record<string, unknown>;
-        const appearance = sanitizeAppearance(obj.appearance);
+        const savedPresets = sanitizeSavedPresets(obj.savedPresets);
+        const appearance = sanitizeAppearance(obj.appearance, savedPresets);
         return {
           schemaVersion: SETTINGS_SCHEMA_VERSION,
           appearance,
+          savedPresets,
           resolvedTheme: resolveTheme(appearance),
         };
       },
       onRehydrateStorage: () => (state) => {
         if (!state) return;
-        const sanitized = sanitizeAppearance(state.appearance);
+        const savedPresets = sanitizeSavedPresets(state.savedPresets);
+        const sanitized = sanitizeAppearance(state.appearance, savedPresets);
         const resolved = resolveTheme(sanitized);
+        state.savedPresets = savedPresets;
         state.appearance = sanitized;
         state.resolvedTheme = resolved;
         applyThemeToDocument(resolved, {

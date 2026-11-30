@@ -1508,6 +1508,129 @@ impl Database {
         }
     }
 
+    fn playlist_cover_songs_with_conn(
+        conn: &Connection,
+        playlist_id: &str,
+    ) -> Result<Vec<SongFileInfo>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.path, s.title, s.artist_name, s.album_name,
+                        COALESCE(s.content_type, 'audio/mpeg'), COALESCE(s.suffix, 'mp3'),
+                        s.size, s.mtime_ms, s.has_embedded_art, s.folder_art_path,
+                        COALESCE(NULLIF(s.album_id, ''), s.cover_art_id, s.id) AS art_group
+                 FROM playlist_tracks pt
+                 JOIN songs s ON s.id = pt.song_id
+                 WHERE pt.playlist_id = ?1
+                   AND (s.has_embedded_art = 1 OR s.folder_art_path IS NOT NULL)
+                 ORDER BY pt.position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map(params![playlist_id], |r| {
+                Ok((
+                    SongFileInfo {
+                        id: r.get(0)?,
+                        path: r.get(1)?,
+                        title: r.get(2)?,
+                        artist: r.get(3)?,
+                        album: r.get(4)?,
+                        content_type: r.get(5)?,
+                        suffix: r.get(6)?,
+                        size: r.get::<_, i64>(7)?.max(0) as u64,
+                        mtime_ms: r.get(8)?,
+                        has_embedded_art: r.get::<_, i64>(9)? != 0,
+                        folder_art_path: r.get(10)?,
+                    },
+                    r.get::<_, String>(11)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut seen_groups = HashSet::new();
+        let mut selected = Vec::with_capacity(4);
+        for row in rows {
+            let (info, art_group) = row.map_err(|e| e.to_string())?;
+            if seen_groups.insert(art_group) {
+                selected.push(info);
+                if selected.len() == 4 {
+                    break;
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    fn playlist_cover_art_id_with_conn(
+        conn: &Connection,
+        playlist_id: &str,
+    ) -> Result<Option<String>, String> {
+        let songs = Self::playlist_cover_songs_with_conn(conn, playlist_id)?;
+        if songs.is_empty() {
+            return Ok(None);
+        }
+        let mut hasher = Sha256::new();
+        for s in &songs {
+            hasher.update(s.id.as_bytes());
+            hasher.update(b":");
+            hasher.update(s.mtime_ms.to_string().as_bytes());
+            hasher.update(b";");
+        }
+        let digest = hex::encode(hasher.finalize());
+        let rev = &digest[..8];
+        let prefix = if playlist_id.starts_with("pl-") {
+            playlist_id.to_string()
+        } else {
+            format!("pl-{playlist_id}")
+        };
+        Ok(Some(format!("{prefix}_{rev}")))
+    }
+
+    pub fn resolve_playlist_cover_art_songs(
+        &self,
+        cover_id: &str,
+    ) -> Result<Option<Vec<SongFileInfo>>, String> {
+        let clean = cover_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+
+        fn push_unique<'a>(vec: &mut Vec<&'a str>, cand: &'a str) {
+            if !cand.is_empty() && !vec.contains(&cand) {
+                vec.push(cand);
+            }
+        }
+
+        let mut candidates: Vec<&str> = Vec::with_capacity(4);
+        push_unique(&mut candidates, clean);
+        if let Some(stripped) = clean.strip_prefix("pl-") {
+            push_unique(&mut candidates, stripped);
+        }
+        if let Some((base, _rev)) = clean.rsplit_once('_') {
+            push_unique(&mut candidates, base);
+            if let Some(stripped) = base.strip_prefix("pl-") {
+                push_unique(&mut candidates, stripped);
+            }
+        }
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        for cand in candidates {
+            let matched: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM playlists WHERE id = ?1",
+                    params![cand],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(pid) = matched {
+                return Self::playlist_cover_songs_with_conn(&conn, &pid).map(Some);
+            }
+        }
+
+        Ok(None)
+    }
+
     pub fn get_genres(&self) -> Result<Vec<SubsonicGenreDto>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -1996,11 +2119,7 @@ impl Database {
                     p.id, p.name, p.comment, COALESCE(u.username, 'admin'), p.is_public,
                     COUNT(pt.song_id) AS song_count,
                     COALESCE(SUM(s.duration), 0) AS total_duration,
-                    p.created_at, p.updated_at,
-                    (SELECT s2.cover_art_id FROM playlist_tracks pt2
-                     JOIN songs s2 ON s2.id = pt2.song_id
-                     WHERE pt2.playlist_id = p.id AND s2.cover_art_id IS NOT NULL
-                     ORDER BY pt2.position ASC LIMIT 1) AS cover_art
+                    p.created_at, p.updated_at
                  FROM playlists p
                  LEFT JOIN users u ON u.id = p.owner_id
                  LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
@@ -2010,7 +2129,7 @@ impl Database {
                  ORDER BY p.updated_at DESC",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
+        let mut playlists = stmt
             .query_map(params![user_id], |r| {
                 Ok(SubsonicPlaylistDto {
                     id: r.get(0)?,
@@ -2022,12 +2141,19 @@ impl Database {
                     duration: r.get::<_, i64>(6)?.max(0) as u32,
                     created: r.get(7)?,
                     changed: r.get(8)?,
-                    cover_art: r.get(9)?,
+                    cover_art: None,
                     entry: None,
                 })
             })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        drop(stmt);
+
+        for pl in &mut playlists {
+            pl.cover_art = Self::playlist_cover_art_id_with_conn(&conn, &pl.id)?;
+        }
+        Ok(playlists)
     }
 
     pub fn get_playlist(&self, user_id: &str, playlist_id: &str) -> Result<Option<SubsonicPlaylistDto>, String> {
@@ -2077,7 +2203,7 @@ impl Database {
 
         pl.song_count = songs.len() as u32;
         pl.duration = songs.iter().map(|s| s.duration).sum();
-        pl.cover_art = songs.iter().find_map(|s| s.cover_art.clone());
+        pl.cover_art = Self::playlist_cover_art_id_with_conn(&conn, &pl.id)?;
         pl.entry = Some(songs);
         Ok(playlist)
     }

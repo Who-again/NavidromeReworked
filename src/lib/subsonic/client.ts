@@ -68,14 +68,23 @@ export class SubsonicClient {
     endpoint: string,
     params: Record<string, string | number | boolean | undefined | null> = {},
     extraParams?: URLSearchParams,
+    method: 'GET' | 'POST' = 'GET',
   ): Promise<SubsonicResponse<T>['subsonic-response']> {
     let url = buildSubsonicUrl(this.session, endpoint, params);
-    if (extraParams) {
-      const qs = extraParams.toString();
-      if (qs) url += `&${qs}`;
+    let res: Response;
+    if (method === 'POST') {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: extraParams?.toString() ?? '',
+      });
+    } else {
+      if (extraParams) {
+        const qs = extraParams.toString();
+        if (qs) url += `&${qs}`;
+      }
+      res = await fetch(url, { method: 'GET' });
     }
-
-    const res = await fetch(url, { method: 'GET' });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     }
@@ -254,6 +263,14 @@ export class SubsonicClient {
     const extra = new URLSearchParams();
     for (const id of songIds) extra.append('songId', id);
     const res = await this.request<{ playlist?: SubsonicPlaylist }>('createPlaylist', { name }, extra);
+    return res.playlist ?? null;
+  }
+
+  async replacePlaylistTracks(playlistId: string, songIds: string[]): Promise<SubsonicPlaylist | null> {
+    const extra = new URLSearchParams();
+    extra.append('playlistId', playlistId);
+    for (const id of songIds) extra.append('songId', id);
+    const res = await this.request<{ playlist?: SubsonicPlaylist }>('createPlaylist', {}, extra, 'POST');
     return res.playlist ?? null;
   }
 

@@ -223,7 +223,7 @@ export function Sidebar() {
                         )}
                       >
                         <Link to={item.to}>
-                          <Icon className={cn(active && 'text-brand')} />
+                          <Icon className={cn('transition-colors', active && 'text-brand')} />
                           <span>{item.label}</span>
                         </Link>
                       </SidebarMenuButton>
@@ -254,7 +254,7 @@ export function Sidebar() {
                     )}
                   >
                     <Link to="/importer">
-                      <DownloadCloud className={cn(pathname.startsWith('/importer') && 'text-brand')} />
+                      <DownloadCloud className={cn('transition-colors', pathname.startsWith('/importer') && 'text-brand')} />
                       <span>yt-dlp Importer</span>
                     </Link>
                   </SidebarMenuButton>
@@ -276,7 +276,7 @@ export function Sidebar() {
                     )}
                   >
                     <Link to="/settings">
-                      <Settings className={cn(pathname.startsWith('/settings') && 'text-brand')} />
+                      <Settings className={cn('transition-colors', pathname.startsWith('/settings') && 'text-brand')} />
                       <span>Settings</span>
                     </Link>
                   </SidebarMenuButton>
@@ -315,7 +315,7 @@ export function Sidebar() {
                         className="text-xs"
                       >
                         <Link to="/playlists/$playlistId" params={{ playlistId: pl.id }}>
-                          <ListMusic className={cn(active ? 'text-brand' : 'opacity-70')} />
+                          <ListMusic className={cn('transition-colors', active ? 'text-brand' : 'opacity-70')} />
                           <span>{pl.name}</span>
                         </Link>
                       </SidebarMenuButton>
