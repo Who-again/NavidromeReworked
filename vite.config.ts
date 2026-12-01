@@ -20,11 +20,15 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api/ytdlp': {
+      '/rest': {
         target: apiTarget,
         changeOrigin: true,
       },
-      '/api/health': {
+      '/share': {
+        target: apiTarget,
+        changeOrigin: true,
+      },
+      '/api': {
         target: apiTarget,
         changeOrigin: true,
       },

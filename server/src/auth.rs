@@ -1,0 +1,584 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use md5::{Digest as Md5Digest, Md5};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::RwLock;
+use url::Url;
+
+use crate::db::Database;
+
+const REMOTE_CACHE_TTL: Duration = Duration::from_secs(60 * 5);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticatedUser {
+    pub id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteCacheEntry {
+    ok: bool,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct AuthService {
+    pub db: Database,
+    secret_key: [u8; 32],
+    internal_navidrome_url: Option<String>,
+    http: reqwest::Client,
+    remote_cache: Arc<RwLock<HashMap<String, RemoteCacheEntry>>>,
+}
+
+impl AuthService {
+    pub fn new(
+        db: Database,
+        secret_key: [u8; 32],
+        internal_navidrome_url: Option<String>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("failed to build reqwest client");
+        Self {
+            db,
+            secret_key,
+            internal_navidrome_url,
+            http,
+            remote_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn encrypt_password(&self, plaintext: &str) -> Result<String, String> {
+        encrypt_secret(&self.secret_key, plaintext)
+    }
+
+    pub fn decrypt_password(&self, stored: &str) -> Result<String, String> {
+        decrypt_secret(&self.secret_key, stored)
+    }
+
+    pub fn bootstrap_admin_if_empty(
+        &self,
+        admin_user: Option<&str>,
+        admin_pass: Option<&str>,
+    ) -> Result<bool, String> {
+        if self.db.user_count()? > 0 {
+            return Ok(false);
+        }
+        let (Some(user), Some(pass)) = (admin_user, admin_pass) else {
+            return Ok(false);
+        };
+        let user = user.trim();
+        if user.is_empty() || pass.is_empty() {
+            return Ok(false);
+        }
+        let enc = self.encrypt_password(pass)?;
+        self.db.create_user(user, &enc, None, true)?;
+        Ok(true)
+    }
+
+    pub fn verify_credentials(
+        &self,
+        username: Option<&str>,
+        token: Option<&str>,
+        salt: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<AuthenticatedUser, (u16, String)> {
+        let Some(uname) = username.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err((10, "Required parameter 'u' is missing".to_string()));
+        };
+
+        let has_token = token.is_some() && salt.is_some();
+        let has_pass = password.is_some();
+        if !has_token && !has_pass {
+            return Err((10, "Missing authentication parameter ('t'+'s' or 'p')".to_string()));
+        }
+
+        let user_rec = self
+            .db
+            .find_user_by_username(uname)
+            .map_err(|e| (0, format!("Auth lookup error: {e}")))?
+            .ok_or_else(|| (40, "Wrong username or password".to_string()))?;
+
+        let stored_plain = self
+            .decrypt_password(&user_rec.password_enc)
+            .map_err(|e| (0, format!("Credential decryption error: {e}")))?;
+
+        let valid = if let (Some(tok), Some(slt)) = (token, salt) {
+            let expected = md5_hex(format!("{stored_plain}{slt}").as_bytes());
+            constant_time_eq_ascii_ignore_case(tok.trim().as_bytes(), expected.as_bytes())
+        } else if let Some(raw_p) = password {
+            let decoded = decode_subsonic_p_param(raw_p)
+                .map_err(|_| (40, "Wrong username or password".to_string()))?;
+            constant_time_eq(decoded.as_bytes(), stored_plain.as_bytes())
+        } else {
+            false
+        };
+
+        if !valid {
+            return Err((40, "Wrong username or password".to_string()));
+        }
+
+        Ok(AuthenticatedUser {
+            id: user_rec.id,
+            username: user_rec.username,
+            email: user_rec.email,
+            is_admin: user_rec.is_admin,
+        })
+    }
+
+    async fn verify_remote_fallback(
+        &self,
+        server_header: Option<&str>,
+        user: &str,
+        token: &str,
+        salt: &str,
+    ) -> Result<bool, String> {
+        let base_raw = self
+            .internal_navidrome_url
+            .as_deref()
+            .or(server_header)
+            .ok_or_else(|| "No remote verification server configured".to_string())?;
+        let parsed = Url::parse(base_raw).map_err(|_| "Invalid Subsonic server URL".to_string())?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err("Invalid Subsonic server URL protocol".to_string());
+        }
+        let verify_base = normalize_base(parsed.as_str());
+        let cache_key = format!("{verify_base}::{user}::{token}::{salt}");
+        let now = Instant::now();
+
+        {
+            let cache = self.remote_cache.read().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.expires_at > now {
+                    return Ok(entry.ok);
+                }
+            }
+        }
+
+        let ping_url = format!("{verify_base}/rest/ping.view");
+        let res = self
+            .http
+            .get(&ping_url)
+            .query(&[
+                ("u", user),
+                ("t", token),
+                ("s", salt),
+                ("v", "1.16.1"),
+                ("c", "NavidromeReworkedBackend"),
+                ("f", "json"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Auth check failed: {e}"))?;
+
+        if !res.status().is_success() {
+            return Ok(false);
+        }
+
+        let body: SubsonicPingEnvelope = res
+            .json()
+            .await
+            .map_err(|e| format!("Auth check failed: {e}"))?;
+        let ok = body
+            .subsonic_response
+            .as_ref()
+            .and_then(|r| r.status.as_deref())
+            == Some("ok");
+
+        {
+            let mut cache = self.remote_cache.write().await;
+            if cache.len() > 256 {
+                let cutoff = Instant::now();
+                cache.retain(|_, v| v.expires_at > cutoff);
+            }
+            cache.insert(
+                cache_key,
+                RemoteCacheEntry {
+                    ok,
+                    expires_at: Instant::now() + REMOTE_CACHE_TTL,
+                },
+            );
+        }
+
+        Ok(ok)
+    }
+}
+
+pub fn encrypt_secret(key_bytes: &[u8; 32], plaintext: &str) -> Result<String, String> {
+    let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| e.to_string())?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|e| format!("Encryption failed: {e}"))?;
+    Ok(format!(
+        "v1:{}:{}",
+        hex::encode(nonce_bytes),
+        hex::encode(ciphertext)
+    ))
+}
+
+pub fn decrypt_secret(key_bytes: &[u8; 32], stored: &str) -> Result<String, String> {
+    let rest = stored
+        .strip_prefix("v1:")
+        .ok_or_else(|| "Unsupported credential envelope version".to_string())?;
+    let (nonce_hex, ct_hex) = rest
+        .split_once(':')
+        .ok_or_else(|| "Malformed credential envelope".to_string())?;
+    let nonce_bytes = hex::decode(nonce_hex).map_err(|_| "Invalid nonce hex".to_string())?;
+    if nonce_bytes.len() != 12 {
+        return Err("Invalid nonce length".to_string());
+    }
+    let ciphertext = hex::decode(ct_hex).map_err(|_| "Invalid ciphertext hex".to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| e.to_string())?;
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+        .map_err(|_| "Credential decryption failed".to_string())?;
+    String::from_utf8(plaintext).map_err(|_| "Credential UTF-8 decode failed".to_string())
+}
+
+pub fn decode_subsonic_p_param(raw: &str) -> Result<String, String> {
+    if let Some(hex_part) = raw.strip_prefix("enc:") {
+        let bytes = hex::decode(hex_part.trim()).map_err(|_| "Invalid enc hex".to_string())?;
+        String::from_utf8(bytes).map_err(|_| "Invalid enc UTF-8".to_string())
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+pub fn md5_hex(input: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(input);
+    hex::encode(hasher.finalize())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn constant_time_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+pub fn normalize_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("/rest") {
+        trimmed[..trimmed.len() - 5].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SubsonicPingEnvelope {
+    #[serde(rename = "subsonic-response")]
+    subsonic_response: Option<SubsonicPingBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubsonicPingBody {
+    status: Option<String>,
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+pub async fn api_auth_middleware(
+    State(auth): State<AuthService>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let get_h = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let user = get_h("x-subsonic-user");
+    let token = get_h("x-subsonic-token");
+    let salt = get_h("x-subsonic-salt");
+    let password = get_h("x-subsonic-password");
+    let server_header = get_h("x-subsonic-server");
+
+    let Some(uname) = user else {
+        return json_error(StatusCode::UNAUTHORIZED, "Missing Subsonic authentication headers");
+    };
+
+    match auth.verify_credentials(
+        Some(&uname),
+        token.as_deref(),
+        salt.as_deref(),
+        password.as_deref(),
+    ) {
+        Ok(authed) => {
+            req.extensions_mut().insert(authed);
+            next.run(req).await
+        }
+        Err((_code, msg)) => {
+            // Optional legacy fallback when NAVIDROME_INTERNAL_URL is explicitly set and user isn't local
+            if auth.internal_navidrome_url.is_some() {
+                if let (Some(tok), Some(slt)) = (token.as_deref(), salt.as_deref()) {
+                    match auth
+                        .verify_remote_fallback(server_header.as_deref(), &uname, tok, slt)
+                        .await
+                    {
+                        Ok(true) => {
+                            req.extensions_mut().insert(AuthenticatedUser {
+                                id: format!("remote:{uname}"),
+                                username: uname,
+                                email: None,
+                                is_admin: true,
+                            });
+                            return next.run(req).await;
+                        }
+                        Ok(false) => {
+                            return json_error(StatusCode::UNAUTHORIZED, "Invalid Subsonic credentials");
+                        }
+                        Err(e) => {
+                            return json_error(StatusCode::BAD_GATEWAY, e);
+                        }
+                    }
+                }
+            }
+            json_error(StatusCode::UNAUTHORIZED, msg)
+        }
+    }
+}
+
+pub async fn require_admin_middleware(req: Request, next: Next) -> Response {
+    let Some(user) = req.extensions().get::<AuthenticatedUser>() else {
+        return json_error(StatusCode::UNAUTHORIZED, "Authentication required");
+    };
+    if !user.is_admin {
+        return json_error(StatusCode::FORBIDDEN, "Admin privileges required");
+    }
+    next.run(req).await
+}
+
+// ==================== Public Auth Bootstrap & Admin User Routes ====================
+
+#[derive(Debug, Deserialize)]
+pub struct SetupBody {
+    pub username: String,
+    pub password: String,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateUserBody {
+    pub username: String,
+    pub password: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserBody {
+    pub password: Option<String>,
+    pub email: Option<String>,
+    pub is_admin: Option<bool>,
+}
+
+pub async fn auth_status_handler(State(auth): State<AuthService>) -> Response {
+    match auth.db.user_count() {
+        Ok(count) => Json(json!({ "initialized": count > 0, "userCount": count })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn auth_setup_handler(
+    State(auth): State<AuthService>,
+    Json(body): Json<SetupBody>,
+) -> Response {
+    let Ok(count) = auth.db.user_count() else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to check user state");
+    };
+    if count > 0 {
+        return json_error(StatusCode::CONFLICT, "Server is already initialized");
+    }
+    if body.username.trim().is_empty() || body.password.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Username and password are required");
+    }
+
+    let enc = match auth.encrypt_password(&body.password) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    match auth
+        .db
+        .create_user(&body.username, &enc, body.email.as_deref(), true)
+    {
+        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn list_users_handler(State(auth): State<AuthService>) -> Response {
+    match auth.db.list_users() {
+        Ok(users) => Json(json!({ "users": users })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn create_user_handler(
+    State(auth): State<AuthService>,
+    Json(body): Json<CreateUserBody>,
+) -> Response {
+    if body.username.trim().is_empty() || body.password.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Username and password are required");
+    }
+    let enc = match auth.encrypt_password(&body.password) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match auth
+        .db
+        .create_user(&body.username, &enc, body.email.as_deref(), body.is_admin)
+    {
+        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn update_user_handler(
+    State(auth): State<AuthService>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UpdateUserBody>,
+) -> Response {
+    let next_pw = match body.password {
+        Some(ref pw) if !pw.is_empty() => match auth.encrypt_password(pw) {
+            Ok(enc) => Some(enc),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "Password cannot be empty"),
+        None => None,
+    };
+
+    let next_email = body.email.as_deref().map(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t) }
+    });
+
+    match auth
+        .db
+        .update_user(&id, next_pw.as_deref(), next_email, body.is_admin)
+    {
+        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn delete_user_handler(
+    State(auth): State<AuthService>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match auth.db.delete_user(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_server_base_urls() {
+        assert_eq!(normalize_base("http://navidrome:4533/"), "http://navidrome:4533");
+        assert_eq!(normalize_base("https://music.example.com/rest/"), "https://music.example.com");
+        assert_eq!(normalize_base("https://music.example.com/REST"), "https://music.example.com");
+    }
+
+    #[test]
+    fn aes_gcm_encrypt_decrypt_roundtrip() {
+        let key = [0x42u8; 32];
+        let enc = encrypt_secret(&key, "s3cr3t-p@ss!").unwrap();
+        assert!(enc.starts_with("v1:"));
+        let dec = decrypt_secret(&key, &enc).unwrap();
+        assert_eq!(dec, "s3cr3t-p@ss!");
+        assert!(decrypt_secret(&[0x11u8; 32], &enc).is_err());
+    }
+
+    #[test]
+    fn decodes_enc_hex_subsonic_password() {
+        assert_eq!(decode_subsonic_p_param("plainpass").unwrap(), "plainpass");
+        assert_eq!(decode_subsonic_p_param("enc:736573616d65").unwrap(), "sesame");
+    }
+
+    #[test]
+    fn verifies_subsonic_tokens_and_bootstraps_admin() {
+        let tmp = std::env::temp_dir().join(format!("nd-auth-test-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let auth = AuthService::new(db, [0x7au8; 32], None);
+
+        assert!(auth
+            .bootstrap_admin_if_empty(Some("admin"), Some("hunter2"))
+            .unwrap());
+        assert!(!auth
+            .bootstrap_admin_if_empty(Some("admin2"), Some("other"))
+            .unwrap());
+
+        let salt = "abcdef1234";
+        let token = md5_hex(format!("hunter2{salt}").as_bytes());
+
+        let ok = auth
+            .verify_credentials(Some("ADMIN"), Some(&token), Some(salt), None)
+            .unwrap();
+        assert_eq!(ok.username, "admin");
+        assert!(ok.is_admin);
+
+        let err = auth
+            .verify_credentials(Some("admin"), Some("0000"), Some(salt), None)
+            .unwrap_err();
+        assert_eq!(err.0, 40);
+
+        let legacy_hex = format!("enc:{}", hex::encode("hunter2"));
+        let ok2 = auth
+            .verify_credentials(Some("admin"), None, None, Some(&legacy_hex))
+            .unwrap();
+        assert_eq!(ok2.id, ok.id);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

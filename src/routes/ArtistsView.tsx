@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { User } from 'lucide-react';
+import { Search, User, Users } from 'lucide-react';
 import { useArtistsQuery } from '@/lib/subsonic/queries';
 import { Artwork } from '@/components/shared/Artwork';
-import { Input } from '@/components/ui/input';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Skeleton } from '@/components/ui/skeleton';
 
 export function ArtistsView() {
@@ -21,15 +23,20 @@ export function ArtistsView() {
           <h1 className="text-xl font-semibold tracking-tight">Artists</h1>
           <p className="text-xs text-muted-foreground">{artists.length} artists indexed</p>
         </div>
-        <Input
-          id="artists-filter"
-          name="artistsFilter"
-          aria-label="Search artists"
-          placeholder="Search artists..."
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          className="h-8 w-56 text-xs"
-        />
+        <InputGroup className="h-8 w-56">
+          <InputGroupAddon align="inline-start">
+            <Search className="size-3.5" />
+          </InputGroupAddon>
+          <InputGroupInput
+            id="artists-filter"
+            name="artistsFilter"
+            aria-label="Search artists"
+            placeholder="Search artists..."
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            className="text-xs"
+          />
+        </InputGroup>
       </div>
 
       {isLoading ? (
@@ -38,6 +45,16 @@ export function ArtistsView() {
             <Skeleton key={i} className="h-16 rounded-lg" />
           ))}
         </div>
+      ) : filtered.length === 0 ? (
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Users />
+            </EmptyMedia>
+            <EmptyTitle>No artists found</EmptyTitle>
+            <EmptyDescription>Try clearing your filter or scanning your music library.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {filtered.map((artist) => {
@@ -47,22 +64,24 @@ export function ArtistsView() {
                 key={artist.id}
                 to="/artists/$artistId"
                 params={{ artistId: artist.id }}
-                className="flex items-center gap-3 rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-zinc-700 hover:bg-card"
+                className="flex items-center gap-3 rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-ring/60 hover:bg-card"
               >
                 {artist.coverArt ? (
                   <Artwork
                     coverArtId={artist.coverArt}
                     alt={artist.name}
                     size={120}
-                    className="h-10 w-10 shrink-0 rounded-full"
+                    className="size-10 shrink-0 rounded-full"
                   />
                 ) : (
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-border bg-zinc-900">
-                    <User className="h-4 w-4 text-zinc-400" />
-                  </div>
+                  <Avatar className="size-10 shrink-0 border border-border">
+                    <AvatarFallback className="bg-secondary text-muted-foreground">
+                      <User className="size-4" />
+                    </AvatarFallback>
+                  </Avatar>
                 )}
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-zinc-100">{artist.name}</p>
+                  <p className="truncate text-sm font-medium text-foreground">{artist.name}</p>
                   <p className="font-mono text-[11px] text-muted-foreground">
                     {albumCount} {albumCount === 1 ? 'album' : 'albums'}
                   </p>

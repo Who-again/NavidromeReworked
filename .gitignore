@@ -1,6 +1,9 @@
 node_modules
 dist
+server/target
 .env
 *.log
 music
 tasks.md
+data
+.vscode/mcp.json

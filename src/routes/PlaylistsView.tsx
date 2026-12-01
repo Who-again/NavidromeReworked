@@ -9,7 +9,6 @@ import {
 } from '@/lib/subsonic/queries';
 import { Artwork } from '@/components/shared/Artwork';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import {
   Dialog,
   DialogContent,
@@ -17,6 +16,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
 
 export function PlaylistsView() {
   const { data: playlists = [], isLoading } = usePlaylistsQuery();
@@ -48,10 +50,20 @@ export function PlaylistsView() {
       {isLoading ? (
         <div className="text-xs text-muted-foreground">Loading playlists...</div>
       ) : playlists.length === 0 ? (
-        <div className="flex h-48 flex-col items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
-          <ListMusic className="mb-2 h-6 w-6 opacity-40" />
-          No playlists yet. Create your first playlist.
-        </div>
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ListMusic />
+            </EmptyMedia>
+            <EmptyTitle>No playlists yet</EmptyTitle>
+            <EmptyDescription>Create your first playlist to organize tracks.</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button size="sm" onClick={() => setOpen(true)}>
+              <Plus className="size-3.5" /> New Playlist
+            </Button>
+          </EmptyContent>
+        </Empty>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {playlists.map((pl) => (
@@ -75,7 +87,7 @@ export function PlaylistsView() {
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-red-400"
+                className="h-8 w-8 text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-danger"
                 onClick={() => deletePlaylist.mutate(pl.id)}
                 title="Delete playlist"
               >
@@ -92,12 +104,16 @@ export function PlaylistsView() {
             <DialogTitle>Create Playlist</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleCreate} className="space-y-4">
-            <Input
-              placeholder="Playlist name..."
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              autoFocus
-            />
+            <Field>
+              <FieldLabel htmlFor="playlist-view-create-name">Playlist Name</FieldLabel>
+              <Input
+                id="playlist-view-create-name"
+                placeholder="Playlist name..."
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                autoFocus
+              />
+            </Field>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 Cancel

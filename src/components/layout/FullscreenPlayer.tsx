@@ -1,14 +1,15 @@
 import { useEffect, useRef } from 'react';
-import { Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward } from 'lucide-react';
+import { Mic2, Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward } from 'lucide-react';
 import { cn, formatAudioSpecs, formatDuration } from '@/lib/utils';
+import { useLyricsQuery } from '@/lib/subsonic/queries';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
-import { useLyricsQuery } from '@/lib/subsonic/queries';
 import { Artwork } from '@/components/shared/Artwork';
-import { Button } from '@/components/ui/button';
-import { Slider } from '@/components/ui/slider';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Slider } from '@/components/ui/slider';
 
 export function FullscreenPlayer() {
   const {
@@ -64,16 +65,16 @@ export function FullscreenPlayer() {
   const bgArt = client?.getCoverArtUrl(currentTrack.coverArt ?? currentTrack.albumId, 600);
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-zinc-950 text-zinc-50">
+    <div className="fixed inset-0 z-50 flex flex-col bg-background text-foreground">
       {bgArt && (
         <div
           className="pointer-events-none absolute inset-0 scale-110 bg-cover bg-center opacity-15 blur-3xl"
           style={{ backgroundImage: `url(${bgArt})` }}
         />
       )}
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-zinc-950/60 via-zinc-950/80 to-zinc-950" />
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-background/60 via-background/80 to-background" />
 
-      <div className="relative z-10 flex items-center justify-between border-b border-border/50 px-6 py-4">
+      <div className="relative z-10 flex items-center justify-between border-b border-border/60 px-6 py-4">
         <div className="flex items-center gap-2">
           <Badge variant="outline" className="font-mono text-[10px]">
             {formatAudioSpecs(currentTrack)}
@@ -83,12 +84,11 @@ export function FullscreenPlayer() {
           )}
         </div>
         <Button variant="outline" size="sm" onClick={() => setFullscreenOpen(false)}>
-          <Minimize2 className="h-3.5 w-3.5" /> Exit Fullscreen
+          <Minimize2 className="size-3.5" /> Exit Fullscreen
         </Button>
       </div>
 
       <div className="relative z-10 grid flex-1 grid-cols-1 gap-8 overflow-hidden p-8 lg:grid-cols-2 lg:px-16">
-        {/* Left: Artwork + Controls */}
         <div className="flex flex-col items-center justify-center gap-6">
           <Artwork
             coverArtId={currentTrack.coverArt ?? currentTrack.albumId}
@@ -114,7 +114,7 @@ export function FullscreenPlayer() {
                 max={Math.max(duration, 1)}
                 step={0.5}
                 onValueChange={([v]) => seek(v)}
-                className="flex-1"
+                className="group flex-1 cursor-pointer"
               />
               <span className="w-10 text-left font-mono text-xs tabular-nums text-muted-foreground">
                 {formatDuration(duration)}
@@ -126,45 +126,55 @@ export function FullscreenPlayer() {
                 variant="ghost"
                 size="icon"
                 onClick={toggleShuffle}
-                className={shuffle ? 'text-brand' : 'text-zinc-500'}
+                className={shuffle ? 'text-brand' : 'text-muted-foreground'}
+                aria-label="Toggle shuffle"
               >
-                <Shuffle className="h-4 w-4" />
+                <Shuffle className="size-4" />
               </Button>
-              <Button variant="ghost" size="icon" onClick={previous}>
-                <SkipBack className="h-5 w-5 fill-current" />
+              <Button variant="ghost" size="icon" onClick={previous} aria-label="Previous track">
+                <SkipBack className="size-5 fill-current" />
               </Button>
               <Button
                 size="icon"
-                className="h-12 w-12 rounded-full bg-brand text-brand-foreground hover:bg-brand/90"
+                className="size-12 rounded-full bg-brand text-brand-foreground hover:bg-brand/90"
                 onClick={togglePlay}
+                aria-label={isPlaying ? 'Pause' : 'Play'}
               >
-                {isPlaying ? <Pause className="h-5 w-5 fill-current" /> : <Play className="h-5 w-5 fill-current ml-0.5" />}
+                {isPlaying ? <Pause className="size-5 fill-current" /> : <Play className="size-5 fill-current ml-0.5" />}
               </Button>
-              <Button variant="ghost" size="icon" onClick={next}>
-                <SkipForward className="h-5 w-5 fill-current" />
+              <Button variant="ghost" size="icon" onClick={next} aria-label="Next track">
+                <SkipForward className="size-5 fill-current" />
               </Button>
               <Button
                 variant="ghost"
                 size="icon"
                 onClick={cycleRepeat}
-                className={repeat !== 'off' ? 'text-brand' : 'text-zinc-500'}
+                className={repeat !== 'off' ? 'text-brand' : 'text-muted-foreground'}
+                aria-label="Cycle repeat"
               >
-                {repeat === 'one' ? <Repeat1 className="h-4 w-4" /> : <Repeat className="h-4 w-4" />}
+                {repeat === 'one' ? <Repeat1 className="size-4" /> : <Repeat className="size-4" />}
               </Button>
             </div>
           </div>
         </div>
 
-        {/* Right: Large Synced Lyrics */}
-        <div className="hidden lg:flex flex-col overflow-hidden rounded-xl border border-border/50 bg-zinc-950/50 p-6">
+        <div className="hidden lg:flex flex-col overflow-hidden rounded-xl border border-border/60 bg-card/50 p-6">
           <p className="mb-4 text-xs font-medium uppercase tracking-wider text-muted-foreground">
             Lyrics
           </p>
-          <ScrollArea className="flex-1 pr-4">
+          <ScrollArea className="min-h-0 flex-1 pr-4">
             {!lyrics || lyrics.line.length === 0 ? (
-              <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
-                No lyrics available for this track
-              </div>
+              <Empty className="border-0 py-16">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Mic2 />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-sm">No lyrics available</EmptyTitle>
+                  <EmptyDescription>
+                    No synced or embedded lyrics were found for this track.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             ) : (
               <div className="space-y-4 py-12">
                 {lyrics.line.map((line, i) => {
@@ -180,8 +190,8 @@ export function FullscreenPlayer() {
                       }}
                       className={cn(
                         'block w-full text-left text-xl leading-snug transition-all duration-200',
-                        lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-zinc-200',
-                        active ? 'font-semibold text-white' : 'text-zinc-600',
+                        lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-foreground',
+                        active ? 'font-semibold text-foreground' : 'text-muted-foreground/55',
                       )}
                     >
                       {line.value || '···'}

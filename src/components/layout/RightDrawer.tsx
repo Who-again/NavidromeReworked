@@ -4,10 +4,8 @@ import { cn, formatAudioSpecs, formatDuration, formatFileSize } from '@/lib/util
 import { usePlayerStore, type RightPanelTab } from '@/stores/playerStore';
 import { useCreatePlaylistMutation, useLyricsQuery } from '@/lib/subsonic/queries';
 import { Artwork } from '@/components/shared/Artwork';
-import { Button } from '@/components/ui/button';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
@@ -15,7 +13,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Spinner } from '@/components/ui/spinner';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 export function RightDrawer() {
   const {
@@ -23,7 +26,7 @@ export function RightDrawer() {
     currentIndex,
     currentTrack,
     currentTime,
-    rightPanelTab,
+    rightPanelTab: storeRightPanelTab,
     setRightPanelTab,
     playTracks,
     removeFromQueue,
@@ -31,6 +34,18 @@ export function RightDrawer() {
     clearQueue,
     seek,
   } = usePlayerStore();
+
+  const [lastTab, setLastTab] = useState<NonNullable<RightPanelTab>>(
+    storeRightPanelTab ?? 'queue',
+  );
+
+  useEffect(() => {
+    if (storeRightPanelTab) {
+      setLastTab(storeRightPanelTab);
+    }
+  }, [storeRightPanelTab]);
+
+  const rightPanelTab = storeRightPanelTab ?? lastTab;
 
   const createPlaylist = useCreatePlaylistMutation();
   const [saveOpen, setSaveOpen] = useState(false);
@@ -44,7 +59,6 @@ export function RightDrawer() {
 
   const activeLineRef = useRef<HTMLButtonElement>(null);
 
-  // Determine current synced lyric index
   const currentMs = currentTime * 1000;
   let activeLyricIndex = -1;
   if (lyrics?.synced && lyrics.line.length > 0) {
@@ -57,12 +71,10 @@ export function RightDrawer() {
   }
 
   useEffect(() => {
-    if (rightPanelTab === 'lyrics' && activeLineRef.current) {
+    if (storeRightPanelTab === 'lyrics' && activeLineRef.current) {
       activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeLyricIndex, rightPanelTab]);
-
-  if (!rightPanelTab) return null;
+  }, [activeLyricIndex, storeRightPanelTab]);
 
   const handleSaveQueue = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,136 +88,149 @@ export function RightDrawer() {
   };
 
   return (
-    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-card">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-card text-card-foreground">
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
         <Tabs
           value={rightPanelTab}
           onValueChange={(v) => setRightPanelTab(v as RightPanelTab)}
         >
-          <TabsList>
-            <TabsTrigger value="queue" className="gap-1.5">
-              <ListMusic className="h-3 w-3" /> Queue
+          <TabsList className="h-8">
+            <TabsTrigger value="queue" className="gap-1.5 text-xs">
+              <ListMusic className="size-3" /> Queue
             </TabsTrigger>
-            <TabsTrigger value="lyrics" className="gap-1.5">
-              <Mic2 className="h-3 w-3" /> Lyrics
+            <TabsTrigger value="lyrics" className="gap-1.5 text-xs">
+              <Mic2 className="size-3" /> Lyrics
             </TabsTrigger>
-            <TabsTrigger value="details" className="gap-1.5">
-              <SlidersHorizontal className="h-3 w-3" /> Specs
+            <TabsTrigger value="details" className="gap-1.5 text-xs">
+              <SlidersHorizontal className="size-3" /> Specs
             </TabsTrigger>
           </TabsList>
         </Tabs>
 
         <Button
           variant="ghost"
-          size="icon"
-          className="h-7 w-7 text-muted-foreground"
-          onClick={() => setRightPanelTab(null)}
+          size="icon-xs"
+          className="text-muted-foreground hover:text-foreground"
+          onClick={(e) => {
+            e.currentTarget.blur();
+            setRightPanelTab(null);
+          }}
+          aria-label="Close drawer"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="size-3.5" />
         </Button>
       </div>
 
       {rightPanelTab === 'queue' && (
         <>
           <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
-            <span className="font-mono">
+            <span className="font-mono tabular-nums">
               {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
             </span>
             <div className="flex items-center gap-1">
               <Button
                 variant="ghost"
-                size="sm"
-                className="h-6 px-2 text-[11px]"
+                size="xs"
                 disabled={queue.length === 0}
                 onClick={() => setSaveOpen(true)}
               >
-                <Save className="h-3 w-3" /> Save
+                <Save className="size-3" /> Save
               </Button>
               <Button
                 variant="ghost"
-                size="sm"
-                className="h-6 px-2 text-[11px] text-zinc-400 hover:text-red-400"
+                size="xs"
+                className="text-muted-foreground hover:text-danger"
                 disabled={queue.length === 0}
                 onClick={clearQueue}
               >
-                <Trash2 className="h-3 w-3" /> Clear
+                <Trash2 className="size-3" /> Clear
               </Button>
             </div>
           </div>
 
           <ScrollArea className="min-h-0 flex-1">
             <div className="p-2">
-            {queue.length === 0 ? (
-              <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-muted-foreground">
-                <ListMusic className="mb-2 h-6 w-6 opacity-40" />
-                Queue is empty
-              </div>
-            ) : (
-              <div className="space-y-0.5">
-                {queue.map((song, idx) => {
-                  const active = idx === currentIndex;
-                  return (
-                    <div
-                      key={`${song.id}-${idx}`}
-                      className={cn(
-                        'group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-accent/60',
-                        active && 'bg-accent',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => playTracks(queue, idx)}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+              {queue.length === 0 ? (
+                <Empty className="border-0 py-10">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <ListMusic />
+                    </EmptyMedia>
+                    <EmptyTitle className="text-xs">Queue is empty</EmptyTitle>
+                    <EmptyDescription className="text-[11px]">
+                      Play an album, playlist, or track to populate the queue.
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                <div className="space-y-0.5">
+                  {queue.map((song, idx) => {
+                    const active = idx === currentIndex;
+                    return (
+                      <div
+                        key={`${song.id}-${idx}`}
+                        className={cn(
+                          'group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-accent/60',
+                          active && 'bg-accent',
+                        )}
                       >
-                        <Artwork
-                          coverArtId={song.coverArt ?? song.albumId}
-                          alt={song.title}
-                          size={64}
-                          className="h-8 w-8 shrink-0 rounded"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className={cn('truncate font-medium', active ? 'text-brand' : 'text-zinc-200')}>
-                            {song.title}
-                          </p>
-                          <p className="truncate text-[11px] text-muted-foreground">
-                            {song.displayArtist ?? song.artist}
-                          </p>
-                        </div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => playTracks(queue, idx)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                        >
+                          <Artwork
+                            coverArtId={song.coverArt ?? song.albumId}
+                            alt={song.title}
+                            size={64}
+                            className="size-8 shrink-0 rounded"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className={cn('truncate font-medium', active ? 'text-brand' : 'text-foreground')}>
+                              {song.title}
+                            </p>
+                            <p className="truncate text-[11px] text-muted-foreground">
+                              {song.displayArtist ?? song.artist}
+                            </p>
+                          </div>
+                        </button>
 
-                      <div className="hidden items-center gap-0.5 group-hover:flex">
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => moveQueueItem(idx, idx - 1)}
-                          className="p-0.5 text-zinc-500 hover:text-zinc-100 disabled:opacity-30 cursor-pointer"
-                        >
-                          <ArrowUp className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === queue.length - 1}
-                          onClick={() => moveQueueItem(idx, idx + 1)}
-                          className="p-0.5 text-zinc-500 hover:text-zinc-100 disabled:opacity-30 cursor-pointer"
-                        >
-                          <ArrowDown className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => removeFromQueue(idx)}
-                          className="p-0.5 text-zinc-500 hover:text-red-400 cursor-pointer"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
+                        <div className="hidden items-center gap-0.5 group-hover:flex">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveQueueItem(idx, idx - 1)}
+                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            aria-label="Move up"
+                          >
+                            <ArrowUp className="size-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === queue.length - 1}
+                            onClick={() => moveQueueItem(idx, idx + 1)}
+                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            aria-label="Move down"
+                          >
+                            <ArrowDown className="size-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeFromQueue(idx)}
+                            className="p-0.5 text-muted-foreground hover:text-danger cursor-pointer"
+                            aria-label="Remove from queue"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </div>
+                        <span className="font-mono text-[10px] tabular-nums text-muted-foreground group-hover:hidden">
+                          {formatDuration(song.duration)}
+                        </span>
                       </div>
-                      <span className="font-mono text-[10px] tabular-nums text-muted-foreground group-hover:hidden">
-                        {formatDuration(song.duration)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </ScrollArea>
         </>
@@ -214,57 +239,72 @@ export function RightDrawer() {
       {rightPanelTab === 'lyrics' && (
         <ScrollArea className="min-h-0 flex-1">
           <div className="p-4">
-          {!currentTrack ? (
-            <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
-              Play a track to view lyrics
-            </div>
-          ) : lyricsLoading ? (
-            <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
-              Loading lyrics...
-            </div>
-          ) : !lyrics || lyrics.line.length === 0 ? (
-            <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-muted-foreground">
-              <Mic2 className="mb-2 h-6 w-6 opacity-40" />
-              No lyrics available for this track
-            </div>
-          ) : (
-            <div className="space-y-3 py-2">
-              <div className="flex items-center justify-between border-b border-border pb-2">
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-zinc-100">{currentTrack.title}</p>
-                  <p className="truncate text-[11px] text-muted-foreground">
-                    {currentTrack.displayArtist ?? currentTrack.artist}
-                  </p>
+            {!currentTrack ? (
+              <Empty className="border-0 py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Mic2 />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-xs">No active track</EmptyTitle>
+                  <EmptyDescription className="text-[11px]">
+                    Start playing a song to view synced or plain lyrics.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : lyricsLoading ? (
+              <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Spinner /> Loading lyrics...
+              </div>
+            ) : !lyrics || lyrics.line.length === 0 ? (
+              <Empty className="border-0 py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Mic2 />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-xs">No lyrics available</EmptyTitle>
+                  <EmptyDescription className="text-[11px]">
+                    No synced or embedded lyrics were found for {currentTrack.title}.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div className="space-y-3 py-2">
+                <div className="flex items-center justify-between border-b border-border pb-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-medium text-foreground">{currentTrack.title}</p>
+                    <p className="truncate text-[11px] text-muted-foreground">
+                      {currentTrack.displayArtist ?? currentTrack.artist}
+                    </p>
+                  </div>
+                  <Badge variant={lyrics.synced ? 'success' : 'secondary'} className="text-[10px]">
+                    {lyrics.synced ? 'Synced' : 'Plain'}
+                  </Badge>
                 </div>
-                <Badge variant={lyrics.synced ? 'success' : 'secondary'} className="text-[10px]">
-                  {lyrics.synced ? 'Synced' : 'Plain'}
-                </Badge>
+                <div className="space-y-2.5">
+                  {lyrics.line.map((line, i) => {
+                    const isActive = lyrics.synced && i === activeLyricIndex;
+                    return (
+                      <button
+                        key={i}
+                        ref={isActive ? activeLineRef : undefined}
+                        type="button"
+                        disabled={!lyrics.synced || line.start === undefined}
+                        onClick={() => {
+                          if (line.start !== undefined) seek(line.start / 1000);
+                        }}
+                        className={cn(
+                          'block w-full text-left text-sm leading-relaxed transition-all',
+                          lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-foreground',
+                          isActive ? 'font-semibold text-foreground scale-[1.01]' : 'text-muted-foreground/75',
+                        )}
+                      >
+                        {line.value || '···'}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="space-y-2.5">
-                {lyrics.line.map((line, i) => {
-                  const isActive = lyrics.synced && i === activeLyricIndex;
-                  return (
-                    <button
-                      key={i}
-                      ref={isActive ? activeLineRef : undefined}
-                      type="button"
-                      disabled={!lyrics.synced || line.start === undefined}
-                      onClick={() => {
-                        if (line.start !== undefined) seek(line.start / 1000);
-                      }}
-                      className={cn(
-                        'block w-full text-left text-sm leading-relaxed transition-all',
-                        lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-zinc-100',
-                        isActive ? 'font-semibold text-white scale-[1.01]' : 'text-zinc-500',
-                      )}
-                    >
-                      {line.value || '···'}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+            )}
           </div>
         </ScrollArea>
       )}
@@ -272,75 +312,83 @@ export function RightDrawer() {
       {rightPanelTab === 'details' && (
         <ScrollArea className="min-h-0 flex-1">
           <div className="p-4">
-          {!currentTrack ? (
-            <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
-              No active track
-            </div>
-          ) : (
-            <div className="w-full min-w-0 space-y-4 text-xs">
-              <div className="flex min-w-0 items-center gap-3">
-                <Artwork
-                  coverArtId={currentTrack.coverArt ?? currentTrack.albumId}
-                  alt={currentTrack.title}
-                  size={160}
-                  className="h-16 w-16 shrink-0"
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-semibold text-zinc-100" title={currentTrack.title}>
-                    {currentTrack.title}
-                  </p>
-                  <p className="truncate text-muted-foreground">
-                    {currentTrack.displayArtist ?? currentTrack.artist}
-                  </p>
-                  <p className="truncate text-[11px] text-zinc-500">{currentTrack.album}</p>
+            {!currentTrack ? (
+              <Empty className="border-0 py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <SlidersHorizontal />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-xs">No active track</EmptyTitle>
+                  <EmptyDescription className="text-[11px]">
+                    Audio codec, sample rate, ReplayGain, and file path will appear here.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div className="w-full min-w-0 space-y-4 text-xs">
+                <div className="flex min-w-0 items-center gap-3">
+                  <Artwork
+                    coverArtId={currentTrack.coverArt ?? currentTrack.albumId}
+                    alt={currentTrack.title}
+                    size={160}
+                    className="size-16 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-semibold text-foreground" title={currentTrack.title}>
+                      {currentTrack.title}
+                    </p>
+                    <p className="truncate text-muted-foreground">
+                      {currentTrack.displayArtist ?? currentTrack.artist}
+                    </p>
+                    <p className="truncate text-[11px] text-muted-foreground/80">{currentTrack.album}</p>
+                  </div>
                 </div>
-              </div>
 
-              <div className="space-y-2 rounded-lg border border-border bg-zinc-950/60 p-3 font-mono text-[11px]">
-                <SpecRow label="Format" value={formatAudioSpecs(currentTrack)} />
-                <SpecRow label="Bitrate" value={currentTrack.bitRate ? `${currentTrack.bitRate} kbps` : '—'} />
-                <SpecRow
-                  label="Sample Rate"
-                  value={currentTrack.samplingRate ? `${currentTrack.samplingRate} Hz` : '—'}
-                />
-                <SpecRow
-                  label="Bit Depth"
-                  value={currentTrack.bitDepth ? `${currentTrack.bitDepth}-bit` : '—'}
-                />
-                <SpecRow
-                  label="Channels"
-                  value={currentTrack.channelCount ? String(currentTrack.channelCount) : '—'}
-                />
-                <SpecRow label="File Size" value={formatFileSize(currentTrack.size)} />
-                <SpecRow label="BPM" value={currentTrack.bpm ? String(currentTrack.bpm) : '—'} />
-                <SpecRow
-                  label="Track Gain"
-                  value={
-                    currentTrack.replayGain?.trackGain !== undefined
-                      ? `${currentTrack.replayGain.trackGain.toFixed(2)} dB`
-                      : '—'
-                  }
-                />
-                <SpecRow
-                  label="Album Gain"
-                  value={
-                    currentTrack.replayGain?.albumGain !== undefined
-                      ? `${currentTrack.replayGain.albumGain.toFixed(2)} dB`
-                      : '—'
-                  }
-                />
-              </div>
-
-              {currentTrack.path && (
-                <div className="space-y-1">
-                  <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Server Path</p>
-                  <p className="break-all rounded border border-border bg-zinc-950/60 p-2 font-mono text-[10px] text-zinc-400">
-                    {currentTrack.path}
-                  </p>
+                <div className="space-y-2 rounded-lg border border-border bg-background/60 p-3 font-mono text-[11px]">
+                  <SpecRow label="Format" value={formatAudioSpecs(currentTrack)} />
+                  <SpecRow label="Bitrate" value={currentTrack.bitRate ? `${currentTrack.bitRate} kbps` : '—'} />
+                  <SpecRow
+                    label="Sample Rate"
+                    value={currentTrack.samplingRate ? `${currentTrack.samplingRate} Hz` : '—'}
+                  />
+                  <SpecRow
+                    label="Bit Depth"
+                    value={currentTrack.bitDepth ? `${currentTrack.bitDepth}-bit` : '—'}
+                  />
+                  <SpecRow
+                    label="Channels"
+                    value={currentTrack.channelCount ? String(currentTrack.channelCount) : '—'}
+                  />
+                  <SpecRow label="File Size" value={formatFileSize(currentTrack.size)} />
+                  <SpecRow label="BPM" value={currentTrack.bpm ? String(currentTrack.bpm) : '—'} />
+                  <SpecRow
+                    label="Track Gain"
+                    value={
+                      currentTrack.replayGain?.trackGain !== undefined
+                        ? `${currentTrack.replayGain.trackGain.toFixed(2)} dB`
+                        : '—'
+                    }
+                  />
+                  <SpecRow
+                    label="Album Gain"
+                    value={
+                      currentTrack.replayGain?.albumGain !== undefined
+                        ? `${currentTrack.replayGain.albumGain.toFixed(2)} dB`
+                        : '—'
+                    }
+                  />
                 </div>
-              )}
-            </div>
-          )}
+
+                {currentTrack.path && (
+                  <div className="space-y-1">
+                    <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Server Path</p>
+                    <p className="break-all rounded border border-border bg-background/60 p-2 font-mono text-[10px] text-muted-foreground">
+                      {currentTrack.path}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </ScrollArea>
       )}
@@ -351,12 +399,16 @@ export function RightDrawer() {
             <DialogTitle>Save Queue as Playlist</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleSaveQueue} className="space-y-4">
-            <Input
-              placeholder="Queue Snapshot..."
-              value={saveName}
-              onChange={(e) => setSaveName(e.target.value)}
-              autoFocus
-            />
+            <Field>
+              <FieldLabel htmlFor="save-queue-name">Playlist Name</FieldLabel>
+              <Input
+                id="save-queue-name"
+                placeholder="Queue Snapshot..."
+                value={saveName}
+                onChange={(e) => setSaveName(e.target.value)}
+                autoFocus
+              />
+            </Field>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setSaveOpen(false)}>
                 Cancel
@@ -375,8 +427,8 @@ export function RightDrawer() {
 function SpecRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border/40 pb-1 last:border-none last:pb-0">
-      <span className="shrink-0 text-zinc-500">{label}</span>
-      <span className="min-w-0 truncate text-right text-zinc-200" title={value}>
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="min-w-0 truncate text-right text-foreground" title={value}>
         {value}
       </span>
     </div>

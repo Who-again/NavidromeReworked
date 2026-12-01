@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  ArrowUpToLine,
   Disc,
   Heart,
   ListEnd,
@@ -9,6 +13,7 @@ import {
   Radio,
   Share2,
   SkipForward,
+  Trash2,
   User,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -26,13 +31,25 @@ import {
 import { AddToPlaylistDialog } from './AddToPlaylistDialog';
 import { CreateShareDialog } from './CreateShareDialog';
 
+export interface TrackPlaylistActions {
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  onMoveUp: () => void;
+  onMoveDown: () => void;
+  onMoveToTop: () => void;
+  onMoveToBottom: () => void;
+  onRemove?: () => void;
+}
+
 export function TrackContextMenu({
   song,
   onPlayNow,
+  playlistActions,
   children,
 }: {
   song: SubsonicSong;
   onPlayNow?: () => void;
+  playlistActions?: TrackPlaylistActions;
   children: React.ReactNode;
 }) {
   const navigate = useNavigate();
@@ -93,6 +110,43 @@ export function TrackContextMenu({
           <ContextMenuItem onClick={() => setShareOpen(true)}>
             <Share2 className="h-3.5 w-3.5" /> Create Share Link...
           </ContextMenuItem>
+          {playlistActions && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuItem
+                disabled={!playlistActions.canMoveUp}
+                onClick={playlistActions.onMoveUp}
+              >
+                <ArrowUp className="h-3.5 w-3.5" /> Move Up
+              </ContextMenuItem>
+              <ContextMenuItem
+                disabled={!playlistActions.canMoveDown}
+                onClick={playlistActions.onMoveDown}
+              >
+                <ArrowDown className="h-3.5 w-3.5" /> Move Down
+              </ContextMenuItem>
+              <ContextMenuItem
+                disabled={!playlistActions.canMoveUp}
+                onClick={playlistActions.onMoveToTop}
+              >
+                <ArrowUpToLine className="h-3.5 w-3.5" /> Move to Top
+              </ContextMenuItem>
+              <ContextMenuItem
+                disabled={!playlistActions.canMoveDown}
+                onClick={playlistActions.onMoveToBottom}
+              >
+                <ArrowDownToLine className="h-3.5 w-3.5" /> Move to Bottom
+              </ContextMenuItem>
+              {playlistActions.onRemove && (
+                <ContextMenuItem
+                  onClick={playlistActions.onRemove}
+                  className="text-danger focus:text-danger"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Remove from Playlist
+                </ContextMenuItem>
+              )}
+            </>
+          )}
           {(song.albumId || song.artistId) && <ContextMenuSeparator />}
           {song.albumId && (
             <ContextMenuItem onClick={() => navigate({ to: '/albums/$albumId', params: { albumId: song.albumId! } })}>

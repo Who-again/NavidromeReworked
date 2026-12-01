@@ -5,7 +5,6 @@ import {
   ChevronUp,
   Heart,
   ListMusic,
-  Loader2,
   Maximize2,
   Mic2,
   Pause,
@@ -23,15 +22,19 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { cn, formatAudioSpecs, formatDuration } from '@/lib/utils';
+import type { ReplayGainMode } from '@/lib/audio/replayGain';
 import { STREAM_QUALITY_PRESETS, type StreamQualityId } from '@/lib/audio/playerEngine';
-import { usePlayerStore } from '@/stores/playerStore';
 import { useSetRatingMutation, useToggleStarMutation } from '@/lib/subsonic/queries';
+import { usePlayerStore } from '@/stores/playerStore';
 import { Artwork } from '@/components/shared/Artwork';
 import { StarRating } from '@/components/shared/StarRating';
-import { Button } from '@/components/ui/button';
-import { Slider } from '@/components/ui/slider';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Slider } from '@/components/ui/slider';
+import { Spinner } from '@/components/ui/spinner';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { SoundwaveCanvas } from './SoundwaveCanvas';
 
 const AUTO_HIDE_DELAY_MS = 4000;
@@ -91,7 +94,6 @@ export function PlayerBar() {
     }, AUTO_HIDE_DELAY_MS);
   };
 
-  // Reveal dock on track/playback/shortcut changes or pin state, then auto-hide if unpinned
   useEffect(() => {
     setVisible(true);
     scheduleHide();
@@ -114,23 +116,20 @@ export function PlayerBar() {
 
   return (
     <>
-      {/* Invisible bottom-edge sensor to reveal the dock smoothly when hidden */}
       <div
         aria-hidden="true"
         onMouseEnter={revealNow}
         className="fixed inset-x-0 bottom-0 z-30 h-5"
       />
 
-      {/* Centered Floating Dock Container */}
       <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex flex-col items-center px-3 pb-4 sm:px-6">
-        {/* Mini Reveal Pill (visible when dock is auto-hidden) */}
         <button
           type="button"
           onClick={revealNow}
           onMouseEnter={revealNow}
           aria-label="Show media player"
           className={cn(
-            'pointer-events-auto mb-0.5 flex items-center gap-2 rounded-full border border-zinc-800/90 bg-zinc-950/90 px-3.5 py-1.5 text-xs text-zinc-200 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-all duration-300 ease-out hover:border-zinc-700 hover:bg-zinc-900 cursor-pointer',
+            'pointer-events-auto mb-0.5 flex items-center gap-2 rounded-full border border-border/90 bg-popover/95 px-3.5 py-1.5 text-xs text-foreground shadow-[var(--nr-pill-shadow)] backdrop-blur-xl transition-all duration-300 ease-out hover:border-ring hover:bg-accent cursor-pointer',
             isShown
               ? 'pointer-events-none translate-y-4 opacity-0 scale-95'
               : 'translate-y-0 opacity-100 scale-100',
@@ -138,15 +137,14 @@ export function PlayerBar() {
         >
           <span
             className={cn(
-              'h-2 w-2 rounded-full',
-              isPlaying ? 'animate-pulse bg-brand shadow-[0_0_8px_#bcff1f]' : 'bg-zinc-500',
+              'size-2 rounded-full',
+              isPlaying ? 'animate-pulse bg-brand shadow-[0_0_8px_var(--nr-brand)]' : 'bg-muted-foreground',
             )}
           />
           <span className="max-w-[240px] truncate font-medium">{miniLabel}</span>
-          <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />
+          <ChevronUp className="size-3.5 text-muted-foreground" />
         </button>
 
-        {/* Main Floating Rounded Island */}
         <footer
           data-testid="floating-player"
           data-visible={isShown ? 'true' : 'false'}
@@ -158,7 +156,7 @@ export function PlayerBar() {
             setHovered(false);
           }}
           className={cn(
-            'pointer-events-auto relative w-full max-w-5xl overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/85 px-4 py-2.5 shadow-[0_20px_55px_rgba(0,0,0,0.8)] backdrop-blur-xl transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]',
+            'pointer-events-auto relative w-full max-w-5xl overflow-hidden rounded-2xl border border-border/90 bg-card/90 px-3 py-2 sm:px-4 sm:py-2.5 shadow-[var(--nr-dock-shadow)] backdrop-blur-xl transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]',
             isShown
               ? 'translate-y-0 opacity-100 scale-100'
               : 'pointer-events-none translate-y-[calc(100%+28px)] opacity-0 scale-[0.98]',
@@ -166,36 +164,40 @@ export function PlayerBar() {
         >
           <SoundwaveCanvas />
 
-          <div className="relative z-10 flex items-center justify-between gap-4">
+          <div className="relative z-10 flex items-center justify-between gap-2 sm:gap-4">
             {/* Left: Now Playing */}
-            <div className="flex w-[28%] min-w-[165px] items-center gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:w-[28%] sm:min-w-[165px] sm:flex-none sm:gap-3">
               {currentTrack ? (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => setFullscreenOpen(true)}
-                    className="group relative shrink-0 cursor-pointer"
-                    title="Open fullscreen player (F)"
-                  >
-                    <Artwork
-                      coverArtId={currentTrack.coverArt ?? currentTrack.albumId}
-                      alt={currentTrack.title}
-                      size={120}
-                      className="h-12 w-12 rounded-lg"
-                    />
-                  </button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => setFullscreenOpen(true)}
+                        className="group relative shrink-0 cursor-pointer"
+                      >
+                        <Artwork
+                          coverArtId={currentTrack.coverArt ?? currentTrack.albumId}
+                          alt={currentTrack.title}
+                          size={120}
+                          className="size-12 rounded-lg"
+                        />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>Open fullscreen player (F)</TooltipContent>
+                  </Tooltip>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       {currentTrack.albumId ? (
                         <Link
                           to="/albums/$albumId"
                           params={{ albumId: currentTrack.albumId }}
-                          className="truncate text-xs font-semibold text-zinc-100 hover:underline"
+                          className="truncate text-xs font-semibold text-foreground hover:underline"
                         >
                           {currentTrack.title}
                         </Link>
                       ) : (
-                        <p className="truncate text-xs font-semibold text-zinc-100">{currentTrack.title}</p>
+                        <p className="truncate text-xs font-semibold text-foreground">{currentTrack.title}</p>
                       )}
                     </div>
                     <p className="truncate text-[11px] text-muted-foreground">
@@ -203,7 +205,7 @@ export function PlayerBar() {
                         <Link
                           to="/artists/$artistId"
                           params={{ artistId: currentTrack.artistId }}
-                          className="hover:text-zinc-200 hover:underline"
+                          className="hover:text-foreground hover:underline"
                         >
                           {currentTrack.displayArtist ?? currentTrack.artist}
                         </Link>
@@ -221,7 +223,7 @@ export function PlayerBar() {
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 shrink-0"
+                    className="size-8 shrink-0"
                     onClick={() =>
                       toggleStar.mutate({
                         id: currentTrack.id,
@@ -229,10 +231,11 @@ export function PlayerBar() {
                       })
                     }
                     title="Toggle favorite"
+                    aria-label="Toggle favorite"
                   >
                     <Heart
                       className={cn(
-                        'h-4 w-4',
+                        'size-4',
                         currentTrack.starred ? 'fill-rose-500 text-rose-500' : 'text-muted-foreground',
                       )}
                     />
@@ -240,11 +243,11 @@ export function PlayerBar() {
                 </>
               ) : radioStation ? (
                 <div className="flex items-center gap-3">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-border bg-zinc-900">
-                    <Radio className="h-5 w-5 text-emerald-400" />
+                  <div className="flex size-12 items-center justify-center rounded-lg border border-border bg-secondary">
+                    <Radio className="size-5 text-success" />
                   </div>
                   <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-zinc-100">{radioStation.name}</p>
+                    <p className="truncate text-xs font-semibold text-foreground">{radioStation.name}</p>
                     <Badge variant="success" className="mt-1 text-[10px]">
                       LIVE STREAM
                     </Badge>
@@ -252,86 +255,90 @@ export function PlayerBar() {
                 </div>
               ) : (
                 <div className="flex items-center gap-3 text-muted-foreground">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-dashed border-border bg-zinc-950/70">
-                    <AudioLines className="h-4 w-4 opacity-50" />
+                  <div className="flex size-12 items-center justify-center rounded-lg border border-dashed border-border bg-background/70">
+                    <AudioLines className="size-4 opacity-50" />
                   </div>
                   <div className="text-xs">
-                    <p className="font-medium text-zinc-300">Ready to play</p>
-                    <p className="text-[11px] text-zinc-500">Space to play · ? shortcuts</p>
+                    <p className="font-medium text-foreground/80">Ready to play</p>
+                    <p className="text-[11px] text-muted-foreground">Space to play · ? shortcuts</p>
                   </div>
                 </div>
               )}
             </div>
 
             {/* Center: Transport & Scrubber */}
-            <div className="flex max-w-md flex-1 flex-col items-center gap-1.5">
-              <div className="flex items-center gap-2">
+            <div className="flex shrink-0 flex-col items-center gap-1.5 sm:max-w-md sm:flex-1">
+              <div className="flex items-center gap-1 sm:gap-2">
                 <Button
                   variant="ghost"
-                  size="icon"
+                  size="icon-xs"
                   aria-pressed={shuffle}
                   className={cn(
-                    'h-7 w-7 transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
-                    shuffle ? 'bg-brand/10 text-brand' : 'text-zinc-500',
+                    'hidden sm:inline-flex transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
+                    shuffle ? 'bg-brand/10 text-brand' : 'text-muted-foreground',
                   )}
                   onClick={toggleShuffle}
                   title="Shuffle (S)"
+                  aria-label="Shuffle"
                 >
-                  <Shuffle className="h-3.5 w-3.5" />
+                  <Shuffle className="size-3.5" />
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 text-zinc-300"
+                  className="size-8 text-foreground/85"
                   onClick={previous}
                   disabled={!currentTrack}
                   title="Previous (Shift+←)"
+                  aria-label="Previous track"
                 >
-                  <SkipBack className="h-4 w-4 fill-current" />
+                  <SkipBack className="size-4 fill-current" />
                 </Button>
                 <Button
                   size="icon"
                   aria-label={isPlaying ? 'Pause' : 'Play'}
-                  className="h-9 w-9 rounded-full bg-brand text-brand-foreground shadow-md hover:bg-brand/90"
+                  className="size-9 rounded-full bg-brand text-brand-foreground shadow-md hover:bg-brand/90"
                   onClick={togglePlay}
                   disabled={!currentTrack && !radioStation}
                   title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
                 >
                   {isBuffering ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <Spinner className="size-4" />
                   ) : isPlaying ? (
-                    <Pause className="h-4 w-4 fill-current" />
+                    <Pause className="size-4 fill-current" />
                   ) : (
-                    <Play className="h-4 w-4 fill-current ml-0.5" />
+                    <Play className="size-4 fill-current ml-0.5" />
                   )}
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 text-zinc-300"
+                  className="size-8 text-foreground/85"
                   onClick={next}
                   disabled={!currentTrack}
                   title="Next (Shift+→)"
+                  aria-label="Next track"
                 >
-                  <SkipForward className="h-4 w-4 fill-current" />
+                  <SkipForward className="size-4 fill-current" />
                 </Button>
                 <Button
                   variant="ghost"
-                  size="icon"
+                  size="icon-xs"
                   aria-pressed={repeat !== 'off'}
                   data-repeat={repeat}
                   className={cn(
-                    'h-7 w-7 transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
-                    repeat !== 'off' ? 'bg-brand/10 text-brand' : 'text-zinc-500',
+                    'hidden sm:inline-flex transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
+                    repeat !== 'off' ? 'bg-brand/10 text-brand' : 'text-muted-foreground',
                   )}
                   onClick={cycleRepeat}
                   title={`Repeat: ${repeat} (R)`}
+                  aria-label="Cycle repeat"
                 >
-                  {repeat === 'one' ? <Repeat1 className="h-3.5 w-3.5" /> : <Repeat className="h-3.5 w-3.5" />}
+                  {repeat === 'one' ? <Repeat1 className="size-3.5" /> : <Repeat className="size-3.5" />}
                 </Button>
               </div>
 
-              <div className="flex w-full items-center gap-2.5">
+              <div className="hidden w-full items-center gap-2.5 sm:flex">
                 <span className="w-10 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
                   {formatDuration(currentTime)}
                 </span>
@@ -341,7 +348,7 @@ export function PlayerBar() {
                   step={0.5}
                   disabled={!currentTrack || Boolean(radioStation)}
                   onValueChange={([v]) => seek(v)}
-                  className="flex-1"
+                  className="group flex-1 cursor-pointer"
                 />
                 <span className="w-10 font-mono text-[11px] tabular-nums text-muted-foreground">
                   {radioStation ? 'LIVE' : formatDuration(duration)}
@@ -350,10 +357,10 @@ export function PlayerBar() {
             </div>
 
             {/* Right: Quality, Drawers, Volume, Pin, Fullscreen */}
-            <div className="flex w-[28%] min-w-[175px] items-center justify-end gap-1">
+            <div className="flex shrink-0 items-center justify-end gap-0.5 sm:w-[28%] sm:min-w-[175px] sm:gap-1">
               <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
                 <PopoverTrigger asChild>
-                  <Button variant="outline" size="sm" className="hidden lg:inline-flex h-7 px-2 font-mono text-[10px]">
+                  <Button variant="outline" size="xs" className="hidden lg:inline-flex font-mono text-[10px]">
                     {currentTrack && streamQuality === 'raw' ? formatAudioSpecs(currentTrack) : activePreset.shortLabel}
                   </Button>
                 </PopoverTrigger>
@@ -369,102 +376,120 @@ export function PlayerBar() {
                           className={cn(
                             'flex w-full items-center justify-between rounded px-2 py-1 text-xs cursor-pointer',
                             streamQuality === preset.id
-                              ? 'bg-accent font-medium text-white'
-                              : 'text-zinc-400 hover:bg-accent/50',
+                              ? 'bg-accent font-medium text-foreground'
+                              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
                           )}
                         >
                           <span>{preset.label}</span>
-                          {streamQuality === preset.id && <span className="font-mono text-[10px]">ACTIVE</span>}
+                          {streamQuality === preset.id && (
+                            <Badge variant="outline" className="font-mono text-[9px]">
+                              ACTIVE
+                            </Badge>
+                          )}
                         </button>
                       ))}
                     </div>
                   </div>
                   <div className="border-t border-border pt-2.5 space-y-1.5">
                     <p className="text-xs font-semibold">ReplayGain Normalization</p>
-                    <div className="grid grid-cols-3 gap-1">
+                    <ToggleGroup
+                      type="single"
+                      value={replayGainMode}
+                      onValueChange={(v) => {
+                        if (v) setReplayGainMode(v as ReplayGainMode);
+                      }}
+                      className="grid w-full grid-cols-3"
+                    >
                       {(['off', 'track', 'album'] as const).map((mode) => (
-                        <Button
+                        <ToggleGroupItem
                           key={mode}
+                          value={mode}
                           size="sm"
-                          variant={replayGainMode === mode ? 'default' : 'outline'}
                           className="h-7 text-[11px] capitalize"
-                          onClick={() => setReplayGainMode(mode)}
                         >
                           {mode}
-                        </Button>
+                        </ToggleGroupItem>
                       ))}
-                    </div>
+                    </ToggleGroup>
                   </div>
                 </PopoverContent>
               </Popover>
 
               <Button
                 variant={rightPanelTab === 'lyrics' ? 'secondary' : 'ghost'}
-                size="icon"
-                className="h-7 w-7"
+                size="icon-xs"
+                className="hidden sm:inline-flex"
                 onClick={() => toggleRightPanelTab('lyrics')}
                 title="Lyrics (L)"
+                aria-label="Toggle lyrics"
               >
-                <Mic2 className="h-3.5 w-3.5" />
+                <Mic2 className="size-3.5" />
               </Button>
 
               <Button
                 variant={rightPanelTab === 'queue' ? 'secondary' : 'ghost'}
-                size="icon"
-                className="h-7 w-7"
+                size="icon-xs"
                 onClick={() => toggleRightPanelTab('queue')}
                 title="Queue (Q)"
+                aria-label="Toggle queue"
               >
-                <ListMusic className="h-3.5 w-3.5" />
+                <ListMusic className="size-3.5" />
               </Button>
 
               <Button
                 variant={rightPanelTab === 'details' ? 'secondary' : 'ghost'}
-                size="icon"
-                className="hidden sm:inline-flex h-7 w-7"
+                size="icon-xs"
+                className="hidden sm:inline-flex"
                 onClick={() => toggleRightPanelTab('details')}
                 title="Audio Specs"
+                aria-label="Toggle audio specs"
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <SlidersHorizontal className="size-3.5" />
               </Button>
 
               <div className="hidden md:flex items-center gap-1.5 pl-1">
-                <Button variant="ghost" size="icon" className="h-7 w-7" onClick={toggleMute} title="Mute (M)">
-                  {muted || volume === 0 ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={toggleMute}
+                  title="Mute (M)"
+                  aria-label="Toggle mute"
+                >
+                  {muted || volume === 0 ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
                 </Button>
                 <Slider
                   value={[muted ? 0 : volume * 100]}
                   max={100}
                   step={1}
                   onValueChange={([v]) => setVolume(v / 100)}
-                  className="w-16 lg:w-20"
+                  className="group w-16 lg:w-20 cursor-pointer"
                 />
               </div>
 
               <Button
                 variant="ghost"
-                size="icon"
+                size="icon-xs"
                 aria-pressed={playerPinned}
                 className={cn(
-                  'h-7 w-7 transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
-                  playerPinned ? 'bg-brand/10 text-brand' : 'text-zinc-500',
+                  'transition-colors hover:bg-brand/10 hover:text-brand active:bg-brand/15 active:text-brand',
+                  playerPinned ? 'bg-brand/10 text-brand' : 'text-muted-foreground',
                 )}
                 onClick={togglePlayerPinned}
                 aria-label={playerPinned ? 'Unpin player (auto-hide)' : 'Pin player'}
                 title={playerPinned ? 'Unpin player (enable auto-hide) (P)' : 'Pin player always visible (P)'}
               >
-                {playerPinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
+                {playerPinned ? <Pin className="size-3.5" /> : <PinOff className="size-3.5" />}
               </Button>
 
               <Button
                 variant="ghost"
-                size="icon"
-                className="h-7 w-7"
+                size="icon-xs"
                 onClick={() => setFullscreenOpen(true)}
                 disabled={!currentTrack}
                 title="Fullscreen Player (F)"
+                aria-label="Open fullscreen player"
               >
-                <Maximize2 className="h-3.5 w-3.5" />
+                <Maximize2 className="size-3.5" />
               </Button>
             </div>
           </div>

@@ -1,8 +1,9 @@
 import { Copy, ExternalLink, Share2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useShareMutations, useSharesQuery } from '@/lib/subsonic/queries';
-import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 
 export function SharesView() {
   const { data: shares = [], isLoading } = useSharesQuery();
@@ -25,10 +26,15 @@ export function SharesView() {
       {isLoading ? (
         <div className="text-xs text-muted-foreground">Loading shares...</div>
       ) : shares.length === 0 ? (
-        <div className="flex h-48 flex-col items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
-          <Share2 className="mb-2 h-6 w-6 opacity-40" />
-          No active shares
-        </div>
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Share2 />
+            </EmptyMedia>
+            <EmptyTitle>No active shares</EmptyTitle>
+            <EmptyDescription>Right-click any song or album to generate a public share link.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
         <div className="space-y-2">
           {shares.map((share) => (
@@ -63,7 +69,7 @@ export function SharesView() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="text-zinc-500 hover:text-red-400"
+                  className="text-zinc-500 hover:text-danger"
                   onClick={() => remove.mutate(share.id)}
                 >
                   <Trash2 className="h-3.5 w-3.5" />

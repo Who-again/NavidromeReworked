@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Tags } from 'lucide-react';
 import { useGenresQuery } from '@/lib/subsonic/queries';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
 
 export function GenresView() {
@@ -19,6 +20,16 @@ export function GenresView() {
             <Skeleton key={i} className="h-20 rounded-lg" />
           ))}
         </div>
+      ) : genres.length === 0 ? (
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Tags />
+            </EmptyMedia>
+            <EmptyTitle>No genres indexed yet</EmptyTitle>
+            <EmptyDescription>Genres appear automatically once tracks with genre tags are scanned.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {genres.map((g) => (
@@ -26,11 +37,11 @@ export function GenresView() {
               key={g.value}
               to="/songs"
               search={{ genre: g.value }}
-              className="flex flex-col justify-between rounded-lg border border-border bg-card/50 p-4 transition-colors hover:border-zinc-700 hover:bg-card"
+              className="flex flex-col justify-between rounded-lg border border-border bg-card/50 p-4 transition-colors hover:border-ring/60 hover:bg-card"
             >
               <div className="flex items-center justify-between">
-                <span className="truncate text-sm font-medium text-zinc-100">{g.value}</span>
-                <Tags className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                <span className="truncate text-sm font-medium text-foreground">{g.value}</span>
+                <Tags className="size-3.5 shrink-0 text-muted-foreground" />
               </div>
               <p className="mt-3 font-mono text-[11px] text-muted-foreground">
                 {g.songCount} songs · {g.albumCount} albums

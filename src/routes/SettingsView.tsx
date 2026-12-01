@@ -1,126 +1,183 @@
-import { useAuthStore } from '@/stores/authStore';
-import { usePlayerStore } from '@/stores/playerStore';
-import { STREAM_QUALITY_PRESETS, type StreamQualityId } from '@/lib/audio/playerEngine';
-import type { ReplayGainMode } from '@/lib/audio/replayGain';
-import { useExtensionsQuery } from '@/lib/subsonic/queries';
-import { Badge } from '@/components/ui/badge';
+import { useMemo, useState } from 'react';
+import { RotateCcw, Search, X } from 'lucide-react';
+import { toast } from 'sonner';
+import { cn } from '@/lib/utils';
+import { filterSettingsSections, SETTINGS_SECTIONS } from '@/lib/settings/registry';
+import { useSettingsStore } from '@/stores/settingsStore';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Label } from '@/components/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Slider } from '@/components/ui/slider';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 
 export function SettingsView() {
-  const { getActiveSession, logout } = useAuthStore();
-  const session = getActiveSession();
-  const {
-    streamQuality,
-    replayGainMode,
-    replayGainPreAmp,
-    setStreamQuality,
-    setReplayGainMode,
-    setReplayGainPreAmp,
-  } = usePlayerStore();
-  const { data: extensions = [] } = useExtensionsQuery();
+  const [search, setSearch] = useState('');
+  const [activeId, setActiveId] = useState<string>(SETTINGS_SECTIONS[0].id);
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const resetAllSettings = useSettingsStore((s) => s.resetAllSettings);
+
+  const filteredSections = useMemo(() => filterSettingsSections(search), [search]);
+
+  const activeSection =
+    filteredSections.find((s) => s.id === activeId) ?? filteredSections[0] ?? null;
+  const ActiveComponent = activeSection?.component;
+
+  const handleConfirmResetAll = () => {
+    resetAllSettings();
+    setConfirmResetAll(false);
+    toast.success('All settings reverted to original defaults');
+  };
 
   return (
-    <div className="max-w-3xl space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
-        <p className="text-xs text-muted-foreground">Playback, ReplayGain DSP, and Subsonic connection settings</p>
+    <div className="max-w-5xl space-y-6">
+      {/* Header + Search + Global Revert */}
+      <div className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">Settings</h1>
+          <p className="text-xs text-muted-foreground">
+            Customize UI appearance, audio playback, and active Subsonic server preferences
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <InputGroup className="h-8 w-full sm:w-56">
+            <InputGroupAddon align="inline-start">
+              <Search className="size-3.5" />
+            </InputGroupAddon>
+            <InputGroupInput
+              id="settings-search"
+              name="settingsSearch"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search settings..."
+              aria-label="Search settings"
+              className="text-xs"
+            />
+            {search && (
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton
+                  size="icon-xs"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                >
+                  <X className="size-3.5" />
+                </InputGroupButton>
+              </InputGroupAddon>
+            )}
+          </InputGroup>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs"
+            onClick={() => setConfirmResetAll(true)}
+          >
+            <RotateCcw className="size-3.5" /> Revert All to Original
+          </Button>
+        </div>
       </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm">Audio Playback & Transcoding</CardTitle>
-          <CardDescription className="text-xs">
-            Choose raw lossless streaming or server-side transcoding for lower bandwidth
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-5">
-          <div className="space-y-1.5">
-            <Label>Streaming Quality</Label>
-            <Select value={streamQuality} onValueChange={(v) => setStreamQuality(v as StreamQualityId)}>
-              <SelectTrigger className="max-w-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {STREAM_QUALITY_PRESETS.map((p) => (
-                  <SelectItem key={p.id} value={p.id}>
-                    {p.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+      {filteredSections.length === 0 || !activeSection || !ActiveComponent ? (
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Search />
+            </EmptyMedia>
+            <EmptyTitle>No settings match “{search}”</EmptyTitle>
+            <EmptyDescription>
+              Try searching for theme, accent, playback, or server.
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button type="button" variant="outline" size="sm" onClick={() => setSearch('')}>
+              Clear Search
+            </Button>
+          </EmptyContent>
+        </Empty>
+      ) : (
+        <div className="flex flex-col gap-6 md:flex-row md:items-start">
+          <nav
+            aria-label="Settings categories"
+            className="flex flex-row gap-1 overflow-x-auto pb-1 md:w-56 md:shrink-0 md:flex-col md:overflow-visible md:pb-0"
+          >
+            {filteredSections.map((section) => {
+              const Icon = section.icon;
+              const isActive = section.id === activeSection.id;
+              return (
+                <button
+                  key={section.id}
+                  type="button"
+                  data-testid={`settings-tab-${section.id}`}
+                  onClick={() => setActiveId(section.id)}
+                  className={cn(
+                    'relative flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer',
+                    isActive
+                      ? 'bg-accent text-foreground md:before:absolute md:before:left-0 md:before:top-2 md:before:bottom-2 md:before:w-0.5 md:before:rounded-full md:before:bg-brand'
+                      : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                  )}
+                >
+                  <Icon className={cn('size-4 shrink-0', isActive && 'text-brand')} />
+                  <span className="truncate">{section.shortTitle}</span>
+                </button>
+              );
+            })}
+          </nav>
 
-          <div className="space-y-1.5">
-            <Label>ReplayGain Mode</Label>
-            <Select value={replayGainMode} onValueChange={(v) => setReplayGainMode(v as ReplayGainMode)}>
-              <SelectTrigger className="max-w-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="off">Off</SelectItem>
-                <SelectItem value="track">Track Gain (Consistent Loudness)</SelectItem>
-                <SelectItem value="album">Album Gain (Preserve Album Dynamics)</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="space-y-2 max-w-xs">
-            <div className="flex items-center justify-between">
-              <Label>ReplayGain Pre-Amp</Label>
-              <span className="font-mono text-xs text-muted-foreground">
-                {replayGainPreAmp > 0 ? `+${replayGainPreAmp}` : replayGainPreAmp} dB
-              </span>
-            </div>
-            <Slider
-              value={[replayGainPreAmp]}
-              min={-12}
-              max={12}
-              step={0.5}
-              onValueChange={([v]) => setReplayGainPreAmp(v)}
-            />
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm">Active Server Session</CardTitle>
-          <CardDescription className="text-xs">Connected via Subsonic v1.16.1 + OpenSubsonic</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4 text-xs">
-          <div className="grid grid-cols-2 gap-3 rounded-md border border-border bg-zinc-950/60 p-3 font-mono">
-            <div>
-              <p className="text-[10px] text-muted-foreground">SERVER URL</p>
-              <p className="truncate text-zinc-200">{session?.serverUrl}</p>
-            </div>
-            <div>
-              <p className="text-[10px] text-muted-foreground">USERNAME</p>
-              <p className="truncate text-zinc-200">{session?.username}</p>
-            </div>
-          </div>
-
-          {extensions.length > 0 && (
-            <div className="space-y-2">
-              <p className="text-[11px] font-medium text-muted-foreground">OpenSubsonic Extensions Detected</p>
-              <div className="flex flex-wrap gap-1.5">
-                {extensions.map((ext) => (
-                  <Badge key={ext.name} variant="outline" className="font-mono text-[10px]">
-                    {ext.name} v{ext.versions.join(',')}
-                  </Badge>
-                ))}
+          <div className="min-w-0 flex-1 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold tracking-tight text-foreground">
+                  {activeSection.title}
+                </h2>
+                <p className="text-xs text-muted-foreground">{activeSection.description}</p>
               </div>
+              {activeSection.onReset && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    activeSection.onReset?.();
+                    toast.success(`${activeSection.shortTitle} reverted to original defaults`);
+                  }}
+                >
+                  <RotateCcw className="size-3" /> {activeSection.resetLabel ?? 'Revert Section'}
+                </Button>
+              )}
             </div>
-          )}
 
-          <Button variant="destructive" size="sm" onClick={logout}>
-            Sign Out of Server
-          </Button>
-        </CardContent>
-      </Card>
+            <ActiveComponent />
+          </div>
+        </div>
+      )}
+
+      <AlertDialog open={confirmResetAll} onOpenChange={setConfirmResetAll}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revert All Settings?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This will restore the original Dark Mode theme (<code className="font-mono">#09090b</code> /{' '}
+              <code className="font-mono">#BCFF1F</code>), clear manual overrides and custom CSS, and reset audio playback &amp; ReplayGain settings to their defaults. Your server sign-in session will not be affected.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={handleConfirmResetAll}>
+              Revert Everything
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

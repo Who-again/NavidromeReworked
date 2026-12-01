@@ -1,15 +1,27 @@
-FROM node:24-slim AS builder
+FROM node:24-slim AS web-builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY tsconfig.json tsconfig.app.json tsconfig.server.json vite.config.ts index.html ./
+COPY tsconfig.json tsconfig.app.json vite.config.ts index.html ./
 COPY src ./src
-COPY server ./server
-RUN npm run build
+RUN npm run build:client
 
-FROM node:24-slim AS runtime
+FROM rust:1-slim-bookworm AS rust-builder
+WORKDIR /app/server
+
+COPY server/Cargo.toml server/Cargo.lock ./
+RUN mkdir -p src \
+  && printf "pub fn stub() {}\n" > src/lib.rs \
+  && printf "fn main() {}\n" > src/main.rs \
+  && cargo build --release \
+  && rm -rf src
+
+COPY server/src ./src
+RUN touch src/lib.rs src/main.rs && cargo build --release
+
+FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -23,15 +35,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && chmod a+rx /usr/local/bin/yt-dlp \
   && rm -rf /var/lib/apt/lists/*
 
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+COPY --from=rust-builder /app/server/target/release/navidrome-reworked-server /app/navidrome-reworked-server
+COPY --from=web-builder /app/dist/client /app/dist/client
 
-COPY --from=builder /app/dist ./dist
-
-ENV NODE_ENV=production
 ENV PORT=3000
+ENV DATA_DIR=/data
 ENV MUSIC_LIBRARY_PATH=/music
+ENV STATIC_DIR=/app/dist/client
+ENV SCAN_ON_BOOT=true
 
+VOLUME ["/data", "/music"]
 EXPOSE 3000
 
-CMD ["node", "dist/server/index.js"]
+CMD ["/app/navidrome-reworked-server"]

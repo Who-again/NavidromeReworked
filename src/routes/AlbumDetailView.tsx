@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link, useParams } from '@tanstack/react-router';
-import { Heart, ListPlus, Play, Share2, Shuffle } from 'lucide-react';
+import { Disc3, Heart, ListPlus, Play, Share2, Shuffle } from 'lucide-react';
 import { cn, formatDuration } from '@/lib/utils';
 import { useAlbumQuery, useToggleStarMutation } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
@@ -10,6 +10,7 @@ import { AddToPlaylistDialog } from '@/components/shared/AddToPlaylistDialog';
 import { CreateShareDialog } from '@/components/shared/CreateShareDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
 
 export function AlbumDetailView() {
@@ -37,7 +38,17 @@ export function AlbumDetailView() {
   }
 
   if (!album) {
-    return <div className="text-sm text-muted-foreground">Album not found.</div>;
+    return (
+      <Empty className="border border-dashed border-border">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <Disc3 />
+          </EmptyMedia>
+          <EmptyTitle>Album not found</EmptyTitle>
+          <EmptyDescription>The requested album could not be loaded.</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
   }
 
   const songs = album.song ?? [];
@@ -67,13 +78,13 @@ export function AlbumDetailView() {
           </div>
 
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">{album.name}</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{album.name}</h1>
             <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
               {album.artistId ? (
                 <Link
                   to="/artists/$artistId"
                   params={{ artistId: album.artistId }}
-                  className="font-medium text-zinc-200 hover:underline"
+                  className="font-medium text-foreground/90 hover:underline"
                 >
                   {album.displayArtist ?? album.artist}
                 </Link>

@@ -1,0 +1,2644 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub type SearchResults = (Vec<SubsonicArtistDto>, Vec<SubsonicAlbumDto>, Vec<SubsonicSongDto>);
+type PlayQueueRow = (Option<String>, Option<i64>, String, String, String);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRecord {
+    pub id: String,
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password_enc: String,
+    pub email: Option<String>,
+    pub is_admin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributorRef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemGenre {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayGainInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_gain: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_gain: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_peak: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_peak: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsonicSongDto {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub is_dir: bool,
+    pub is_video: bool,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_album_artist: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub artists: Vec<ContributorRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub album_artists: Vec<ContributorRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub genres: Vec<ItemGenre>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_art: Option<String>,
+    pub size: u64,
+    pub content_type: String,
+    pub suffix: String,
+    pub duration: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<u32>,
+    pub path: String,
+    pub play_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub played: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starred: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_rating: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_gain: Option<ReplayGainInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsonicAlbumDto {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_art: Option<String>,
+    pub song_count: u32,
+    pub duration: u32,
+    pub play_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub played: Option<String>,
+    pub created: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starred: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_rating: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub genres: Vec<ItemGenre>,
+    pub is_compilation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub song: Option<Vec<SubsonicSongDto>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsonicArtistDto {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_art: Option<String>,
+    pub album_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starred: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_rating: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<Vec<SubsonicAlbumDto>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsonicGenreDto {
+    pub value: String,
+    pub song_count: u32,
+    pub album_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubsonicPlaylistDto {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub owner: String,
+    #[serde(rename = "public")]
+    pub is_public: bool,
+    pub song_count: u32,
+    pub duration: u32,
+    pub created: String,
+    pub changed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_art: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Vec<SubsonicSongDto>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayQueueDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<u64>,
+    pub username: String,
+    pub changed: String,
+    pub changed_by: String,
+    #[serde(default)]
+    pub entry: Vec<SubsonicSongDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioStationDto {
+    pub id: String,
+    pub name: String,
+    pub stream_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_page_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRecord {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+    pub description: Option<String>,
+    pub item_ids: Vec<String>,
+    pub created: String,
+    pub expires: Option<String>,
+    pub last_visited: Option<String>,
+    pub visit_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SongFileInfo {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub content_type: String,
+    pub suffix: String,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub has_embedded_art: bool,
+    pub folder_art_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertTrackData {
+    pub song_id: String,
+    pub rel_path: String,
+    pub parent_dir: String,
+    pub title: String,
+    pub sort_title: String,
+    pub album_id: String,
+    pub album_name: String,
+    pub album_sort_name: String,
+    pub artist_id: String,
+    pub artist_name: String,
+    pub artist_sort_name: String,
+    pub album_artist_id: String,
+    pub album_artist_name: String,
+    pub album_artist_sort_name: String,
+    pub display_artist: String,
+    pub display_album_artist: String,
+    pub artists_json: String,
+    pub album_artists_json: String,
+    pub track: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+    pub genres_json: String,
+    pub is_compilation: bool,
+    pub has_embedded_art: bool,
+    pub folder_art_path: Option<String>,
+    pub cover_art_id: Option<String>,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub content_type: String,
+    pub suffix: String,
+    pub duration: u32,
+    pub bit_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub sampling_rate: Option<u32>,
+    pub channel_count: Option<u32>,
+    pub bpm: Option<u32>,
+    pub comment: Option<String>,
+    pub rg_track_gain: Option<f64>,
+    pub rg_album_gain: Option<f64>,
+    pub rg_track_peak: Option<f64>,
+    pub rg_album_peak: Option<f64>,
+}
+
+pub fn deterministic_id(prefix: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(b":");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let hex_str = hex::encode(digest);
+    format!("{prefix}-{}", &hex_str[..16])
+}
+
+pub fn normalize_sort_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    for prefix in ["the ", "an ", "a "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    lower
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
+}
+
+impl Database {
+    pub fn open(data_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("Failed to create data_dir {}: {e}", data_dir.display()))?;
+        let db_path = data_dir.join("library.db");
+        let conn = Connection::open(&db_path)
+            .map_err(|e| format!("Failed to open SQLite DB {}: {e}", db_path.display()))?;
+
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -16000;
+            ",
+        )
+        .map_err(|e| format!("SQLite PRAGMA init failed: {e}"))?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path,
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("DB mutex poisoned: {e}"))?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_enc TEXT NOT NULL,
+                email TEXT,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS artists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                sort_name TEXT NOT NULL,
+                cover_art_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS albums (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                sort_name TEXT NOT NULL,
+                artist_id TEXT NOT NULL,
+                artist_name TEXT NOT NULL,
+                display_artist TEXT NOT NULL,
+                year INTEGER,
+                genre TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                is_compilation INTEGER NOT NULL DEFAULT 0,
+                cover_art_id TEXT,
+                song_count INTEGER NOT NULL DEFAULT 0,
+                duration INTEGER NOT NULL DEFAULT 0,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                last_played_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS songs (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                parent_dir TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sort_title TEXT NOT NULL,
+                album_id TEXT NOT NULL,
+                album_name TEXT NOT NULL,
+                artist_id TEXT NOT NULL,
+                artist_name TEXT NOT NULL,
+                display_artist TEXT NOT NULL,
+                display_album_artist TEXT NOT NULL,
+                artists_json TEXT NOT NULL DEFAULT '[]',
+                album_artists_json TEXT NOT NULL DEFAULT '[]',
+                track INTEGER,
+                disc_number INTEGER,
+                year INTEGER,
+                genre TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                cover_art_id TEXT,
+                has_embedded_art INTEGER NOT NULL DEFAULT 0,
+                folder_art_path TEXT,
+                size INTEGER NOT NULL,
+                mtime_ms INTEGER NOT NULL,
+                content_type TEXT NOT NULL,
+                suffix TEXT NOT NULL,
+                duration INTEGER NOT NULL DEFAULT 0,
+                bit_rate INTEGER,
+                bit_depth INTEGER,
+                sampling_rate INTEGER,
+                channel_count INTEGER,
+                bpm INTEGER,
+                comment TEXT,
+                rg_track_gain REAL,
+                rg_album_gain REAL,
+                rg_track_peak REAL,
+                rg_album_peak REAL,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                last_played_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_stars (
+                user_id TEXT NOT NULL,
+                item_type TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                starred_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, item_type, item_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS user_ratings (
+                user_id TEXT NOT NULL,
+                item_type TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                rating INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, item_type, item_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS user_play_stats (
+                user_id TEXT NOT NULL,
+                song_id TEXT NOT NULL,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                last_played_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, song_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                comment TEXT,
+                is_public INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS playlist_tracks (
+                playlist_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                song_id TEXT NOT NULL,
+                PRIMARY KEY (playlist_id, position),
+                FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS play_queues (
+                user_id TEXT PRIMARY KEY,
+                current_song_id TEXT,
+                position_ms INTEGER,
+                song_ids_json TEXT NOT NULL DEFAULT '[]',
+                changed_by TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS radio_stations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                stream_url TEXT NOT NULL,
+                homepage_url TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS shares (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                description TEXT,
+                item_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_visited_at TEXT,
+                visit_count INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS plugin_states (
+                plugin_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS songs_fts USING fts5(
+                song_id UNINDEXED,
+                title,
+                artist,
+                album,
+                genre
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS albums_fts USING fts5(
+                album_id UNINDEXED,
+                name,
+                artist,
+                genre
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS artists_fts USING fts5(
+                artist_id UNINDEXED,
+                name
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_songs_album_id ON songs(album_id);
+            CREATE INDEX IF NOT EXISTS idx_songs_artist_id ON songs(artist_id);
+            CREATE INDEX IF NOT EXISTS idx_songs_genre ON songs(genre);
+            CREATE INDEX IF NOT EXISTS idx_songs_parent_dir ON songs(parent_dir);
+            CREATE INDEX IF NOT EXISTS idx_albums_artist_id ON albums(artist_id);
+            CREATE INDEX IF NOT EXISTS idx_albums_created_at ON albums(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_albums_play_count ON albums(play_count DESC);
+            CREATE INDEX IF NOT EXISTS idx_albums_last_played ON albums(last_played_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_user_stars_user ON user_stars(user_id, item_type);
+            "#,
+        )
+        .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+        Ok(())
+    }
+
+    // ==================== Users ====================
+
+    pub fn user_count(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn admin_count(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn find_user_by_username(&self, username: &str) -> Result<Option<UserRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
+             FROM users WHERE username = ?1 COLLATE NOCASE",
+            params![username.trim()],
+            |r| {
+                Ok(UserRecord {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    password_enc: r.get(2)?,
+                    email: r.get(3)?,
+                    is_admin: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn find_user_by_id(&self, id: &str) -> Result<Option<UserRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
+             FROM users WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(UserRecord {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    password_enc: r.get(2)?,
+                    email: r.get(3)?,
+                    is_admin: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
+                 FROM users ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(UserRecord {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    password_enc: r.get(2)?,
+                    email: r.get(3)?,
+                    is_admin: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn create_user(
+        &self,
+        username: &str,
+        password_enc: &str,
+        email: Option<&str>,
+        is_admin: bool,
+    ) -> Result<UserRecord, String> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err("Username must be 1..64 characters".to_string());
+        }
+        let now = now_iso();
+        let id = format!("u-{}", uuid::Uuid::new_v4());
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO users (id, username, password_enc, email, is_admin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, trimmed, password_enc, email, is_admin as i64, now, now],
+        )
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                "Username already exists".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+
+        Ok(UserRecord {
+            id,
+            username: trimmed.to_string(),
+            password_enc: password_enc.to_string(),
+            email: email.map(str::to_string),
+            is_admin,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn update_user(
+        &self,
+        id: &str,
+        password_enc: Option<&str>,
+        email: Option<Option<&str>>,
+        is_admin: Option<bool>,
+    ) -> Result<Option<UserRecord>, String> {
+        let Some(existing) = self.find_user_by_id(id)? else {
+            return Ok(None);
+        };
+        let next_pw = password_enc.unwrap_or(&existing.password_enc);
+        let next_email = match email {
+            Some(v) => v.map(str::to_string),
+            None => existing.email.clone(),
+        };
+        let next_admin = is_admin.unwrap_or(existing.is_admin);
+        if existing.is_admin && !next_admin && self.admin_count()? <= 1 {
+            return Err("Cannot remove admin role from the last admin user".to_string());
+        }
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE users SET password_enc = ?1, email = ?2, is_admin = ?3, updated_at = ?4 WHERE id = ?5",
+            params![next_pw, next_email, next_admin as i64, now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.find_user_by_id(id)
+    }
+
+    pub fn delete_user(&self, id: &str) -> Result<bool, String> {
+        let Some(existing) = self.find_user_by_id(id)? else {
+            return Ok(false);
+        };
+        if existing.is_admin && self.admin_count()? <= 1 {
+            return Err("Cannot delete the last admin user".to_string());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM users WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    // ==================== Scanner Persistence ====================
+
+    pub fn existing_song_signatures(&self) -> Result<HashMap<String, (u64, i64)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT path, size, mtime_ms FROM songs")
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::new();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (p, s, m) = row.map_err(|e| e.to_string())?;
+            map.insert(p, (s, m));
+        }
+        Ok(map)
+    }
+
+    pub fn commit_scan_changes(
+        &self,
+        upserts: &[UpsertTrackData],
+        seen_rel_paths: &HashSet<String>,
+        prune_missing: bool,
+    ) -> Result<(usize, usize), String> {
+        let now = now_iso();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        for t in upserts {
+            Self::upsert_track_in_tx(&tx, t, &now).map_err(|e| e.to_string())?;
+        }
+
+        if prune_missing {
+            let mut stmt = tx.prepare("SELECT id, path FROM songs").map_err(|e| e.to_string())?;
+            let existing: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            drop(stmt);
+
+            let mut del_stmt = tx
+                .prepare("DELETE FROM songs WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (song_id, rel_path) in existing {
+                if !seen_rel_paths.contains(&rel_path) {
+                    del_stmt.execute(params![song_id]).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        Self::recompute_aggregates_and_fts_in_tx(&tx, &now).map_err(|e| e.to_string())?;
+
+        let song_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let folder_count: i64 = tx
+            .query_row("SELECT COUNT(DISTINCT parent_dir) FROM songs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((song_count.max(0) as usize, folder_count.max(0) as usize))
+    }
+
+    pub fn upsert_single_track(&self, track: &UpsertTrackData) -> Result<(usize, usize), String> {
+        let now = now_iso();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        Self::upsert_track_in_tx(&tx, track, &now).map_err(|e| e.to_string())?;
+        Self::recompute_aggregates_and_fts_in_tx(&tx, &now).map_err(|e| e.to_string())?;
+
+        let song_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let folder_count: i64 = tx
+            .query_row("SELECT COUNT(DISTINCT parent_dir) FROM songs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((song_count.max(0) as usize, folder_count.max(0) as usize))
+    }
+
+    fn upsert_track_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        t: &UpsertTrackData,
+        now: &str,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO artists (id, name, sort_name, cover_art_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                sort_name = excluded.sort_name,
+                cover_art_id = COALESCE(artists.cover_art_id, excluded.cover_art_id),
+                updated_at = excluded.updated_at",
+            params![
+                t.artist_id,
+                t.artist_name,
+                t.artist_sort_name,
+                t.cover_art_id,
+                now
+            ],
+        )?;
+
+        if t.album_artist_id != t.artist_id {
+            tx.execute(
+                "INSERT INTO artists (id, name, sort_name, cover_art_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    sort_name = excluded.sort_name,
+                    cover_art_id = COALESCE(artists.cover_art_id, excluded.cover_art_id),
+                    updated_at = excluded.updated_at",
+                params![
+                    t.album_artist_id,
+                    t.album_artist_name,
+                    t.album_artist_sort_name,
+                    t.cover_art_id,
+                    now
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO albums (
+                id, name, sort_name, artist_id, artist_name, display_artist,
+                year, genre, genres_json, is_compilation, cover_art_id,
+                song_count, duration, play_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, 0, ?12, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                sort_name = excluded.sort_name,
+                artist_id = excluded.artist_id,
+                artist_name = excluded.artist_name,
+                display_artist = excluded.display_artist,
+                year = COALESCE(excluded.year, albums.year),
+                genre = COALESCE(excluded.genre, albums.genre),
+                genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE albums.genres_json END,
+                is_compilation = CASE WHEN excluded.is_compilation = 1 THEN 1 ELSE albums.is_compilation END,
+                cover_art_id = COALESCE(albums.cover_art_id, excluded.cover_art_id),
+                updated_at = excluded.updated_at",
+            params![
+                t.album_id,
+                t.album_name,
+                t.album_sort_name,
+                t.album_artist_id,
+                t.album_artist_name,
+                t.display_album_artist,
+                t.year.map(|v| v as i64),
+                t.genre,
+                t.genres_json,
+                t.is_compilation as i64,
+                t.cover_art_id,
+                now
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO songs (
+                id, path, parent_dir, title, sort_title,
+                album_id, album_name, artist_id, artist_name,
+                display_artist, display_album_artist, artists_json, album_artists_json,
+                track, disc_number, year, genre, genres_json,
+                cover_art_id, has_embedded_art, folder_art_path,
+                size, mtime_ms, content_type, suffix, duration,
+                bit_rate, bit_depth, sampling_rate, channel_count, bpm, comment,
+                rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak,
+                created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30, ?31, ?32,
+                ?33, ?34, ?35, ?36,
+                ?37, ?37
+             )
+             ON CONFLICT(path) DO UPDATE SET
+                parent_dir = excluded.parent_dir,
+                title = excluded.title,
+                sort_title = excluded.sort_title,
+                album_id = excluded.album_id,
+                album_name = excluded.album_name,
+                artist_id = excluded.artist_id,
+                artist_name = excluded.artist_name,
+                display_artist = excluded.display_artist,
+                display_album_artist = excluded.display_album_artist,
+                artists_json = excluded.artists_json,
+                album_artists_json = excluded.album_artists_json,
+                track = excluded.track,
+                disc_number = excluded.disc_number,
+                year = excluded.year,
+                genre = excluded.genre,
+                genres_json = excluded.genres_json,
+                cover_art_id = excluded.cover_art_id,
+                has_embedded_art = excluded.has_embedded_art,
+                folder_art_path = excluded.folder_art_path,
+                size = excluded.size,
+                mtime_ms = excluded.mtime_ms,
+                content_type = excluded.content_type,
+                suffix = excluded.suffix,
+                duration = excluded.duration,
+                bit_rate = excluded.bit_rate,
+                bit_depth = excluded.bit_depth,
+                sampling_rate = excluded.sampling_rate,
+                channel_count = excluded.channel_count,
+                bpm = excluded.bpm,
+                comment = excluded.comment,
+                rg_track_gain = excluded.rg_track_gain,
+                rg_album_gain = excluded.rg_album_gain,
+                rg_track_peak = excluded.rg_track_peak,
+                rg_album_peak = excluded.rg_album_peak,
+                updated_at = excluded.updated_at",
+            params![
+                t.song_id,
+                t.rel_path,
+                t.parent_dir,
+                t.title,
+                t.sort_title,
+                t.album_id,
+                t.album_name,
+                t.artist_id,
+                t.artist_name,
+                t.display_artist,
+                t.display_album_artist,
+                t.artists_json,
+                t.album_artists_json,
+                t.track.map(|v| v as i64),
+                t.disc_number.map(|v| v as i64),
+                t.year.map(|v| v as i64),
+                t.genre,
+                t.genres_json,
+                t.cover_art_id,
+                t.has_embedded_art as i64,
+                t.folder_art_path,
+                t.size as i64,
+                t.mtime_ms,
+                t.content_type,
+                t.suffix,
+                t.duration as i64,
+                t.bit_rate.map(|v| v as i64),
+                t.bit_depth.map(|v| v as i64),
+                t.sampling_rate.map(|v| v as i64),
+                t.channel_count.map(|v| v as i64),
+                t.bpm.map(|v| v as i64),
+                t.comment,
+                t.rg_track_gain,
+                t.rg_album_gain,
+                t.rg_track_peak,
+                t.rg_album_peak,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn recompute_aggregates_and_fts_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        now: &str,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "DELETE FROM albums WHERE NOT EXISTS (SELECT 1 FROM songs s WHERE s.album_id = albums.id)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM artists WHERE NOT EXISTS (SELECT 1 FROM songs s WHERE s.artist_id = artists.id)
+             AND NOT EXISTS (SELECT 1 FROM albums a WHERE a.artist_id = artists.id)",
+            [],
+        )?;
+
+        tx.execute(
+            "UPDATE albums SET
+                song_count = COALESCE((SELECT COUNT(*) FROM songs s WHERE s.album_id = albums.id), 0),
+                duration = COALESCE((SELECT SUM(s.duration) FROM songs s WHERE s.album_id = albums.id), 0),
+                year = COALESCE((SELECT MAX(s.year) FROM songs s WHERE s.album_id = albums.id), albums.year),
+                genre = COALESCE((SELECT s.genre FROM songs s WHERE s.album_id = albums.id AND s.genre IS NOT NULL LIMIT 1), albums.genre),
+                cover_art_id = COALESCE((SELECT s.cover_art_id FROM songs s WHERE s.album_id = albums.id AND s.cover_art_id IS NOT NULL ORDER BY COALESCE(s.disc_number, 1), COALESCE(s.track, 999) LIMIT 1), albums.cover_art_id),
+                updated_at = ?1",
+            params![now],
+        )?;
+
+        tx.execute(
+            "UPDATE artists SET
+                cover_art_id = COALESCE(
+                    (SELECT a.cover_art_id FROM albums a WHERE a.artist_id = artists.id AND a.cover_art_id IS NOT NULL LIMIT 1),
+                    (SELECT s.cover_art_id FROM songs s WHERE s.artist_id = artists.id AND s.cover_art_id IS NOT NULL LIMIT 1),
+                    artists.cover_art_id
+                ),
+                updated_at = ?1",
+            params![now],
+        )?;
+
+        tx.execute_batch(
+            "
+            DELETE FROM songs_fts;
+            INSERT INTO songs_fts (song_id, title, artist, album, genre)
+            SELECT id, title, artist_name, album_name, COALESCE(genre, '') FROM songs;
+
+            DELETE FROM albums_fts;
+            INSERT INTO albums_fts (album_id, name, artist, genre)
+            SELECT id, name, artist_name, COALESCE(genre, '') FROM albums;
+
+            DELETE FROM artists_fts;
+            INSERT INTO artists_fts (artist_id, name)
+            SELECT id, name FROM artists;
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn library_counts(&self) -> Result<(usize, usize), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let song_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let folder_count: i64 = conn
+            .query_row("SELECT COUNT(DISTINCT parent_dir) FROM songs", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok((song_count.max(0) as usize, folder_count.max(0) as usize))
+    }
+
+    // ==================== Queries ====================
+
+    fn song_select_sql(where_clause: &str, order_limit: &str) -> String {
+        format!(
+            "SELECT
+                s.id, s.album_id, s.title, s.album_name, s.artist_name, s.artist_id,
+                s.display_artist, s.display_album_artist, s.artists_json, s.album_artists_json,
+                s.track, s.disc_number, s.year, s.genre, s.genres_json, s.cover_art_id,
+                s.size, s.content_type, s.suffix, s.duration,
+                s.bit_rate, s.bit_depth, s.sampling_rate, s.channel_count, s.bpm,
+                s.path, s.play_count, s.last_played_at,
+                us.starred_at, ur.rating,
+                s.rg_track_gain, s.rg_album_gain, s.rg_track_peak, s.rg_album_peak,
+                s.comment, s.created_at
+             FROM songs s
+             LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'song' AND us.item_id = s.id
+             LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'song' AND ur.item_id = s.id
+             {where_clause}
+             {order_limit}"
+        )
+    }
+
+    fn map_song_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubsonicSongDto> {
+        let album_id: String = r.get(1)?;
+        let artists_json: String = r.get(8)?;
+        let album_artists_json: String = r.get(9)?;
+        let genres_json: String = r.get(14)?;
+
+        let artists: Vec<ContributorRef> = serde_json::from_str(&artists_json).unwrap_or_default();
+        let album_artists: Vec<ContributorRef> =
+            serde_json::from_str(&album_artists_json).unwrap_or_default();
+        let genres: Vec<ItemGenre> = serde_json::from_str(&genres_json).unwrap_or_default();
+
+        let rg_tg: Option<f64> = r.get(30)?;
+        let rg_ag: Option<f64> = r.get(31)?;
+        let rg_tp: Option<f64> = r.get(32)?;
+        let rg_ap: Option<f64> = r.get(33)?;
+        let replay_gain = if rg_tg.is_some() || rg_ag.is_some() || rg_tp.is_some() || rg_ap.is_some() {
+            Some(ReplayGainInfo {
+                track_gain: rg_tg,
+                album_gain: rg_ag,
+                track_peak: rg_tp,
+                album_peak: rg_ap,
+            })
+        } else {
+            None
+        };
+
+        let rating = r.get::<_, Option<i64>>(29)?.and_then(|v| if v > 0 { Some(v as u32) } else { None });
+
+        Ok(SubsonicSongDto {
+            id: r.get(0)?,
+            parent: Some(album_id.clone()),
+            is_dir: false,
+            is_video: false,
+            item_type: "music".to_string(),
+            title: r.get(2)?,
+            album: Some(r.get(3)?),
+            album_id: Some(album_id),
+            artist: Some(r.get(4)?),
+            artist_id: Some(r.get(5)?),
+            display_artist: Some(r.get(6)?),
+            display_album_artist: Some(r.get(7)?),
+            artists,
+            album_artists,
+            track: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
+            disc_number: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u32),
+            year: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
+            genre: r.get(13)?,
+            genres,
+            cover_art: r.get(15)?,
+            size: r.get::<_, i64>(16)?.max(0) as u64,
+            content_type: r.get(17)?,
+            suffix: r.get(18)?,
+            duration: r.get::<_, i64>(19)?.max(0) as u32,
+            bit_rate: r.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u32),
+            bit_depth: r.get::<_, Option<i64>>(21)?.map(|v| v.max(0) as u32),
+            sampling_rate: r.get::<_, Option<i64>>(22)?.map(|v| v.max(0) as u32),
+            channel_count: r.get::<_, Option<i64>>(23)?.map(|v| v.max(0) as u32),
+            bpm: r.get::<_, Option<i64>>(24)?.map(|v| v.max(0) as u32),
+            path: r.get(25)?,
+            play_count: r.get::<_, i64>(26)?.max(0) as u64,
+            played: r.get(27)?,
+            starred: r.get(28)?,
+            user_rating: rating,
+            replay_gain,
+            comment: r.get(34)?,
+            created: r.get(35)?,
+        })
+    }
+
+    fn album_select_sql(where_clause: &str, order_limit: &str) -> String {
+        format!(
+            "SELECT
+                a.id, a.name, a.artist_name, a.artist_id, a.display_artist,
+                a.cover_art_id, a.song_count, a.duration, a.play_count, a.last_played_at,
+                a.created_at, us.starred_at, ur.rating,
+                a.year, a.genre, a.genres_json, a.is_compilation
+             FROM albums a
+             LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'album' AND us.item_id = a.id
+             LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'album' AND ur.item_id = a.id
+             {where_clause}
+             {order_limit}"
+        )
+    }
+
+    fn map_album_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubsonicAlbumDto> {
+        let genres_json: String = r.get(15)?;
+        let genres: Vec<ItemGenre> = serde_json::from_str(&genres_json).unwrap_or_default();
+        let rating = r.get::<_, Option<i64>>(12)?.and_then(|v| if v > 0 { Some(v as u32) } else { None });
+        Ok(SubsonicAlbumDto {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            artist: Some(r.get(2)?),
+            artist_id: Some(r.get(3)?),
+            display_artist: Some(r.get(4)?),
+            cover_art: r.get(5)?,
+            song_count: r.get::<_, i64>(6)?.max(0) as u32,
+            duration: r.get::<_, i64>(7)?.max(0) as u32,
+            play_count: r.get::<_, i64>(8)?.max(0) as u64,
+            played: r.get(9)?,
+            created: r.get(10)?,
+            starred: r.get(11)?,
+            user_rating: rating,
+            year: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u32),
+            genre: r.get(14)?,
+            genres,
+            is_compilation: r.get::<_, i64>(16)? != 0,
+            song: None,
+        })
+    }
+
+    fn artist_select_sql(where_clause: &str, order_limit: &str) -> String {
+        format!(
+            "SELECT
+                ar.id, ar.name, ar.cover_art_id,
+                COALESCE((SELECT COUNT(*) FROM albums a WHERE a.artist_id = ar.id), 0) AS album_count,
+                us.starred_at, ur.rating
+             FROM artists ar
+             LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'artist' AND us.item_id = ar.id
+             LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'artist' AND ur.item_id = ar.id
+             {where_clause}
+             {order_limit}"
+        )
+    }
+
+    fn map_artist_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubsonicArtistDto> {
+        let rating = r.get::<_, Option<i64>>(5)?.and_then(|v| if v > 0 { Some(v as u32) } else { None });
+        Ok(SubsonicArtistDto {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            cover_art: r.get(2)?,
+            album_count: r.get::<_, i64>(3)?.max(0) as u32,
+            starred: r.get(4)?,
+            user_rating: rating,
+            album: None,
+        })
+    }
+
+    pub fn get_all_artists(&self, user_id: &str) -> Result<Vec<SubsonicArtistDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = Self::artist_select_sql("", "ORDER BY ar.sort_name COLLATE NOCASE ASC");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], Self::map_artist_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_artist(&self, user_id: &str, artist_id: &str) -> Result<Option<SubsonicArtistDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = Self::artist_select_sql("WHERE ar.id = ?2", "");
+        let maybe_artist = conn
+            .query_row(&sql, params![user_id, artist_id], Self::map_artist_row)
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(mut artist) = maybe_artist else {
+            return Ok(None);
+        };
+
+        let albums_sql = Self::album_select_sql(
+            "WHERE a.artist_id = ?2",
+            "ORDER BY COALESCE(a.year, 9999) ASC, a.sort_name COLLATE NOCASE ASC",
+        );
+        let mut stmt = conn.prepare(&albums_sql).map_err(|e| e.to_string())?;
+        let albums = stmt
+            .query_map(params![user_id, artist_id], Self::map_album_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        artist.album = Some(albums);
+        Ok(Some(artist))
+    }
+
+    pub fn get_similar_artists(
+        &self,
+        user_id: &str,
+        artist_id: &str,
+        count: usize,
+    ) -> Result<Vec<SubsonicArtistDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = Self::artist_select_sql(
+            "WHERE ar.id != ?2 AND EXISTS (
+                SELECT 1 FROM songs s1
+                JOIN songs s2 ON s1.genre IS NOT NULL AND s1.genre = s2.genre
+                WHERE s1.artist_id = ?2 AND s2.artist_id = ar.id
+             )",
+            "ORDER BY RANDOM() LIMIT ?3",
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id, artist_id, count as i64], Self::map_artist_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_album_list(
+        &self,
+        user_id: &str,
+        list_type: &str,
+        size: usize,
+        offset: usize,
+        from_year: Option<u32>,
+        to_year: Option<u32>,
+        genre: Option<&str>,
+    ) -> Result<Vec<SubsonicAlbumDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let size = size.clamp(1, 500) as i64;
+        let offset = offset as i64;
+
+        let query_albums3 = |sql: &str| -> Result<Vec<SubsonicAlbumDto>, String> {
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id, size, offset], Self::map_album_row)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        };
+
+        match list_type {
+            "random" => {
+                let sql = Self::album_select_sql("", "ORDER BY RANDOM() LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "newest" => {
+                let sql = Self::album_select_sql("", "ORDER BY a.created_at DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "highest" => {
+                let sql = Self::album_select_sql("", "ORDER BY COALESCE(ur.rating, 0) DESC, a.play_count DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "frequent" => {
+                let sql = Self::album_select_sql("", "ORDER BY a.play_count DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "recent" => {
+                let sql = Self::album_select_sql("", "ORDER BY COALESCE(a.last_played_at, '') DESC, a.created_at DESC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "alphabeticalByArtist" => {
+                let sql = Self::album_select_sql("", "ORDER BY a.artist_name COLLATE NOCASE ASC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "starred" => {
+                let sql = Self::album_select_sql("WHERE us.starred_at IS NOT NULL", "ORDER BY us.starred_at DESC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+            "byYear" => {
+                let y1 = from_year.unwrap_or(0);
+                let y2 = to_year.unwrap_or(9999);
+                let (min_y, max_y, dir) = if y1 <= y2 { (y1, y2, "ASC") } else { (y2, y1, "DESC") };
+                let order = format!("ORDER BY a.year {dir}, a.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5");
+                let sql = Self::album_select_sql("WHERE a.year IS NOT NULL AND a.year BETWEEN ?2 AND ?3", &order);
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![user_id, min_y as i64, max_y as i64, size, offset], Self::map_album_row)
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            }
+            "byGenre" => {
+                let g = genre.unwrap_or("").trim();
+                let sql = Self::album_select_sql(
+                    "WHERE LOWER(COALESCE(a.genre, '')) = LOWER(?2)
+                     OR EXISTS (SELECT 1 FROM songs s WHERE s.album_id = a.id AND LOWER(COALESCE(s.genre, '')) = LOWER(?2))",
+                    "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?3 OFFSET ?4",
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![user_id, g, size, offset], Self::map_album_row)
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            }
+            _ => {
+                // alphabeticalByName + default
+                let sql = Self::album_select_sql("", "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                query_albums3(&sql)
+            }
+        }
+    }
+
+    pub fn get_album(&self, user_id: &str, album_id: &str) -> Result<Option<SubsonicAlbumDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = Self::album_select_sql("WHERE a.id = ?2", "");
+        let maybe_album = conn
+            .query_row(&sql, params![user_id, album_id], Self::map_album_row)
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(mut album) = maybe_album else {
+            return Ok(None);
+        };
+
+        let songs_sql = Self::song_select_sql(
+            "WHERE s.album_id = ?2",
+            "ORDER BY COALESCE(s.disc_number, 1) ASC, COALESCE(s.track, 9999) ASC, s.sort_title COLLATE NOCASE ASC",
+        );
+        let mut stmt = conn.prepare(&songs_sql).map_err(|e| e.to_string())?;
+        let songs = stmt
+            .query_map(params![user_id, album_id], Self::map_song_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        album.song = Some(songs);
+        Ok(Some(album))
+    }
+
+    pub fn get_song(&self, user_id: &str, song_id: &str) -> Result<Option<SubsonicSongDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = Self::song_select_sql("WHERE s.id = ?2", "");
+        conn.query_row(&sql, params![user_id, song_id], Self::map_song_row)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_song_file_info(&self, song_id: &str) -> Result<Option<SongFileInfo>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, path, title, artist_name, album_name, content_type, suffix, size, mtime_ms, has_embedded_art, folder_art_path
+             FROM songs WHERE id = ?1",
+            params![song_id],
+            |r| {
+                Ok(SongFileInfo {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    title: r.get(2)?,
+                    artist: r.get(3)?,
+                    album: r.get(4)?,
+                    content_type: r.get(5)?,
+                    suffix: r.get(6)?,
+                    size: r.get::<_, i64>(7)?.max(0) as u64,
+                    mtime_ms: r.get(8)?,
+                    has_embedded_art: r.get::<_, i64>(9)? != 0,
+                    folder_art_path: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn find_song_by_artist_title(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<Option<SongFileInfo>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let t = title.unwrap_or("").trim();
+        let a = artist.unwrap_or("").trim();
+        if t.is_empty() && a.is_empty() {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, path, title, artist_name, album_name, content_type, suffix, size, mtime_ms, has_embedded_art, folder_art_path
+             FROM songs
+             WHERE (?1 = '' OR LOWER(title) = LOWER(?1))
+               AND (?2 = '' OR LOWER(artist_name) = LOWER(?2))
+             LIMIT 1",
+            params![t, a],
+            |r| {
+                Ok(SongFileInfo {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    title: r.get(2)?,
+                    artist: r.get(3)?,
+                    album: r.get(4)?,
+                    content_type: r.get(5)?,
+                    suffix: r.get(6)?,
+                    size: r.get::<_, i64>(7)?.max(0) as u64,
+                    mtime_ms: r.get(8)?,
+                    has_embedded_art: r.get::<_, i64>(9)? != 0,
+                    folder_art_path: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_cover_art_song_id(&self, cover_id: &str) -> Result<Option<SongFileInfo>, String> {
+        let clean = cover_id.trim().strip_prefix("mf-").unwrap_or(cover_id.trim());
+        if clean.starts_with("so-") {
+            return self.get_song_file_info(clean);
+        }
+
+        let target_song_id: Option<String> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            if clean.starts_with("al-") {
+                conn.query_row(
+                    "SELECT id FROM songs WHERE album_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
+                     ORDER BY COALESCE(disc_number, 1), COALESCE(track, 999) LIMIT 1",
+                    params![clean],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else if clean.starts_with("ar-") {
+                conn.query_row(
+                    "SELECT id FROM songs WHERE artist_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![clean],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else if clean.starts_with("pl-") {
+                conn.query_row(
+                    "SELECT pt.song_id FROM playlist_tracks pt
+                     JOIN songs s ON s.id = pt.song_id
+                     WHERE pt.playlist_id = ?1 AND (s.has_embedded_art = 1 OR s.folder_art_path IS NOT NULL)
+                     ORDER BY pt.position ASC LIMIT 1",
+                    params![clean],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else {
+                Some(clean.to_string())
+            }
+        };
+
+        if let Some(sid) = target_song_id {
+            self.get_song_file_info(&sid)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn playlist_cover_songs_with_conn(
+        conn: &Connection,
+        playlist_id: &str,
+    ) -> Result<Vec<SongFileInfo>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.path, s.title, s.artist_name, s.album_name,
+                        COALESCE(s.content_type, 'audio/mpeg'), COALESCE(s.suffix, 'mp3'),
+                        s.size, s.mtime_ms, s.has_embedded_art, s.folder_art_path,
+                        COALESCE(NULLIF(s.album_id, ''), s.cover_art_id, s.id) AS art_group
+                 FROM playlist_tracks pt
+                 JOIN songs s ON s.id = pt.song_id
+                 WHERE pt.playlist_id = ?1
+                   AND (s.has_embedded_art = 1 OR s.folder_art_path IS NOT NULL)
+                 ORDER BY pt.position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map(params![playlist_id], |r| {
+                Ok((
+                    SongFileInfo {
+                        id: r.get(0)?,
+                        path: r.get(1)?,
+                        title: r.get(2)?,
+                        artist: r.get(3)?,
+                        album: r.get(4)?,
+                        content_type: r.get(5)?,
+                        suffix: r.get(6)?,
+                        size: r.get::<_, i64>(7)?.max(0) as u64,
+                        mtime_ms: r.get(8)?,
+                        has_embedded_art: r.get::<_, i64>(9)? != 0,
+                        folder_art_path: r.get(10)?,
+                    },
+                    r.get::<_, String>(11)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut seen_groups = HashSet::new();
+        let mut selected = Vec::with_capacity(4);
+        for row in rows {
+            let (info, art_group) = row.map_err(|e| e.to_string())?;
+            if seen_groups.insert(art_group) {
+                selected.push(info);
+                if selected.len() == 4 {
+                    break;
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    fn playlist_cover_art_id_with_conn(
+        conn: &Connection,
+        playlist_id: &str,
+    ) -> Result<Option<String>, String> {
+        let songs = Self::playlist_cover_songs_with_conn(conn, playlist_id)?;
+        if songs.is_empty() {
+            return Ok(None);
+        }
+        let mut hasher = Sha256::new();
+        for s in &songs {
+            hasher.update(s.id.as_bytes());
+            hasher.update(b":");
+            hasher.update(s.mtime_ms.to_string().as_bytes());
+            hasher.update(b";");
+        }
+        let digest = hex::encode(hasher.finalize());
+        let rev = &digest[..8];
+        let prefix = if playlist_id.starts_with("pl-") {
+            playlist_id.to_string()
+        } else {
+            format!("pl-{playlist_id}")
+        };
+        Ok(Some(format!("{prefix}_{rev}")))
+    }
+
+    pub fn resolve_playlist_cover_art_songs(
+        &self,
+        cover_id: &str,
+    ) -> Result<Option<Vec<SongFileInfo>>, String> {
+        let clean = cover_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+
+        fn push_unique<'a>(vec: &mut Vec<&'a str>, cand: &'a str) {
+            if !cand.is_empty() && !vec.contains(&cand) {
+                vec.push(cand);
+            }
+        }
+
+        let mut candidates: Vec<&str> = Vec::with_capacity(4);
+        push_unique(&mut candidates, clean);
+        if let Some(stripped) = clean.strip_prefix("pl-") {
+            push_unique(&mut candidates, stripped);
+        }
+        if let Some((base, _rev)) = clean.rsplit_once('_') {
+            push_unique(&mut candidates, base);
+            if let Some(stripped) = base.strip_prefix("pl-") {
+                push_unique(&mut candidates, stripped);
+            }
+        }
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        for cand in candidates {
+            let matched: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM playlists WHERE id = ?1",
+                    params![cand],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(pid) = matched {
+                return Self::playlist_cover_songs_with_conn(&conn, &pid).map(Some);
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn get_genres(&self) -> Result<Vec<SubsonicGenreDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT genre, COUNT(*) AS song_count, COUNT(DISTINCT album_id) AS album_count
+                 FROM songs
+                 WHERE genre IS NOT NULL AND TRIM(genre) != ''
+                 GROUP BY LOWER(genre)
+                 ORDER BY song_count DESC, genre COLLATE NOCASE ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SubsonicGenreDto {
+                    value: r.get(0)?,
+                    song_count: r.get::<_, i64>(1)?.max(0) as u32,
+                    album_count: r.get::<_, i64>(2)?.max(0) as u32,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_random_songs(
+        &self,
+        user_id: &str,
+        size: usize,
+        genre: Option<&str>,
+        from_year: Option<u32>,
+        to_year: Option<u32>,
+    ) -> Result<Vec<SubsonicSongDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let size = size.clamp(1, 500) as i64;
+        let g = genre.unwrap_or("").trim();
+        let fy = from_year.unwrap_or(0) as i64;
+        let ty = to_year.unwrap_or(9999) as i64;
+        let has_year = from_year.is_some() || to_year.is_some();
+
+        let sql = Self::song_select_sql(
+            "WHERE (?2 = '' OR LOWER(COALESCE(s.genre, '')) = LOWER(?2))
+             AND (?3 = 0 OR (s.year IS NOT NULL AND s.year BETWEEN ?4 AND ?5))",
+            "ORDER BY RANDOM() LIMIT ?6",
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id, g, has_year as i64, fy, ty, size], Self::map_song_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_songs_by_genre(
+        &self,
+        user_id: &str,
+        genre: &str,
+        count: usize,
+        offset: usize,
+    ) -> Result<Vec<SubsonicSongDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count = count.clamp(1, 500) as i64;
+        let sql = Self::song_select_sql(
+            "WHERE LOWER(COALESCE(s.genre, '')) = LOWER(?2)",
+            "ORDER BY s.artist_name COLLATE NOCASE ASC, s.album_name COLLATE NOCASE ASC, COALESCE(s.track, 999) ASC LIMIT ?3 OFFSET ?4",
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id, genre.trim(), count, offset as i64], Self::map_song_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_top_songs(
+        &self,
+        user_id: &str,
+        artist_name: &str,
+        count: usize,
+    ) -> Result<Vec<SubsonicSongDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count = count.clamp(1, 500) as i64;
+        let sql = Self::song_select_sql(
+            "WHERE LOWER(s.artist_name) = LOWER(?2) OR LOWER(s.display_artist) LIKE LOWER(?3)",
+            "ORDER BY s.play_count DESC, COALESCE(ur.rating, 0) DESC, s.sort_title COLLATE NOCASE ASC LIMIT ?4",
+        );
+        let like_pattern = format!("%{}%", artist_name.trim());
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![user_id, artist_name.trim(), like_pattern, count],
+                Self::map_song_row,
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_similar_songs(
+        &self,
+        user_id: &str,
+        id: &str,
+        count: usize,
+    ) -> Result<Vec<SubsonicSongDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count = count.clamp(1, 200) as i64;
+        let seed_genre: Option<String> = conn
+            .query_row("SELECT genre FROM songs WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+
+        if let Some(g) = seed_genre.filter(|s| !s.trim().is_empty()) {
+            let sql = Self::song_select_sql(
+                "WHERE s.id != ?2 AND LOWER(COALESCE(s.genre, '')) = LOWER(?3)",
+                "ORDER BY RANDOM() LIMIT ?4",
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id, id, g, count], Self::map_song_row)
+                .map_err(|e| e.to_string())?;
+            let songs = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            if !songs.is_empty() {
+                return Ok(songs);
+            }
+        }
+
+        let sql = Self::song_select_sql("WHERE s.id != ?2", "ORDER BY RANDOM() LIMIT ?3");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id, id, count], Self::map_song_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        user_id: &str,
+        raw_query: &str,
+        artist_count: usize,
+        artist_offset: usize,
+        album_count: usize,
+        album_offset: usize,
+        song_count: usize,
+        song_offset: usize,
+    ) -> Result<SearchResults, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let cleaned = raw_query.trim().trim_matches('"').trim();
+
+        let mut artists = Vec::new();
+        let mut albums = Vec::new();
+        let mut songs = Vec::new();
+
+        if cleaned.is_empty() {
+            if artist_count > 0 {
+                let sql = Self::artist_select_sql("", "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                artists = stmt
+                    .query_map(params![user_id, artist_count as i64, artist_offset as i64], Self::map_artist_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            }
+            if album_count > 0 {
+                let sql = Self::album_select_sql("", "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                albums = stmt
+                    .query_map(params![user_id, album_count as i64, album_offset as i64], Self::map_album_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            }
+            if song_count > 0 {
+                let sql = Self::song_select_sql("", "ORDER BY s.artist_name COLLATE NOCASE ASC, s.album_name COLLATE NOCASE ASC, COALESCE(s.track, 999) ASC, s.sort_title COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                songs = stmt
+                    .query_map(params![user_id, song_count as i64, song_offset as i64], Self::map_song_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok((artists, albums, songs));
+        }
+
+        let like_q = format!("%{cleaned}%");
+
+        if artist_count > 0 {
+            let fts_match = build_fts_query(cleaned);
+            let sql = if fts_match.is_some() {
+                Self::artist_select_sql(
+                    "WHERE ar.id IN (SELECT artist_id FROM artists_fts WHERE artists_fts MATCH ?2)
+                     OR ar.name LIKE ?3 COLLATE NOCASE",
+                    "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                )
+            } else {
+                Self::artist_select_sql(
+                    "WHERE ar.name LIKE ?3 COLLATE NOCASE",
+                    "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                )
+            };
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            if let Some(ref fq) = fts_match {
+                artists = stmt
+                    .query_map(params![user_id, fq, like_q, artist_count as i64, artist_offset as i64], Self::map_artist_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                artists = stmt
+                    .query_map(params![user_id, like_q, artist_count as i64, artist_offset as i64], Self::map_artist_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if album_count > 0 {
+            let fts_match = build_fts_query(cleaned);
+            let sql = if fts_match.is_some() {
+                Self::album_select_sql(
+                    "WHERE a.id IN (SELECT album_id FROM albums_fts WHERE albums_fts MATCH ?2)
+                     OR a.name LIKE ?3 COLLATE NOCASE OR a.artist_name LIKE ?3 COLLATE NOCASE",
+                    "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                )
+            } else {
+                Self::album_select_sql(
+                    "WHERE a.name LIKE ?3 COLLATE NOCASE OR a.artist_name LIKE ?3 COLLATE NOCASE",
+                    "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                )
+            };
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            if let Some(ref fq) = fts_match {
+                albums = stmt
+                    .query_map(params![user_id, fq, like_q, album_count as i64, album_offset as i64], Self::map_album_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                albums = stmt
+                    .query_map(params![user_id, like_q, album_count as i64, album_offset as i64], Self::map_album_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if song_count > 0 {
+            let fts_match = build_fts_query(cleaned);
+            let sql = if fts_match.is_some() {
+                Self::song_select_sql(
+                    "WHERE s.id IN (SELECT song_id FROM songs_fts WHERE songs_fts MATCH ?2)
+                     OR s.title LIKE ?3 COLLATE NOCASE OR s.artist_name LIKE ?3 COLLATE NOCASE OR s.album_name LIKE ?3 COLLATE NOCASE",
+                    "ORDER BY s.sort_title COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                )
+            } else {
+                Self::song_select_sql(
+                    "WHERE s.title LIKE ?3 COLLATE NOCASE OR s.artist_name LIKE ?3 COLLATE NOCASE OR s.album_name LIKE ?3 COLLATE NOCASE",
+                    "ORDER BY s.sort_title COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                )
+            };
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            if let Some(ref fq) = fts_match {
+                songs = stmt
+                    .query_map(params![user_id, fq, like_q, song_count as i64, song_offset as i64], Self::map_song_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                songs = stmt
+                    .query_map(params![user_id, like_q, song_count as i64, song_offset as i64], Self::map_song_row)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        Ok((artists, albums, songs))
+    }
+
+    // ==================== Stars, Ratings, Scrobble, Queue ====================
+
+    pub fn set_star(
+        &self,
+        user_id: &str,
+        song_ids: &[String],
+        album_ids: &[String],
+        artist_ids: &[String],
+        starred: bool,
+    ) -> Result<(), String> {
+        let now = now_iso();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (kind, ids) in [("song", song_ids), ("album", album_ids), ("artist", artist_ids)] {
+            for item_id in ids {
+                if starred {
+                    tx.execute(
+                        "INSERT INTO user_stars (user_id, item_type, item_id, starred_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET starred_at = excluded.starred_at",
+                        params![user_id, kind, item_id, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM user_stars WHERE user_id = ?1 AND item_type = ?2 AND item_id = ?3",
+                        params![user_id, kind, item_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_starred(
+        &self,
+        user_id: &str,
+    ) -> Result<SearchResults, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let ar_sql = Self::artist_select_sql("WHERE us.starred_at IS NOT NULL", "ORDER BY us.starred_at DESC");
+        let artists = conn
+            .prepare(&ar_sql)
+            .map_err(|e| e.to_string())?
+            .query_map(params![user_id], Self::map_artist_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let al_sql = Self::album_select_sql("WHERE us.starred_at IS NOT NULL", "ORDER BY us.starred_at DESC");
+        let albums = conn
+            .prepare(&al_sql)
+            .map_err(|e| e.to_string())?
+            .query_map(params![user_id], Self::map_album_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let so_sql = Self::song_select_sql("WHERE us.starred_at IS NOT NULL", "ORDER BY us.starred_at DESC");
+        let songs = conn
+            .prepare(&so_sql)
+            .map_err(|e| e.to_string())?
+            .query_map(params![user_id], Self::map_song_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        Ok((artists, albums, songs))
+    }
+
+    pub fn set_rating(&self, user_id: &str, item_id: &str, rating: u32) -> Result<(), String> {
+        let item_type = if item_id.starts_with("al-") {
+            "album"
+        } else if item_id.starts_with("ar-") {
+            "artist"
+        } else {
+            "song"
+        };
+        let clamped = rating.min(5);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if clamped == 0 {
+            conn.execute(
+                "DELETE FROM user_ratings WHERE user_id = ?1 AND item_type = ?2 AND item_id = ?3",
+                params![user_id, item_type, item_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO user_ratings (user_id, item_type, item_id, rating, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET rating = excluded.rating, updated_at = excluded.updated_at",
+                params![user_id, item_type, item_id, clamped as i64, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn record_scrobble(&self, user_id: &str, song_id: &str) -> Result<Option<String>, String> {
+        let now = now_iso();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let album_id: Option<String> = tx
+            .query_row("SELECT album_id FROM songs WHERE id = ?1", params![song_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(album_id) = album_id else {
+            return Ok(None);
+        };
+
+        tx.execute(
+            "INSERT INTO user_play_stats (user_id, song_id, play_count, last_played_at)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(user_id, song_id) DO UPDATE SET
+                play_count = user_play_stats.play_count + 1,
+                last_played_at = excluded.last_played_at",
+            params![user_id, song_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "UPDATE songs SET play_count = play_count + 1, last_played_at = ?1 WHERE id = ?2",
+            params![now, song_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "UPDATE albums SET play_count = play_count + 1, last_played_at = ?1 WHERE id = ?2",
+            params![now, album_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(album_id))
+    }
+
+    pub fn save_play_queue(
+        &self,
+        user_id: &str,
+        current_song_id: Option<&str>,
+        position_ms: Option<u64>,
+        song_ids: &[String],
+        changed_by: &str,
+    ) -> Result<(), String> {
+        let now = now_iso();
+        let json_ids = serde_json::to_string(song_ids).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO play_queues (user_id, current_song_id, position_ms, song_ids_json, changed_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(user_id) DO UPDATE SET
+                current_song_id = excluded.current_song_id,
+                position_ms = excluded.position_ms,
+                song_ids_json = excluded.song_ids_json,
+                changed_by = excluded.changed_by,
+                updated_at = excluded.updated_at",
+            params![
+                user_id,
+                current_song_id,
+                position_ms.map(|v| v as i64),
+                json_ids,
+                changed_by,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_play_queue(&self, user_id: &str, username: &str) -> Result<Option<PlayQueueDto>, String> {
+        let row: Option<PlayQueueRow> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT current_song_id, position_ms, song_ids_json, changed_by, updated_at
+                 FROM play_queues WHERE user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
+        let Some((current, position_ms, song_ids_json, changed_by, changed)) = row else {
+            return Ok(None);
+        };
+        let song_ids: Vec<String> = serde_json::from_str(&song_ids_json).unwrap_or_default();
+        let mut entry = Vec::with_capacity(song_ids.len());
+        for sid in song_ids {
+            if let Some(song) = self.get_song(user_id, &sid)? {
+                entry.push(song);
+            }
+        }
+        Ok(Some(PlayQueueDto {
+            current,
+            position: position_ms.map(|v| v.max(0) as u64),
+            username: username.to_string(),
+            changed,
+            changed_by,
+            entry,
+        }))
+    }
+
+    // ==================== Playlists ====================
+
+    pub fn list_playlists(&self, user_id: &str) -> Result<Vec<SubsonicPlaylistDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    p.id, p.name, p.comment, COALESCE(u.username, 'admin'), p.is_public,
+                    COUNT(pt.song_id) AS song_count,
+                    COALESCE(SUM(s.duration), 0) AS total_duration,
+                    p.created_at, p.updated_at
+                 FROM playlists p
+                 LEFT JOIN users u ON u.id = p.owner_id
+                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 LEFT JOIN songs s ON s.id = pt.song_id
+                 WHERE p.owner_id = ?1 OR p.is_public = 1
+                 GROUP BY p.id
+                 ORDER BY p.updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut playlists = stmt
+            .query_map(params![user_id], |r| {
+                Ok(SubsonicPlaylistDto {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    comment: r.get(2)?,
+                    owner: r.get(3)?,
+                    is_public: r.get::<_, i64>(4)? != 0,
+                    song_count: r.get::<_, i64>(5)?.max(0) as u32,
+                    duration: r.get::<_, i64>(6)?.max(0) as u32,
+                    created: r.get(7)?,
+                    changed: r.get(8)?,
+                    cover_art: None,
+                    entry: None,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+
+        for pl in &mut playlists {
+            pl.cover_art = Self::playlist_cover_art_id_with_conn(&conn, &pl.id)?;
+        }
+        Ok(playlists)
+    }
+
+    pub fn get_playlist(&self, user_id: &str, playlist_id: &str) -> Result<Option<SubsonicPlaylistDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut playlist: Option<SubsonicPlaylistDto> = conn
+            .query_row(
+                "SELECT
+                    p.id, p.name, p.comment, COALESCE(u.username, 'admin'), p.is_public,
+                    p.created_at, p.updated_at
+                 FROM playlists p
+                 LEFT JOIN users u ON u.id = p.owner_id
+                 WHERE p.id = ?1 AND (p.owner_id = ?2 OR p.is_public = 1)",
+                params![playlist_id, user_id],
+                |r| {
+                    Ok(SubsonicPlaylistDto {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        comment: r.get(2)?,
+                        owner: r.get(3)?,
+                        is_public: r.get::<_, i64>(4)? != 0,
+                        song_count: 0,
+                        duration: 0,
+                        created: r.get(5)?,
+                        changed: r.get(6)?,
+                        cover_art: None,
+                        entry: None,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(ref mut pl) = playlist else {
+            return Ok(None);
+        };
+
+        let songs_sql = Self::song_select_sql(
+            "JOIN playlist_tracks pt ON pt.song_id = s.id WHERE pt.playlist_id = ?2",
+            "ORDER BY pt.position ASC",
+        );
+        let mut stmt = conn.prepare(&songs_sql).map_err(|e| e.to_string())?;
+        let songs = stmt
+            .query_map(params![user_id, playlist_id], Self::map_song_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        pl.song_count = songs.len() as u32;
+        pl.duration = songs.iter().map(|s| s.duration).sum();
+        pl.cover_art = Self::playlist_cover_art_id_with_conn(&conn, &pl.id)?;
+        pl.entry = Some(songs);
+        Ok(playlist)
+    }
+
+    pub fn create_or_replace_playlist(
+        &self,
+        user_id: &str,
+        playlist_id: Option<&str>,
+        name: Option<&str>,
+        song_ids: &[String],
+    ) -> Result<SubsonicPlaylistDto, String> {
+        let now = now_iso();
+        let pid = playlist_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("pl-{}", uuid::Uuid::new_v4()));
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+            let exists: Option<String> = tx
+                .query_row("SELECT owner_id FROM playlists WHERE id = ?1", params![pid], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            if let Some(owner) = exists {
+                if owner != user_id {
+                    return Err("Not authorized to modify playlist".to_string());
+                }
+                if let Some(new_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+                    tx.execute(
+                        "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![new_name, now, pid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    tx.execute(
+                        "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                        params![now, pid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![pid])
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let pl_name = name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Untitled Playlist");
+                tx.execute(
+                    "INSERT INTO playlists (id, owner_id, name, comment, is_public, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, NULL, 0, ?4, ?4)",
+                    params![pid, user_id, pl_name, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            let mut ins = tx
+                .prepare("INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES (?1, ?2, ?3)")
+                .map_err(|e| e.to_string())?;
+            for (idx, sid) in song_ids.iter().enumerate() {
+                ins.execute(params![pid, idx as i64, sid])
+                    .map_err(|e| e.to_string())?;
+            }
+            drop(ins);
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        self.get_playlist(user_id, &pid)?
+            .ok_or_else(|| "Playlist disappeared after save".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_playlist(
+        &self,
+        user_id: &str,
+        playlist_id: &str,
+        name: Option<&str>,
+        comment: Option<&str>,
+        is_public: Option<bool>,
+        song_ids_to_add: &[String],
+        song_indexes_to_remove: &[usize],
+    ) -> Result<bool, String> {
+        let now = now_iso();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        let owner: Option<String> = tx
+            .query_row("SELECT owner_id FROM playlists WHERE id = ?1", params![playlist_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        if owner != user_id {
+            return Err("Not authorized to update playlist".to_string());
+        }
+
+        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            tx.execute(
+                "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![n, now, playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(c) = comment {
+            tx.execute(
+                "UPDATE playlists SET comment = ?1, updated_at = ?2 WHERE id = ?3",
+                params![c, now, playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(pub_flag) = is_public {
+            tx.execute(
+                "UPDATE playlists SET is_public = ?1, updated_at = ?2 WHERE id = ?3",
+                params![pub_flag as i64, now, playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if !song_indexes_to_remove.is_empty() || !song_ids_to_add.is_empty() {
+            let mut stmt = tx
+                .prepare("SELECT song_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC")
+                .map_err(|e| e.to_string())?;
+            let current: Vec<String> = stmt
+                .query_map(params![playlist_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            drop(stmt);
+
+            let remove_set: HashSet<usize> = song_indexes_to_remove.iter().copied().collect();
+            let mut updated: Vec<String> = current
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| !remove_set.contains(idx))
+                .map(|(_, s)| s)
+                .collect();
+            updated.extend(song_ids_to_add.iter().cloned());
+
+            tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![playlist_id])
+                .map_err(|e| e.to_string())?;
+            let mut ins = tx
+                .prepare("INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES (?1, ?2, ?3)")
+                .map_err(|e| e.to_string())?;
+            for (idx, sid) in updated.iter().enumerate() {
+                ins.execute(params![playlist_id, idx as i64, sid])
+                    .map_err(|e| e.to_string())?;
+            }
+            drop(ins);
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn delete_playlist(&self, user_id: &str, is_admin: bool, playlist_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = if is_admin {
+            conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])
+        } else {
+            conn.execute(
+                "DELETE FROM playlists WHERE id = ?1 AND owner_id = ?2",
+                params![playlist_id, user_id],
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    // ==================== Internet Radio ====================
+
+    pub fn list_radio_stations(&self) -> Result<Vec<RadioStationDto>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, stream_url, homepage_url FROM radio_stations ORDER BY name COLLATE NOCASE ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RadioStationDto {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    stream_url: r.get(2)?,
+                    home_page_url: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn create_radio_station(
+        &self,
+        name: &str,
+        stream_url: &str,
+        homepage_url: Option<&str>,
+    ) -> Result<RadioStationDto, String> {
+        let id = format!("ra-{}", uuid::Uuid::new_v4());
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO radio_stations (id, name, stream_url, homepage_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, name.trim(), stream_url.trim(), homepage_url, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(RadioStationDto {
+            id,
+            name: name.trim().to_string(),
+            stream_url: stream_url.trim().to_string(),
+            home_page_url: homepage_url.map(str::to_string),
+        })
+    }
+
+    pub fn update_radio_station(
+        &self,
+        id: &str,
+        name: &str,
+        stream_url: &str,
+        homepage_url: Option<&str>,
+    ) -> Result<bool, String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute(
+                "UPDATE radio_stations SET name = ?1, stream_url = ?2, homepage_url = ?3, updated_at = ?4 WHERE id = ?5",
+                params![name.trim(), stream_url.trim(), homepage_url, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_radio_station(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM radio_stations WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    // ==================== Shares ====================
+
+    pub fn create_share(
+        &self,
+        user_id: &str,
+        item_ids: &[String],
+        description: Option<&str>,
+        expires: Option<String>,
+    ) -> Result<ShareRecord, String> {
+        let id = format!("sh-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now = now_iso();
+        let json_ids = serde_json::to_string(item_ids).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO shares (id, user_id, description, item_ids_json, created_at, expires_at, visit_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![id, user_id, description, json_ids, now, expires],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.get_share(&id)?.ok_or_else(|| "Share not found".to_string())
+    }
+
+    pub fn get_share(&self, id: &str) -> Result<Option<ShareRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT sh.id, sh.user_id, COALESCE(u.username, 'admin'), sh.description,
+                    sh.item_ids_json, sh.created_at, sh.expires_at, sh.last_visited_at, sh.visit_count
+             FROM shares sh
+             LEFT JOIN users u ON u.id = sh.user_id
+             WHERE sh.id = ?1",
+            params![id],
+            |r| {
+                let ids_json: String = r.get(4)?;
+                Ok(ShareRecord {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    username: r.get(2)?,
+                    description: r.get(3)?,
+                    item_ids: serde_json::from_str(&ids_json).unwrap_or_default(),
+                    created: r.get(5)?,
+                    expires: r.get(6)?,
+                    last_visited: r.get(7)?,
+                    visit_count: r.get::<_, i64>(8)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_shares(&self, user_id: &str, is_admin: bool) -> Result<Vec<ShareRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = if is_admin {
+            "SELECT sh.id, sh.user_id, COALESCE(u.username, 'admin'), sh.description,
+                    sh.item_ids_json, sh.created_at, sh.expires_at, sh.last_visited_at, sh.visit_count
+             FROM shares sh LEFT JOIN users u ON u.id = sh.user_id ORDER BY sh.created_at DESC"
+        } else {
+            "SELECT sh.id, sh.user_id, COALESCE(u.username, 'admin'), sh.description,
+                    sh.item_ids_json, sh.created_at, sh.expires_at, sh.last_visited_at, sh.visit_count
+             FROM shares sh LEFT JOIN users u ON u.id = sh.user_id WHERE sh.user_id = ?1 ORDER BY sh.created_at DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ShareRecord> {
+            let ids_json: String = r.get(4)?;
+            Ok(ShareRecord {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                username: r.get(2)?,
+                description: r.get(3)?,
+                item_ids: serde_json::from_str(&ids_json).unwrap_or_default(),
+                created: r.get(5)?,
+                expires: r.get(6)?,
+                last_visited: r.get(7)?,
+                visit_count: r.get::<_, i64>(8)?.max(0) as u64,
+            })
+        };
+        let rows = if is_admin {
+            stmt.query_map([], map_fn)
+        } else {
+            stmt.query_map(params![user_id], map_fn)
+        }
+        .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn update_share(&self, id: &str, description: Option<&str>, expires: Option<&str>) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute(
+                "UPDATE shares SET description = COALESCE(?1, description), expires_at = COALESCE(?2, expires_at) WHERE id = ?3",
+                params![description, expires, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_share(&self, user_id: &str, is_admin: bool, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = if is_admin {
+            conn.execute("DELETE FROM shares WHERE id = ?1", params![id])
+        } else {
+            conn.execute("DELETE FROM shares WHERE id = ?1 AND user_id = ?2", params![id, user_id])
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn increment_share_visit(&self, id: &str) -> Result<(), String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE shares SET visit_count = visit_count + 1, last_visited_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn resolve_share_songs(&self, share: &ShareRecord) -> Result<Vec<SubsonicSongDto>, String> {
+        let mut songs = Vec::new();
+        let mut seen = HashSet::new();
+        for item_id in &share.item_ids {
+            if item_id.starts_with("al-") {
+                if let Some(album) = self.get_album(&share.user_id, item_id)? {
+                    for s in album.song.unwrap_or_default() {
+                        if seen.insert(s.id.clone()) {
+                            songs.push(s);
+                        }
+                    }
+                }
+            } else if item_id.starts_with("pl-") {
+                if let Some(pl) = self.get_playlist(&share.user_id, item_id)? {
+                    for s in pl.entry.unwrap_or_default() {
+                        if seen.insert(s.id.clone()) {
+                            songs.push(s);
+                        }
+                    }
+                }
+            } else if let Some(s) = self.get_song(&share.user_id, item_id)? {
+                if seen.insert(s.id.clone()) {
+                    songs.push(s);
+                }
+            }
+        }
+        Ok(songs)
+    }
+
+    // ==================== Plugin State ====================
+
+    pub fn get_plugin_enabled(&self, plugin_id: &str) -> Result<Option<bool>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT enabled FROM plugin_states WHERE plugin_id = ?1",
+            params![plugin_id],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<(), String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO plugin_states (plugin_id, enabled, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(plugin_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+            params![plugin_id, enabled as i64, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn build_fts_query(raw: &str) -> Option<String> {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .map(|part| {
+            part.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{s}\"*"))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}

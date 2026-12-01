@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { playerEngine } from '@/lib/audio/playerEngine';
 import { usePlayerStore } from '@/stores/playerStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 
 function barSeed(index: number): number {
   const x = Math.sin(index * 127.1 + 311.7) * 43758.5453;
@@ -11,9 +12,15 @@ export function SoundwaveCanvas() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const muted = usePlayerStore((s) => s.muted);
+  const soundwave = useSettingsStore((s) => s.resolvedTheme.soundwave);
+  const soundwaveRef = useRef(soundwave);
   const active = isPlaying && !muted;
   const activeRef = useRef(active);
   const amplitudeRef = useRef(active ? 1 : 0);
+
+  useEffect(() => {
+    soundwaveRef.current = soundwave;
+  }, [soundwave]);
 
   useEffect(() => {
     activeRef.current = active;
@@ -107,18 +114,19 @@ export function SoundwaveCanvas() {
           const x = offsetX + i * pitch;
           const y = h - barH;
 
+          const { baseRgb, peakRgb } = soundwaveRef.current;
           const grad = ctx.createLinearGradient(0, y, 0, h);
           if (smoothed > 0.5) {
             const peakBlend = Math.min(1, (smoothed - 0.5) / 0.42);
             const topAlpha = 0.22 + peakBlend * 0.16;
-            const r = Math.round(250 + (188 - 250) * peakBlend);
-            const g = Math.round(250 + (255 - 250) * peakBlend);
-            const b = Math.round(250 + (31 - 250) * peakBlend);
+            const r = Math.round(baseRgb[0] + (peakRgb[0] - baseRgb[0]) * peakBlend);
+            const g = Math.round(baseRgb[1] + (peakRgb[1] - baseRgb[1]) * peakBlend);
+            const b = Math.round(baseRgb[2] + (peakRgb[2] - baseRgb[2]) * peakBlend);
             grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${topAlpha * amplitudeRef.current})`);
           } else {
-            grad.addColorStop(0, `rgba(250, 250, 250, ${0.2 * amplitudeRef.current})`);
+            grad.addColorStop(0, `rgba(${baseRgb[0]}, ${baseRgb[1]}, ${baseRgb[2]}, ${0.2 * amplitudeRef.current})`);
           }
-          grad.addColorStop(1, `rgba(250, 250, 250, ${0.03 * amplitudeRef.current})`);
+          grad.addColorStop(1, `rgba(${baseRgb[0]}, ${baseRgb[1]}, ${baseRgb[2]}, ${0.03 * amplitudeRef.current})`);
 
           ctx.fillStyle = grad;
           ctx.beginPath();

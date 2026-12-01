@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react';
 import { useSearch } from '@tanstack/react-router';
-import { Shuffle } from 'lucide-react';
+import { Search, Shuffle } from 'lucide-react';
 import { useGenresQuery, useSongsQuery } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
 import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 
@@ -44,15 +44,20 @@ export function SongsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Input
-            id="songs-filter"
-            name="songsFilter"
-            aria-label="Filter songs"
-            placeholder="Filter title, artist, album..."
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            className="h-8 w-56 text-xs"
-          />
+          <InputGroup className="h-8 w-56">
+            <InputGroupAddon align="inline-start">
+              <Search className="size-3.5" />
+            </InputGroupAddon>
+            <InputGroupInput
+              id="songs-filter"
+              name="songsFilter"
+              aria-label="Filter songs"
+              placeholder="Filter title, artist, album..."
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              className="text-xs"
+            />
+          </InputGroup>
           <Select value={genre} onValueChange={setGenre}>
             <SelectTrigger className="h-8 w-44 text-xs">
               <SelectValue placeholder="All Genres" />

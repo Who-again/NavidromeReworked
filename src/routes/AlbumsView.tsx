@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
-import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Disc3, Search, X } from 'lucide-react';
 import {
   filterAlbumsAcrossCatalog,
   getPaginationItems,
@@ -14,7 +14,9 @@ import {
 } from '@/lib/subsonic/queries';
 import { AlbumCard } from '@/components/shared/AlbumCard';
 import { Button } from '@/components/ui/button';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 
@@ -162,27 +164,31 @@ export function AlbumsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Input
+          <InputGroup className="h-8 w-48">
+            <InputGroupAddon align="inline-start">
+              <Search className="size-3.5" />
+            </InputGroupAddon>
+            <InputGroupInput
               id="albums-filter"
               name="albumsFilter"
               aria-label="Search all albums"
               placeholder="Search all albums..."
               value={filterText}
               onChange={(e) => updateSearch({ q: e.target.value }, true, true)}
-              className="h-8 w-48 pr-7 text-xs"
+              className="text-xs"
             />
             {filterText && (
-              <button
-                type="button"
-                aria-label="Clear album search"
-                onClick={() => updateSearch({ q: undefined }, true)}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200 cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton
+                  size="icon-xs"
+                  aria-label="Clear album search"
+                  onClick={() => updateSearch({ q: undefined }, true)}
+                >
+                  <X className="size-3.5" />
+                </InputGroupButton>
+              </InputGroupAddon>
             )}
-          </div>
+          </InputGroup>
 
           <Select
             value={activeGenre}
@@ -230,19 +236,26 @@ export function AlbumsView() {
           ))}
         </div>
       ) : pagedAlbums.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-border p-10 text-center space-y-2">
-          <p className="text-sm font-medium text-zinc-200">No albums match your filters</p>
-          <p className="text-xs text-muted-foreground">Try clearing the search query or switching genre.</p>
+        <Empty className="border border-dashed border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Disc3 />
+            </EmptyMedia>
+            <EmptyTitle>No albums match your filters</EmptyTitle>
+            <EmptyDescription>Try clearing the search query or switching genre.</EmptyDescription>
+          </EmptyHeader>
           {(filterText || activeGenre !== 'all') && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => updateSearch({ q: undefined, genre: undefined }, true)}
-            >
-              Reset Filters
-            </Button>
+            <EmptyContent>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => updateSearch({ q: undefined, genre: undefined }, true)}
+              >
+                Reset Filters
+              </Button>
+            </EmptyContent>
           )}
-        </div>
+        </Empty>
       ) : (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
           {pagedAlbums.map((album) => (

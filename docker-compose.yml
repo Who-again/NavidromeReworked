@@ -1,33 +1,24 @@
 services:
-  navidrome:
-    image: deluan/navidrome:latest
-    container_name: navidrome
-    restart: unless-stopped
-    ports:
-      - "4533:4533"
-    environment:
-      ND_SCANSCHEDULE: 1h
-      ND_LOGLEVEL: info
-      ND_SESSIONTIMEOUT: 24h
-    volumes:
-      - ./data:/data
-      - ./music:/music
-
   navidrome-reworked:
     build: .
     container_name: navidrome-reworked
     restart: unless-stopped
-    depends_on:
-      - navidrome
     ports:
       - "3000:3000"
     environment:
       PORT: 3000
+      DATA_DIR: /data
       MUSIC_LIBRARY_PATH: /music
-      # Bypasses Cloudflare hairpin NAT / WAF when verifying Subsonic credentials
-      NAVIDROME_INTERNAL_URL: http://navidrome:4533
+      SCAN_ON_BOOT: "true"
+      # Initial admin account created automatically if users DB is empty
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASS: ${ADMIN_PASS:-changeme123}
+      # Optional stable secret key for Subsonic token password encryption
+      SECRET_KEY: ${SECRET_KEY:-}
+      # Optional public external URL (e.g. https://music.yourdomain.com)
+      PUBLIC_URL: ${PUBLIC_URL:-}
       YTDLP_PATH: yt-dlp
       FFMPEG_PATH: ffmpeg
     volumes:
-      # Shared music volume with Navidrome so yt-dlp imports are indexed automatically
+      - ./data:/data
       - ./music:/music
