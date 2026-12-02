@@ -6,7 +6,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
@@ -16,9 +16,11 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{
-    api_auth_middleware, auth_setup_handler, auth_status_handler, create_user_handler,
-    delete_user_handler, list_users_handler, require_admin_middleware, update_user_handler,
-    AuthService,
+    api_auth_middleware, auth_register_handler, auth_setup_handler, auth_status_handler,
+    create_invite_handler, create_user_handler, delete_invite_handler, delete_user_handler,
+    get_admin_settings_handler, get_me_handler, list_invites_handler, list_users_handler,
+    require_admin_middleware, update_admin_settings_handler, update_me_handler,
+    update_user_handler, AuthService,
 };
 use crate::config::AppConfig;
 use crate::db::Database;
@@ -278,12 +280,21 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         ))
         .with_state(plugins);
 
-    let admin_users = Router::new()
+    let admin_routes = Router::new()
         .route("/users", get(list_users_handler).post(create_user_handler))
         .route(
             "/users/{id}",
             put(update_user_handler).delete(delete_user_handler),
         )
+        .route(
+            "/settings",
+            get(get_admin_settings_handler).put(update_admin_settings_handler),
+        )
+        .route(
+            "/invites",
+            get(list_invites_handler).post(create_invite_handler),
+        )
+        .route("/invites/{id}", delete(delete_invite_handler))
         .layer(middleware::from_fn(require_admin_middleware))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -294,22 +305,35 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
     let public_auth = Router::new()
         .route("/api/auth/status", get(auth_status_handler))
         .route("/api/auth/setup", post(auth_setup_handler))
+        .route("/api/auth/register", post(auth_register_handler))
         .with_state(auth.clone());
+
+    let protected_auth = Router::new()
+        .route("/api/auth/me", get(get_me_handler).put(update_me_handler))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            api_auth_middleware,
+        ))
+        .with_state(auth);
 
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
         .with_state(state.clone())
         .merge(public_auth)
+        .merge(protected_auth)
         .nest("/api/ytdlp", protected_ytdlp)
         .nest("/api/plugins", protected_plugins)
-        .nest("/api/admin", admin_users)
+        .nest("/api/admin", admin_routes)
+        .route(
+            "/api/{*rest}",
+            any(|| async { api_error(StatusCode::NOT_FOUND, "API route not found") }),
+        )
         .merge(rest_router(subsonic_state))
         .layer(CorsLayer::permissive());
 
     if config.serve_static && config.static_dir.exists() {
         let index_html = config.static_dir.join("index.html");
-        let serve_spa =
-            ServeDir::new(&config.static_dir).not_found_service(ServeFile::new(index_html));
+        let serve_spa = ServeDir::new(&config.static_dir).fallback(ServeFile::new(index_html));
         app = app.fallback_service(serve_spa);
     }
 

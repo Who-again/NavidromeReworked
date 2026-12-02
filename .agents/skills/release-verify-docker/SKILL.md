@@ -63,8 +63,24 @@ Whenever `package.json` dependencies were edited manually, sync `package-lock.js
 
 ```powershell
 npm install --package-lock-only
-docker build -t whoagainguy/navidrome-reworked:rust .
-docker push whoagainguy/navidrome-reworked:rust
+```
+
+Before overwriting `:rust`, optionally tag the currently working image as a rollback target (`docker tag whoagainguy/navidrome-reworked:rust whoagainguy/navidrome-reworked:rust-prev`). Keep `"version"` in `package.json` and `server/Cargo.toml` in sync, then dual-tag the release with SemVer (`MAJOR.MINOR.PATCH`), floating minor/major tags, and the `:rust` channel tag (never use `docker push --all-tags`):
+
+```powershell
+$ver   = "1.1.0"
+$parts = $ver.Split(".")
+$tags  = @($ver, "$($parts[0]).$($parts[1])", $parts[0], "rust")
+$sha   = git rev-parse --short HEAD
+$repo  = "whoagainguy/navidrome-reworked"
+$tagArgs = $tags | ForEach-Object { "-t", "${repo}:$_" }
+
+docker build @tagArgs `
+  --label "org.opencontainers.image.version=$ver" `
+  --label "org.opencontainers.image.revision=$sha" `
+  .
+
+foreach ($t in $tags) { docker push "${repo}:$t" }
 ```
 
 Optional multi-arch build & push:

@@ -16,9 +16,10 @@ use serde_json::json;
 use tokio::sync::RwLock;
 use url::Url;
 
-use crate::db::Database;
+use crate::db::{Database, RegisterError};
 
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(60 * 5);
+pub const SETTING_ALLOW_PUBLIC_SIGNUP: &str = "allow_public_signup";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -393,10 +394,43 @@ pub async fn require_admin_middleware(req: Request, next: Next) -> Response {
 // ==================== Public Auth Bootstrap & Admin User Routes ====================
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetupBody {
     pub username: String,
     pub password: String,
     pub email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterBody {
+    pub username: String,
+    pub password: String,
+    pub email: Option<String>,
+    pub invite_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMeBody {
+    pub email: Option<String>,
+    pub current_password: Option<String>,
+    pub new_password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSettingsBody {
+    pub allow_public_signup: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInviteBody {
+    pub label: Option<String>,
+    pub max_uses: Option<i64>,
+    pub expires_in_hours: Option<i64>,
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -418,10 +452,23 @@ pub struct UpdateUserBody {
 }
 
 pub async fn auth_status_handler(State(auth): State<AuthService>) -> Response {
-    match auth.db.user_count() {
-        Ok(count) => Json(json!({ "initialized": count > 0, "userCount": count })).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    let count = match auth.db.user_count() {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let allow_public_signup = auth
+        .db
+        .get_setting_bool(SETTING_ALLOW_PUBLIC_SIGNUP, false)
+        .unwrap_or(false);
+    let has_active_invites = auth.db.has_active_invite_codes().unwrap_or(false);
+
+    Json(json!({
+        "initialized": count > 0,
+        "userCount": count,
+        "allowPublicSignup": allow_public_signup,
+        "hasActiveInvites": has_active_invites,
+    }))
+    .into_response()
 }
 
 pub async fn auth_setup_handler(
@@ -442,13 +489,193 @@ pub async fn auth_setup_handler(
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let clean_email = body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     match auth
         .db
-        .create_user(&body.username, &enc, body.email.as_deref(), true)
+        .create_user(&body.username, &enc, clean_email, true)
     {
         Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn auth_register_handler(
+    State(auth): State<AuthService>,
+    Json(body): Json<RegisterBody>,
+) -> Response {
+    if body.username.trim().is_empty() || body.password.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Username and password are required");
+    }
+
+    let enc = match auth.encrypt_password(&body.password) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    match auth.db.register_user_with_optional_invite(
+        &body.username,
+        &enc,
+        body.email.as_deref(),
+        body.invite_code.as_deref(),
+    ) {
+        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Err(RegisterError::BadRequest(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(RegisterError::Forbidden(msg)) => json_error(StatusCode::FORBIDDEN, msg),
+        Err(RegisterError::Conflict(msg)) => json_error(StatusCode::CONFLICT, msg),
+        Err(RegisterError::Internal(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+pub async fn get_me_handler(
+    State(auth): State<AuthService>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+) -> Response {
+    if authed.id.starts_with("remote:") {
+        return Json(json!({
+            "user": {
+                "id": authed.id,
+                "username": authed.username,
+                "email": authed.email,
+                "isAdmin": authed.is_admin,
+                "isRemote": true,
+            }
+        }))
+        .into_response();
+    }
+
+    match auth.db.find_user_by_id(&authed.id) {
+        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn update_me_handler(
+    State(auth): State<AuthService>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+    Json(body): Json<UpdateMeBody>,
+) -> Response {
+    if authed.id.starts_with("remote:") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Remote accounts cannot be modified on this server",
+        );
+    }
+
+    let existing = match auth.db.find_user_by_id(&authed.id) {
+        Ok(Some(u)) => u,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let next_pw = if let Some(ref new_pw) = body.new_password {
+        if new_pw.trim().is_empty() {
+            return json_error(StatusCode::BAD_REQUEST, "New password cannot be empty");
+        }
+        let current_plain = match auth.decrypt_password(&existing.password_enc) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let supplied = body.current_password.as_deref().unwrap_or("");
+        if !constant_time_eq(supplied.as_bytes(), current_plain.as_bytes()) {
+            return json_error(StatusCode::BAD_REQUEST, "Current password is incorrect");
+        }
+        match auth.encrypt_password(new_pw) {
+            Ok(enc) => Some(enc),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    } else {
+        None
+    };
+
+    let next_email = body.email.as_deref().map(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t) }
+    });
+
+    match auth
+        .db
+        .update_user(&authed.id, next_pw.as_deref(), next_email, None)
+    {
+        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn get_admin_settings_handler(State(auth): State<AuthService>) -> Response {
+    match auth.db.get_setting_bool(SETTING_ALLOW_PUBLIC_SIGNUP, false) {
+        Ok(allow_public_signup) => {
+            Json(json!({ "allowPublicSignup": allow_public_signup })).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn update_admin_settings_handler(
+    State(auth): State<AuthService>,
+    Json(body): Json<AdminSettingsBody>,
+) -> Response {
+    if let Err(e) = auth
+        .db
+        .set_setting_bool(SETTING_ALLOW_PUBLIC_SIGNUP, body.allow_public_signup)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(json!({ "allowPublicSignup": body.allow_public_signup })).into_response()
+}
+
+pub async fn list_invites_handler(State(auth): State<AuthService>) -> Response {
+    match auth.db.list_invite_codes() {
+        Ok(invites) => Json(json!({ "invites": invites })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn create_invite_handler(
+    State(auth): State<AuthService>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+    Json(body): Json<CreateInviteBody>,
+) -> Response {
+    let expires_at = match body.expires_in_hours {
+        Some(hours) if hours > 0 => {
+            let dt = chrono::Utc::now() + chrono::Duration::hours(hours);
+            Some(dt.to_rfc3339())
+        }
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "expiresInHours must be greater than 0",
+            )
+        }
+        None => None,
+    };
+
+    match auth.db.create_invite_code(
+        &authed.id,
+        body.label.as_deref(),
+        body.max_uses,
+        expires_at.as_deref(),
+        body.code.as_deref(),
+    ) {
+        Ok(invite) => (StatusCode::CREATED, Json(json!({ "invite": invite }))).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn delete_invite_handler(
+    State(auth): State<AuthService>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match auth.db.delete_invite_code(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "Invite code not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

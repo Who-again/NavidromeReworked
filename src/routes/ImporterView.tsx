@@ -752,7 +752,7 @@ export function ImporterView() {
                       key={opt.key}
                       className={cn(
                         'flex items-start gap-3 rounded-md border border-transparent p-1.5 transition-colors',
-                        isSquareCrop && 'ml-5 border-l border-zinc-800/80 pl-3',
+                        isSquareCrop && 'border-l border-zinc-800/80 pl-3', //fixed margin for square crop option
                         isDisabled
                           ? 'opacity-45 cursor-not-allowed'
                           : 'hover:border-border hover:bg-zinc-950/60 cursor-pointer',

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,28 @@ pub struct UserRecord {
     pub is_admin: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteCodeRecord {
+    pub id: String,
+    pub code: String,
+    pub label: Option<String>,
+    pub created_by: String,
+    pub created_by_username: Option<String>,
+    pub max_uses: Option<i64>,
+    pub use_count: i64,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum RegisterError {
+    BadRequest(String),
+    Forbidden(String),
+    Conflict(String),
+    Internal(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +552,24 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS invite_codes (
+                id TEXT PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                label TEXT,
+                created_by TEXT NOT NULL,
+                max_uses INTEGER,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS songs_fts USING fts5(
                 song_id UNINDEXED,
                 title,
@@ -558,6 +599,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_albums_play_count ON albums(play_count DESC);
             CREATE INDEX IF NOT EXISTS idx_albums_last_played ON albums(last_played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_user_stars_user ON user_stars(user_id, item_type);
+            CREATE INDEX IF NOT EXISTS idx_invite_codes_code ON invite_codes(code);
             "#,
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -730,6 +772,303 @@ impl Database {
             .execute("DELETE FROM users WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(changed > 0)
+    }
+
+    // ==================== App Settings & Invite Registration ====================
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_setting_bool(&self, key: &str, default: bool) -> Result<bool, String> {
+        match self.get_setting(key)? {
+            Some(v) => {
+                let normalized = v.trim().to_ascii_lowercase();
+                if normalized == "true" || normalized == "1" {
+                    Ok(true)
+                } else if normalized == "false" || normalized == "0" {
+                    Ok(false)
+                } else {
+                    Ok(default)
+                }
+            }
+            None => Ok(default),
+        }
+    }
+
+    pub fn set_setting_bool(&self, key: &str, value: bool) -> Result<(), String> {
+        self.set_setting(key, if value { "true" } else { "false" })
+    }
+
+    pub fn has_active_invite_codes(&self) -> Result<bool, String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM invite_codes
+                    WHERE (max_uses IS NULL OR use_count < max_uses)
+                      AND (expires_at IS NULL OR expires_at > ?1)
+                )",
+                params![now],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(exists != 0)
+    }
+
+    pub fn list_invite_codes(&self) -> Result<Vec<InviteCodeRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.id, i.code, i.label, i.created_by, u.username, i.max_uses, i.use_count, i.expires_at, i.created_at
+                 FROM invite_codes i
+                 LEFT JOIN users u ON u.id = i.created_by
+                 ORDER BY i.created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(InviteCodeRecord {
+                    id: r.get(0)?,
+                    code: r.get(1)?,
+                    label: r.get(2)?,
+                    created_by: r.get(3)?,
+                    created_by_username: r.get(4)?,
+                    max_uses: r.get(5)?,
+                    use_count: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn create_invite_code(
+        &self,
+        created_by: &str,
+        label: Option<&str>,
+        max_uses: Option<i64>,
+        expires_at: Option<&str>,
+        custom_code: Option<&str>,
+    ) -> Result<InviteCodeRecord, String> {
+        if let Some(m) = max_uses {
+            if m < 1 {
+                return Err("maxUses must be at least 1".to_string());
+            }
+        }
+        let code = match custom_code.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                if raw.len() < 4 || raw.len() > 64 {
+                    return Err("Custom invite code must be 4..64 characters".to_string());
+                }
+                if !raw
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err(
+                        "Invite code may only contain ASCII letters, digits, '-' or '_'".to_string(),
+                    );
+                }
+                raw.to_ascii_uppercase()
+            }
+            None => {
+                let mut bytes = [0u8; 6];
+                rand::thread_rng().fill_bytes(&mut bytes);
+                let hex_str = hex::encode_upper(bytes);
+                format!("NR-{}-{}-{}", &hex_str[0..4], &hex_str[4..8], &hex_str[8..12])
+            }
+        };
+
+        let clean_label = label.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let id = format!("inv-{}", uuid::Uuid::new_v4());
+        let now = now_iso();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let created_by_username: Option<String> = conn
+            .query_row(
+                "SELECT username FROM users WHERE id = ?1",
+                params![created_by],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT INTO invite_codes (id, code, label, created_by, max_uses, use_count, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+            params![id, code, clean_label, created_by, max_uses, expires_at, now],
+        )
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                "Invite code already exists".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+
+        Ok(InviteCodeRecord {
+            id,
+            code,
+            label: clean_label,
+            created_by: created_by.to_string(),
+            created_by_username,
+            max_uses,
+            use_count: 0,
+            expires_at: expires_at.map(str::to_string),
+            created_at: now,
+        })
+    }
+
+    pub fn delete_invite_code(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM invite_codes WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn register_user_with_optional_invite(
+        &self,
+        username: &str,
+        password_enc: &str,
+        email: Option<&str>,
+        invite_code: Option<&str>,
+    ) -> Result<UserRecord, RegisterError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(RegisterError::BadRequest(
+                "Username must be 1..64 characters".to_string(),
+            ));
+        }
+        let clean_email = email.map(str::trim).filter(|s| !s.is_empty());
+        let clean_invite = invite_code.map(str::trim).filter(|s| !s.is_empty());
+        let now = now_iso();
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| RegisterError::Internal(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| RegisterError::Internal(e.to_string()))?;
+
+        let user_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .map_err(|e| RegisterError::Internal(e.to_string()))?;
+        if user_count == 0 {
+            return Err(RegisterError::Forbidden(
+                "Server is not initialized yet. Complete initial admin setup first.".to_string(),
+            ));
+        }
+
+        let allow_public_signup = tx
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'allow_public_signup'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| RegisterError::Internal(e.to_string()))?
+            .map(|v| {
+                let n = v.trim().to_ascii_lowercase();
+                n == "true" || n == "1"
+            })
+            .unwrap_or(false);
+
+        if let Some(code) = clean_invite {
+            let invite_row: Option<(String, Option<i64>, i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, max_uses, use_count, expires_at FROM invite_codes WHERE code = ?1 COLLATE NOCASE",
+                    params![code],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| RegisterError::Internal(e.to_string()))?;
+
+            let Some((invite_id, max_uses, use_count, expires_at)) = invite_row else {
+                return Err(RegisterError::BadRequest("Invalid invite code".to_string()));
+            };
+
+            if let Some(exp) = expires_at {
+                if exp <= now {
+                    return Err(RegisterError::BadRequest("Invite code has expired".to_string()));
+                }
+            }
+            if let Some(max) = max_uses {
+                if use_count >= max {
+                    return Err(RegisterError::BadRequest(
+                        "Invite code has reached its maximum uses".to_string(),
+                    ));
+                }
+            }
+
+            let updated = tx
+                .execute(
+                    "UPDATE invite_codes
+                     SET use_count = use_count + 1
+                     WHERE id = ?1 AND (max_uses IS NULL OR use_count < max_uses)",
+                    params![invite_id],
+                )
+                .map_err(|e| RegisterError::Internal(e.to_string()))?;
+            if updated != 1 {
+                return Err(RegisterError::BadRequest(
+                    "Invite code is no longer available".to_string(),
+                ));
+            }
+        } else if !allow_public_signup {
+            return Err(RegisterError::Forbidden(
+                "Public registration is disabled. An invite code is required.".to_string(),
+            ));
+        }
+
+        let id = format!("u-{}", uuid::Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO users (id, username, password_enc, email, is_admin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+            params![id, trimmed, password_enc, clean_email, now, now],
+        )
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                RegisterError::Conflict("Username already exists".to_string())
+            } else {
+                RegisterError::Internal(e.to_string())
+            }
+        })?;
+
+        tx.commit()
+            .map_err(|e| RegisterError::Internal(e.to_string()))?;
+
+        Ok(UserRecord {
+            id,
+            username: trimmed.to_string(),
+            password_enc: password_enc.to_string(),
+            email: clean_email.map(str::to_string),
+            is_admin: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
     }
 
     // ==================== Scanner Persistence ====================

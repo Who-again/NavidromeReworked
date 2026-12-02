@@ -65,7 +65,15 @@ const genresRoute = createRoute({ getParentRoute: () => rootRoute, path: '/genre
 const radioRoute = createRoute({ getParentRoute: () => rootRoute, path: '/radio', component: RadioView });
 const sharesRoute = createRoute({ getParentRoute: () => rootRoute, path: '/shares', component: SharesView });
 const importerRoute = createRoute({ getParentRoute: () => rootRoute, path: '/importer', component: ImporterView });
-const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/settings', component: SettingsView });
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/settings',
+  validateSearch: (search: Record<string, unknown>): { section?: string; tab?: string } => ({
+    section: typeof search.section === 'string' ? search.section : undefined,
+    tab: typeof search.tab === 'string' ? search.tab : undefined,
+  }),
+  component: SettingsView,
+});
 
 const routeTree = rootRoute.addChildren([
   indexRoute,

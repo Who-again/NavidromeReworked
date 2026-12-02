@@ -1149,3 +1149,287 @@ async fn playlist_collage_and_reordering_e2e() {
     assert_eq!(classify_quadrant_color(*img_reordered.get_pixel(25, 75)), "green");
     assert_eq!(classify_quadrant_color(*img_reordered.get_pixel(75, 75)), "red");
 }
+
+fn subsonic_headers(user: &str, pass: &str) -> reqwest::header::HeaderMap {
+    let salt = "hdrsalt42";
+    let token = md5_hex(&format!("{pass}{salt}"));
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-subsonic-user", user.parse().unwrap());
+    headers.insert("x-subsonic-token", token.parse().unwrap());
+    headers.insert("x-subsonic-salt", salt.parse().unwrap());
+    headers
+}
+
+#[tokio::test]
+async fn auth_setup_invites_registration_self_service_and_admin_rbac() {
+    let sandbox = TempDirGuard::new("nd-auth-flow-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let static_dir = sandbox.path().join("static");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::create_dir_all(&static_dir).unwrap();
+    std::fs::write(
+        static_dir.join("index.html"),
+        "<!doctype html><html><body>SPA</body></html>",
+    )
+    .unwrap();
+
+    let mut cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    cfg.admin_user = None;
+    cfg.admin_pass = None;
+    cfg.serve_static = true;
+    cfg.static_dir = static_dir;
+
+    let (app, _state) = build_app(cfg).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Fresh boot -> uninitialized, register blocked
+    let status: Value = http
+        .get(format!("{base}/api/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["initialized"], false);
+    assert_eq!(status["allowPublicSignup"], false);
+    assert_eq!(status["hasActiveInvites"], false);
+
+    let pre_reg = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({ "username": "early", "password": "pw1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_reg.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. First-boot setup creates admin, duplicate setup is blocked (409)
+    let setup_res = http
+        .post(format!("{base}/api/auth/setup"))
+        .json(&json!({
+            "username": "boss",
+            "password": "InitialPassword!",
+            "email": "boss@example.com"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_res.status(), reqwest::StatusCode::CREATED);
+    let setup_body: Value = setup_res.json().await.unwrap();
+    assert_eq!(setup_body["user"]["username"], "boss");
+    assert_eq!(setup_body["user"]["isAdmin"], true);
+
+    let dup_setup = http
+        .post(format!("{base}/api/auth/setup"))
+        .json(&json!({ "username": "boss2", "password": "pw2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_setup.status(), reqwest::StatusCode::CONFLICT);
+
+    // 3. Self-service /api/auth/me: fetch, wrong currentPassword -> 400, update -> token refresh
+    let me: Value = http
+        .get(format!("{base}/api/auth/me"))
+        .headers(subsonic_headers("boss", "InitialPassword!"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["user"]["username"], "boss");
+    assert_eq!(me["user"]["email"], "boss@example.com");
+
+    let bad_pw = http
+        .put(format!("{base}/api/auth/me"))
+        .headers(subsonic_headers("boss", "InitialPassword!"))
+        .json(&json!({
+            "currentPassword": "WrongPassword",
+            "newPassword": "UpdatedPassword!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pw.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let updated_me = http
+        .put(format!("{base}/api/auth/me"))
+        .headers(subsonic_headers("boss", "InitialPassword!"))
+        .json(&json!({
+            "email": "admin@music.local",
+            "currentPassword": "InitialPassword!",
+            "newPassword": "UpdatedPassword!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated_me.status(), reqwest::StatusCode::OK);
+    let updated_me_body: Value = updated_me.json().await.unwrap();
+    assert_eq!(updated_me_body["user"]["email"], "admin@music.local");
+
+    let old_token_res = http
+        .get(format!("{base}/api/auth/me"))
+        .headers(subsonic_headers("boss", "InitialPassword!"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_token_res.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let new_token_res = http
+        .get(format!("{base}/api/auth/me"))
+        .headers(subsonic_headers("boss", "UpdatedPassword!"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_token_res.status(), reqwest::StatusCode::OK);
+
+    // 4. Registration closed by default -> invite required
+    let closed_reg = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({ "username": "alice", "password": "alicepass" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed_reg.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Admin creates single-use invite
+    let inv_res = http
+        .post(format!("{base}/api/admin/invites"))
+        .headers(subsonic_headers("boss", "UpdatedPassword!"))
+        .json(&json!({ "label": "Alice phone", "maxUses": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv_res.status(), reqwest::StatusCode::CREATED);
+    let inv_body: Value = inv_res.json().await.unwrap();
+    let invite_id = inv_body["invite"]["id"].as_str().unwrap().to_string();
+    let invite_code = inv_body["invite"]["code"].as_str().unwrap().to_string();
+
+    let status_with_inv: Value = http
+        .get(format!("{base}/api/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_with_inv["hasActiveInvites"], true);
+
+    // Duplicate username does NOT consume invite
+    let dup_with_inv = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({
+            "username": "boss",
+            "password": "pw",
+            "inviteCode": invite_code
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_with_inv.status(), reqwest::StatusCode::CONFLICT);
+
+    let invites_after_dup: Value = http
+        .get(format!("{base}/api/admin/invites"))
+        .headers(subsonic_headers("boss", "UpdatedPassword!"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(invites_after_dup["invites"][0]["useCount"], 0);
+
+    // Valid invite registration -> creates non-admin Member
+    let alice_reg = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({
+            "username": "alice",
+            "password": "alicepass",
+            "email": "alice@example.com",
+            "inviteCode": invite_code
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_reg.status(), reqwest::StatusCode::CREATED);
+    let alice_body: Value = alice_reg.json().await.unwrap();
+    assert_eq!(alice_body["user"]["isAdmin"], false);
+
+    // Exhausted single-use invite fails
+    let reuse_inv = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({
+            "username": "bob",
+            "password": "bobpass",
+            "inviteCode": invite_code
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse_inv.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5. Non-admin RBAC checks on /api/admin/*
+    for path in ["/api/admin/users", "/api/admin/settings", "/api/admin/invites"] {
+        let forbidden = http
+            .get(format!("{base}{path}"))
+            .headers(subsonic_headers("alice", "alicepass"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    // 6. Admin toggles public sign-up -> Bob registers without invite -> admin deletes invite
+    let toggle_pub = http
+        .put(format!("{base}/api/admin/settings"))
+        .headers(subsonic_headers("boss", "UpdatedPassword!"))
+        .json(&json!({ "allowPublicSignup": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggle_pub.status(), reqwest::StatusCode::OK);
+
+    let bob_reg = http
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({ "username": "bob", "password": "bobpass" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_reg.status(), reqwest::StatusCode::CREATED);
+    assert_eq!(bob_reg.json::<Value>().await.unwrap()["user"]["isAdmin"], false);
+
+    let del_inv = http
+        .delete(format!("{base}/api/admin/invites/{invite_id}"))
+        .headers(subsonic_headers("boss", "UpdatedPassword!"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_inv.status(), reqwest::StatusCode::OK);
+
+    // 7. SPA deep-link routes return 200 OK with index.html; unknown /api/* returns JSON 404
+    let spa_res = http
+        .get(format!("{base}/settings?section=admin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_res.status(), reqwest::StatusCode::OK);
+    let spa_body = spa_res.text().await.unwrap();
+    assert!(spa_body.contains("SPA"));
+
+    let api_404 = http
+        .get(format!("{base}/api/nonexistent-endpoint"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_404.status(), reqwest::StatusCode::NOT_FOUND);
+    let api_404_json: Value = api_404.json().await.unwrap();
+    assert_eq!(api_404_json["error"], "API route not found");
+}

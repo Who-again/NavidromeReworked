@@ -21,6 +21,7 @@ interface AuthState {
   getActiveSession: () => ServerSession | null;
   getClient: () => SubsonicClient | null;
   login: (input: { name?: string; serverUrl: string; username: string; password: string }) => Promise<ServerSession>;
+  refreshActiveSessionPassword: (newPassword: string) => void;
   switchSession: (id: string) => void;
   removeSession: (id: string) => void;
   setMusicFolderId: (musicFolderId?: string) => void;
@@ -67,6 +68,15 @@ export const useAuthStore = create<AuthState>()(
         });
 
         return candidate;
+      },
+
+      refreshActiveSessionPassword: (newPassword) => {
+        const { salt, token } = createSubsonicToken(newPassword);
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === state.activeSessionId ? { ...s, salt, token } : s,
+          ),
+        }));
       },
 
       switchSession: (id) => {

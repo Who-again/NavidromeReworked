@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearch } from '@tanstack/react-router';
 import { RotateCcw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import { filterSettingsSections, SETTINGS_SECTIONS } from '@/lib/settings/registry';
+import { getVisibleSettingsSections } from '@/lib/modules/registry';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useSettingsStore } from '@/stores/settingsStore';
 import {
   AlertDialog,
@@ -19,12 +21,23 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 
 export function SettingsView() {
+  const routeSearch = useSearch({ strict: false }) as { section?: string };
+  const { ctx } = useModuleContext();
   const [search, setSearch] = useState('');
-  const [activeId, setActiveId] = useState<string>(SETTINGS_SECTIONS[0].id);
+  const [activeId, setActiveId] = useState<string>(routeSearch.section ?? 'appearance');
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const resetAllSettings = useSettingsStore((s) => s.resetAllSettings);
 
-  const filteredSections = useMemo(() => filterSettingsSections(search), [search]);
+  useEffect(() => {
+    if (routeSearch.section) {
+      setActiveId(routeSearch.section);
+    }
+  }, [routeSearch.section]);
+
+  const filteredSections = useMemo(
+    () => getVisibleSettingsSections(ctx, search),
+    [ctx, search],
+  );
 
   const activeSection =
     filteredSections.find((s) => s.id === activeId) ?? filteredSections[0] ?? null;

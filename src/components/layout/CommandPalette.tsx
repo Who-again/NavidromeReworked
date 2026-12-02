@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
-import { Disc3, DownloadCloud, Maximize2, Music2, RefreshCw, Search, User } from 'lucide-react';
+import { Disc3, Music2, User } from 'lucide-react';
 import {
   CommandDialog,
   CommandEmpty,
@@ -10,6 +10,9 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command';
+import { getVisibleCommands } from '@/lib/modules/registry';
+import type { CommandDefinition } from '@/lib/modules/types';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useSearchQuery, useStartScanMutation } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
 import { formatDuration } from '@/lib/utils';
@@ -29,6 +32,8 @@ export function CommandPalette({
   const playTrack = usePlayerStore((s) => s.playTrack);
   const setFullscreenOpen = usePlayerStore((s) => s.setFullscreenOpen);
   const startScan = useStartScanMutation();
+  const { ctx } = useModuleContext();
+  const visibleCommands = useMemo(() => getVisibleCommands(ctx), [ctx]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 180);
@@ -49,6 +54,20 @@ export function CommandPalette({
   const runAndClose = (fn: () => void) => {
     fn();
     onOpenChange(false);
+  };
+
+  const executeCommand = (cmd: CommandDefinition) => {
+    if (cmd.actionId === 'scanLibrary') {
+      runAndClose(() => startScan.mutate());
+      return;
+    }
+    if (cmd.actionId === 'openFullscreen') {
+      runAndClose(() => setFullscreenOpen(true));
+      return;
+    }
+    if (cmd.to) {
+      runAndClose(() => navigate({ to: cmd.to, search: cmd.search as never }));
+    }
   };
 
   return (
@@ -123,22 +142,15 @@ export function CommandPalette({
 
         <CommandSeparator />
         <CommandGroup heading="Quick Actions">
-          <CommandItem onSelect={() => runAndClose(() => navigate({ to: '/importer' }))}>
-            <DownloadCloud className="h-3.5 w-3.5" />
-            <span className="text-xs">Open yt-dlp Importer</span>
-          </CommandItem>
-          <CommandItem onSelect={() => runAndClose(() => startScan.mutate())}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span className="text-xs">Scan Navidrome Library</span>
-          </CommandItem>
-          <CommandItem onSelect={() => runAndClose(() => setFullscreenOpen(true))}>
-            <Maximize2 className="h-3.5 w-3.5" />
-            <span className="text-xs">Open Fullscreen Player</span>
-          </CommandItem>
-          <CommandItem onSelect={() => runAndClose(() => navigate({ to: '/songs' }))}>
-            <Search className="h-3.5 w-3.5" />
-            <span className="text-xs">Browse All Songs</span>
-          </CommandItem>
+          {visibleCommands.map((cmd) => {
+            const Icon = cmd.icon;
+            return (
+              <CommandItem key={cmd.id} onSelect={() => executeCommand(cmd)}>
+                <Icon className="h-3.5 w-3.5" />
+                <span className="text-xs">{cmd.label}</span>
+              </CommandItem>
+            );
+          })}
         </CommandGroup>
       </CommandList>
     </CommandDialog>

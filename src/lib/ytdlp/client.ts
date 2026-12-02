@@ -1,3 +1,4 @@
+import { resolveApiUrl } from '@/lib/api/client';
 import { getSubsonicAuthHeaders } from '@/stores/authStore';
 
 export type YtdlpAudioFormat = 'opus' | 'mp3' | 'm4a' | 'flac' | 'best';
@@ -72,7 +73,7 @@ export interface YtdlpSystemStatus {
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -153,7 +154,7 @@ export function subscribeYtdlpEvents(handlers: {
     while (!stopped) {
       activeController = new AbortController();
       try {
-        const res = await fetch('/api/ytdlp/events', {
+        const res = await fetch(resolveApiUrl('/api/ytdlp/events'), {
           headers: getSubsonicAuthHeaders(),
           signal: activeController.signal,
         });
