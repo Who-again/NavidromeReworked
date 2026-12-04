@@ -249,7 +249,7 @@ export function deriveShadeScale(baseHexInput: string): {
   }
 
   const baseOklch = hexToOklch(baseColor);
-  const mode: ThemeMode = baseOklch.L >= 0.52 ? 'light' : 'dark';
+  const mode: ThemeMode = baseOklch.L >= 0.62 ? 'light' : 'dark';
   const H = baseOklch.H;
   const cSurf = Math.min(baseOklch.C, 0.045);
   const cBorder = Math.min(baseOklch.C * 0.85, 0.035);
@@ -325,7 +325,7 @@ export function deriveShadeScale(baseHexInput: string): {
   }
 
   // Light polarity: invert the shade ramp cleanly so surface tokens stay airy & text stays crisp
-  const L950 = Math.max(0.54, Math.min(0.99, baseOklch.L));
+  const L950 = Math.max(0.62, Math.min(0.99, baseOklch.L));
   const background = baseColor;
   const frame = oklchToHex(Math.max(0.42, L950 - 0.065), cSurf, H);
   const cardL = L950 <= 0.93 ? Math.min(0.975, L950 + 0.055) : Math.min(0.995, L950 + 0.02);
@@ -478,7 +478,7 @@ export function resolveTheme(appearance: AppearanceSettings): ResolvedTheme {
     }
   }
 
-  const effectiveMode: ThemeMode = hexToOklch(tokens.background).L >= 0.52 ? 'light' : 'dark';
+  const effectiveMode: ThemeMode = hexToOklch(tokens.background).L >= 0.62 ? 'light' : 'dark';
 
   const statusMix = effectiveMode === 'dark' ? 0.16 : 0.14;
   const dangerSurface = mixOklabHex(tokens.background, '#dc2626', statusMix);
@@ -568,6 +568,7 @@ export function resolveTheme(appearance: AppearanceSettings): ResolvedTheme {
   };
 }
 
+const THEME_VARS_ELEMENT_ID = 'nr-theme-vars';
 const CUSTOM_CSS_ELEMENT_ID = 'nr-custom-css';
 
 /** Applies resolved CSS custom properties, color-scheme polarity, meta theme-color, and custom CSS to the DOM. */
@@ -652,9 +653,31 @@ export function applyThemeToDocument(
     vars[`--nr-zinc-${step}`] = scale[step];
   }
 
-  for (const [key, value] of Object.entries(vars)) {
-    style.setProperty(key, value);
+  for (const key of Object.keys(vars)) {
+    style.removeProperty(key);
   }
+
+  const existingCustomCss = document.getElementById(CUSTOM_CSS_ELEMENT_ID);
+  const themeVarsCss = `:root {\n${Object.entries(vars)
+    .map(([key, value]) => `  ${key}: ${value};`)
+    .join('\n')}\n}`;
+  let themeVarsEl = document.getElementById(THEME_VARS_ELEMENT_ID);
+  if (!themeVarsEl) {
+    themeVarsEl = document.createElement('style');
+    themeVarsEl.id = THEME_VARS_ELEMENT_ID;
+    if (existingCustomCss && existingCustomCss.parentNode === document.head) {
+      document.head.insertBefore(themeVarsEl, existingCustomCss);
+    } else {
+      document.head.appendChild(themeVarsEl);
+    }
+  } else if (
+    existingCustomCss &&
+    existingCustomCss.parentNode === document.head &&
+    Boolean(themeVarsEl.compareDocumentPosition(existingCustomCss) & Node.DOCUMENT_POSITION_PRECEDING)
+  ) {
+    document.head.insertBefore(themeVarsEl, existingCustomCss);
+  }
+  themeVarsEl.textContent = themeVarsCss;
 
   root.classList.toggle('dark', mode === 'dark');
   root.classList.toggle('light', mode === 'light');
@@ -665,7 +688,6 @@ export function applyThemeToDocument(
     metaTheme.setAttribute('content', tokens.background);
   }
 
-  const existingCustomCss = document.getElementById(CUSTOM_CSS_ELEMENT_ID);
   const trimmedCss = customCss?.enabled ? customCss.css.trim() : '';
   if (trimmedCss) {
     if (existingCustomCss) {

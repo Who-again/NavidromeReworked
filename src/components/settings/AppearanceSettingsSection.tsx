@@ -708,7 +708,7 @@ export function AppearanceSettingsSection() {
             disabled={!appearance.customCssEnabled}
             spellCheck={false}
             rows={6}
-            placeholder={`:root {\n  /* Example: customize border radius or variables */\n  --radius-lg: 0.75rem;\n}`}
+            placeholder={`:root {\n  /* Example: customize border radius or variables */\n  --radius: 0.75rem;\n}`}
             aria-label="Custom CSS editor"
             className="bg-background/70 font-mono text-xs"
           />

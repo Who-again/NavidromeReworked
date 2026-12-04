@@ -32,22 +32,25 @@ describe('settingsStore & settings registry', () => {
     expect(lightState.appearance.accentColor).toBe('#54b443');
     expect(lightState.resolvedTheme.mode).toBe('light');
     expect(document.documentElement.classList.contains('light')).toBe(true);
-    expect(document.documentElement.style.getPropertyValue('--nr-background')).toBe('#d0d0d0');
-    expect(document.documentElement.style.getPropertyValue('--nr-brand')).toBe('#54b443');
-    expect(document.documentElement.style.getPropertyValue('--background')).toBe('#d0d0d0');
-    expect(document.documentElement.style.getPropertyValue('--sidebar')).toBe(lightState.resolvedTheme.tokens.card);
-    expect(document.documentElement.style.getPropertyValue('--sidebar-primary')).toBe('#54b443');
+    expect(document.documentElement.style.getPropertyValue('--nr-background')).toBe('');
+    const lightComputed = getComputedStyle(document.documentElement);
+    expect(lightComputed.getPropertyValue('--nr-background').trim()).toBe('#d0d0d0');
+    expect(lightComputed.getPropertyValue('--nr-brand').trim()).toBe('#54b443');
+    expect(lightComputed.getPropertyValue('--background').trim()).toBe('#d0d0d0');
+    expect(lightComputed.getPropertyValue('--sidebar').trim()).toBe(lightState.resolvedTheme.tokens.card);
+    expect(lightComputed.getPropertyValue('--sidebar-primary').trim()).toBe('#54b443');
 
     useSettingsStore.getState().applyPreset('dark');
     const darkState = useSettingsStore.getState();
     expect(darkState.appearance.presetId).toBe('dark');
     expect(darkState.resolvedTheme.mode).toBe('dark');
     expect(document.documentElement.classList.contains('dark')).toBe(true);
-    expect(document.documentElement.style.getPropertyValue('--nr-background')).toBe('#09090b');
-    expect(document.documentElement.style.getPropertyValue('--nr-brand')).toBe('#bcff1f');
-    expect(document.documentElement.style.getPropertyValue('--background')).toBe('#09090b');
-    expect(document.documentElement.style.getPropertyValue('--sidebar')).toBe('#0c0c0f');
-    expect(document.documentElement.style.getPropertyValue('--sidebar-primary')).toBe('#bcff1f');
+    const darkComputed = getComputedStyle(document.documentElement);
+    expect(darkComputed.getPropertyValue('--nr-background').trim()).toBe('#09090b');
+    expect(darkComputed.getPropertyValue('--nr-brand').trim()).toBe('#bcff1f');
+    expect(darkComputed.getPropertyValue('--background').trim()).toBe('#09090b');
+    expect(darkComputed.getPropertyValue('--sidebar').trim()).toBe('#0c0c0f');
+    expect(darkComputed.getPropertyValue('--sidebar-primary').trim()).toBe('#bcff1f');
   });
 
   it('supports manual overrides, per-token resets, and Custom CSS injection', () => {
@@ -218,5 +221,37 @@ describe('settingsStore & settings registry', () => {
     expect(s.schemaVersion).toBe(2);
     expect(s.savedPresets).toEqual([]);
     expect(s.appearance.presetId).toBe('light');
+  });
+
+  it('sanitizes corrupted v2 persisted state via immutable merge without in-place mutation', async () => {
+    const prevAppearance = useSettingsStore.getState().appearance;
+    localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        state: {
+          schemaVersion: 2,
+          appearance: {
+            presetId: 'nonexistent',
+            baseColor: 'not-a-hex',
+            accentColor: '#38bdf8',
+            manualOverridesEnabled: true,
+            overrides: { frame: 'not-hex', card: '#121826' },
+            customCssEnabled: false,
+            customCss: '',
+          },
+          savedPresets: [{ id: '', name: '' }],
+        },
+        version: 2,
+      }),
+    );
+
+    await useSettingsStore.persist.rehydrate();
+    const next = useSettingsStore.getState();
+    expect(next.appearance).not.toBe(prevAppearance);
+    expect(next.appearance.baseColor).toBe('#09090b');
+    expect(next.appearance.accentColor).toBe('#38bdf8');
+    expect(next.appearance.overrides).toEqual({ card: '#121826' });
+    expect(next.savedPresets).toEqual([]);
+    expect(next.resolvedTheme.tokens.card).toBe('#121826');
   });
 });
