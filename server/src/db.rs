@@ -349,9 +349,15 @@ pub fn deterministic_id(prefix: &str, key: &str) -> String {
     format!("{prefix}-{}", &hex_str[..16])
 }
 
+pub const IGNORED_ARTICLES: &str = "The El La Los Las Le Les An A";
+
+pub const IGNORED_ARTICLE_PREFIXES: &[&str] = &[
+    "the ", "el ", "la ", "los ", "las ", "le ", "les ", "an ", "a ",
+];
+
 pub fn normalize_sort_key(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
-    for prefix in ["the ", "an ", "a "] {
+    for prefix in IGNORED_ARTICLE_PREFIXES {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let t = rest.trim();
             if !t.is_empty() {
@@ -1769,7 +1775,7 @@ impl Database {
     ) -> Result<Vec<SubsonicAlbumDto>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let size = size.clamp(1, 500) as i64;
-        let offset = offset as i64;
+        let offset = offset.min(i64::MAX as usize) as i64;
 
         let query_albums3 = |sql: &str| -> Result<Vec<SubsonicAlbumDto>, String> {
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -2169,13 +2175,14 @@ impl Database {
     ) -> Result<Vec<SubsonicSongDto>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let count = count.clamp(1, 500) as i64;
+        let offset = offset.min(i64::MAX as usize) as i64;
         let sql = Self::song_select_sql(
             "WHERE LOWER(COALESCE(s.genre, '')) = LOWER(?2)",
             "ORDER BY s.artist_name COLLATE NOCASE ASC, s.album_name COLLATE NOCASE ASC, COALESCE(s.track, 999) ASC LIMIT ?3 OFFSET ?4",
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![user_id, genre.trim(), count, offset as i64], Self::map_song_row)
+            .query_map(params![user_id, genre.trim(), count, offset], Self::map_song_row)
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
@@ -2186,21 +2193,54 @@ impl Database {
         artist_name: &str,
         count: usize,
     ) -> Result<Vec<SubsonicSongDto>, String> {
+        let target = artist_name.trim();
+        if target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_lower = target.to_lowercase();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let count = count.clamp(1, 500) as i64;
+        let limit = count.clamp(1, 500);
         let sql = Self::song_select_sql(
-            "WHERE LOWER(s.artist_name) = LOWER(?2) OR LOWER(s.display_artist) LIKE LOWER(?3)",
-            "ORDER BY s.play_count DESC, COALESCE(ur.rating, 0) DESC, s.sort_title COLLATE NOCASE ASC LIMIT ?4",
+            "WHERE LOWER(TRIM(s.artist_name)) = LOWER(?2)
+                OR LOWER(TRIM(s.display_artist)) = LOWER(?2)
+                OR EXISTS (
+                    SELECT 1
+                    FROM json_each(CASE WHEN json_valid(s.artists_json) THEN s.artists_json ELSE '[]' END) je
+                    WHERE LOWER(TRIM(COALESCE(json_extract(je.value, '$.name'), ''))) = LOWER(?2)
+                )
+                OR (
+                    LOWER(s.display_artist) LIKE LOWER(?3) ESCAPE '\\'
+                    AND (
+                        s.display_artist LIKE '%;%'
+                        OR s.display_artist LIKE '%,%'
+                        OR s.display_artist LIKE '%/%'
+                        OR s.display_artist LIKE '%&%'
+                        OR LOWER(s.display_artist) LIKE '% feat%'
+                        OR LOWER(s.display_artist) LIKE '% ft.%'
+                        OR LOWER(s.display_artist) LIKE '% ft %'
+                        OR LOWER(s.display_artist) LIKE '% with %'
+                        OR LOWER(s.display_artist) LIKE '% vs%'
+                        OR LOWER(s.display_artist) LIKE '% x %'
+                    )
+                )",
+            "ORDER BY s.play_count DESC, COALESCE(ur.rating, 0) DESC, s.sort_title COLLATE NOCASE ASC",
         );
-        let like_pattern = format!("%{}%", artist_name.trim());
+        let like_pattern = format!("%{}%", escape_like_pattern(target));
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(
-                params![user_id, artist_name.trim(), like_pattern, count],
-                Self::map_song_row,
-            )
+            .query_map(params![user_id, target, like_pattern], Self::map_song_row)
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let mut out = Vec::new();
+        for row in rows {
+            let song = row.map_err(|e| e.to_string())?;
+            if song_matches_artist(&song, &target_lower) {
+                out.push(song);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_similar_songs(
@@ -2254,6 +2294,12 @@ impl Database {
     ) -> Result<SearchResults, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let cleaned = raw_query.trim().trim_matches('"').trim();
+        let artist_limit = artist_count.min(5000) as i64;
+        let album_limit = album_count.min(5000) as i64;
+        let song_limit = song_count.min(5000) as i64;
+        let artist_offset = artist_offset.min(i64::MAX as usize) as i64;
+        let album_offset = album_offset.min(i64::MAX as usize) as i64;
+        let song_offset = song_offset.min(i64::MAX as usize) as i64;
 
         let mut artists = Vec::new();
         let mut albums = Vec::new();
@@ -2264,7 +2310,7 @@ impl Database {
                 let sql = Self::artist_select_sql("", "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
                 let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
                 artists = stmt
-                    .query_map(params![user_id, artist_count as i64, artist_offset as i64], Self::map_artist_row)
+                    .query_map(params![user_id, artist_limit, artist_offset], Self::map_artist_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
@@ -2273,7 +2319,7 @@ impl Database {
                 let sql = Self::album_select_sql("", "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
                 let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
                 albums = stmt
-                    .query_map(params![user_id, album_count as i64, album_offset as i64], Self::map_album_row)
+                    .query_map(params![user_id, album_limit, album_offset], Self::map_album_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
@@ -2282,7 +2328,7 @@ impl Database {
                 let sql = Self::song_select_sql("", "ORDER BY s.artist_name COLLATE NOCASE ASC, s.album_name COLLATE NOCASE ASC, COALESCE(s.track, 999) ASC, s.sort_title COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
                 let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
                 songs = stmt
-                    .query_map(params![user_id, song_count as i64, song_offset as i64], Self::map_song_row)
+                    .query_map(params![user_id, song_limit, song_offset], Self::map_song_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
@@ -2290,32 +2336,32 @@ impl Database {
             return Ok((artists, albums, songs));
         }
 
-        let like_q = format!("%{cleaned}%");
+        let like_q = format!("%{}%", escape_like_pattern(cleaned));
 
         if artist_count > 0 {
             let fts_match = build_fts_query(cleaned);
             let sql = if fts_match.is_some() {
                 Self::artist_select_sql(
                     "WHERE ar.id IN (SELECT artist_id FROM artists_fts WHERE artists_fts MATCH ?2)
-                     OR ar.name LIKE ?3 COLLATE NOCASE",
+                     OR ar.name LIKE ?3 ESCAPE '\\' COLLATE NOCASE",
                     "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
                 )
             } else {
                 Self::artist_select_sql(
-                    "WHERE ar.name LIKE ?3 COLLATE NOCASE",
-                    "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                    "WHERE ar.name LIKE ?2 ESCAPE '\\' COLLATE NOCASE",
+                    "ORDER BY ar.sort_name COLLATE NOCASE ASC LIMIT ?3 OFFSET ?4",
                 )
             };
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             if let Some(ref fq) = fts_match {
                 artists = stmt
-                    .query_map(params![user_id, fq, like_q, artist_count as i64, artist_offset as i64], Self::map_artist_row)
+                    .query_map(params![user_id, fq, like_q, artist_limit, artist_offset], Self::map_artist_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
             } else {
                 artists = stmt
-                    .query_map(params![user_id, like_q, artist_count as i64, artist_offset as i64], Self::map_artist_row)
+                    .query_map(params![user_id, like_q, artist_limit, artist_offset], Self::map_artist_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
@@ -2327,25 +2373,25 @@ impl Database {
             let sql = if fts_match.is_some() {
                 Self::album_select_sql(
                     "WHERE a.id IN (SELECT album_id FROM albums_fts WHERE albums_fts MATCH ?2)
-                     OR a.name LIKE ?3 COLLATE NOCASE OR a.artist_name LIKE ?3 COLLATE NOCASE",
+                     OR a.name LIKE ?3 ESCAPE '\\' COLLATE NOCASE OR a.artist_name LIKE ?3 ESCAPE '\\' COLLATE NOCASE",
                     "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
                 )
             } else {
                 Self::album_select_sql(
-                    "WHERE a.name LIKE ?3 COLLATE NOCASE OR a.artist_name LIKE ?3 COLLATE NOCASE",
-                    "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                    "WHERE a.name LIKE ?2 ESCAPE '\\' COLLATE NOCASE OR a.artist_name LIKE ?2 ESCAPE '\\' COLLATE NOCASE",
+                    "ORDER BY a.sort_name COLLATE NOCASE ASC LIMIT ?3 OFFSET ?4",
                 )
             };
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             if let Some(ref fq) = fts_match {
                 albums = stmt
-                    .query_map(params![user_id, fq, like_q, album_count as i64, album_offset as i64], Self::map_album_row)
+                    .query_map(params![user_id, fq, like_q, album_limit, album_offset], Self::map_album_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
             } else {
                 albums = stmt
-                    .query_map(params![user_id, like_q, album_count as i64, album_offset as i64], Self::map_album_row)
+                    .query_map(params![user_id, like_q, album_limit, album_offset], Self::map_album_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
@@ -2357,25 +2403,25 @@ impl Database {
             let sql = if fts_match.is_some() {
                 Self::song_select_sql(
                     "WHERE s.id IN (SELECT song_id FROM songs_fts WHERE songs_fts MATCH ?2)
-                     OR s.title LIKE ?3 COLLATE NOCASE OR s.artist_name LIKE ?3 COLLATE NOCASE OR s.album_name LIKE ?3 COLLATE NOCASE",
+                     OR s.title LIKE ?3 ESCAPE '\\' COLLATE NOCASE OR s.artist_name LIKE ?3 ESCAPE '\\' COLLATE NOCASE OR s.album_name LIKE ?3 ESCAPE '\\' COLLATE NOCASE",
                     "ORDER BY s.sort_title COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
                 )
             } else {
                 Self::song_select_sql(
-                    "WHERE s.title LIKE ?3 COLLATE NOCASE OR s.artist_name LIKE ?3 COLLATE NOCASE OR s.album_name LIKE ?3 COLLATE NOCASE",
-                    "ORDER BY s.sort_title COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5",
+                    "WHERE s.title LIKE ?2 ESCAPE '\\' COLLATE NOCASE OR s.artist_name LIKE ?2 ESCAPE '\\' COLLATE NOCASE OR s.album_name LIKE ?2 ESCAPE '\\' COLLATE NOCASE",
+                    "ORDER BY s.sort_title COLLATE NOCASE ASC LIMIT ?3 OFFSET ?4",
                 )
             };
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             if let Some(ref fq) = fts_match {
                 songs = stmt
-                    .query_map(params![user_id, fq, like_q, song_count as i64, song_offset as i64], Self::map_song_row)
+                    .query_map(params![user_id, fq, like_q, song_limit, song_offset], Self::map_song_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
             } else {
                 songs = stmt
-                    .query_map(params![user_id, like_q, song_count as i64, song_offset as i64], Self::map_song_row)
+                    .query_map(params![user_id, like_q, song_limit, song_offset], Self::map_song_row)
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
@@ -3146,6 +3192,72 @@ impl Database {
     }
 }
 
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn display_artist_has_token(display: &str, target_lower: &str) -> bool {
+    let lower = display.to_lowercase();
+    if lower.split(';').map(str::trim).any(|p| p == target_lower) {
+        return true;
+    }
+    let mut normalized = lower.replace([';', ',', '/', '&'], "\n");
+    for sep in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " with ",
+        " vs. ",
+        " vs ",
+        " x ",
+    ] {
+        normalized = normalized.replace(sep, "\n");
+    }
+    normalized
+        .lines()
+        .map(str::trim)
+        .any(|part| !part.is_empty() && part == target_lower)
+}
+
+fn song_matches_artist(song: &SubsonicSongDto, target_lower: &str) -> bool {
+    if song
+        .artist
+        .as_deref()
+        .is_some_and(|a| a.trim().to_lowercase() == target_lower)
+    {
+        return true;
+    }
+    if song
+        .display_artist
+        .as_deref()
+        .is_some_and(|a| a.trim().to_lowercase() == target_lower)
+    {
+        return true;
+    }
+    if song
+        .artists
+        .iter()
+        .any(|c| c.name.trim().to_lowercase() == target_lower)
+    {
+        return true;
+    }
+    song.display_artist
+        .as_deref()
+        .is_some_and(|d| display_artist_has_token(d, target_lower))
+}
+
 fn build_fts_query(raw: &str) -> Option<String> {
     let terms: Vec<String> = raw
         .split_whitespace()
@@ -3281,5 +3393,294 @@ mod tests {
         assert_eq!(after_clear.expires, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn make_test_track(
+        rel_path: &str,
+        title: &str,
+        artist_name: &str,
+        display_artist: &str,
+        album_name: &str,
+        genre: Option<&str>,
+        artists_json: &str,
+    ) -> UpsertTrackData {
+        let artist_id = deterministic_id("ar", &artist_name.to_ascii_lowercase());
+        let album_id = deterministic_id(
+            "al",
+            &format!(
+                "{}::{}",
+                artist_name.to_ascii_lowercase(),
+                album_name.to_ascii_lowercase()
+            ),
+        );
+        UpsertTrackData {
+            song_id: deterministic_id("so", rel_path),
+            rel_path: rel_path.to_string(),
+            parent_dir: "test".to_string(),
+            title: title.to_string(),
+            sort_title: normalize_sort_key(title),
+            album_id,
+            album_name: album_name.to_string(),
+            album_sort_name: normalize_sort_key(album_name),
+            artist_id: artist_id.clone(),
+            artist_name: artist_name.to_string(),
+            artist_sort_name: normalize_sort_key(artist_name),
+            album_artist_id: artist_id,
+            album_artist_name: artist_name.to_string(),
+            album_artist_sort_name: normalize_sort_key(artist_name),
+            display_artist: display_artist.to_string(),
+            display_album_artist: display_artist.to_string(),
+            artists_json: artists_json.to_string(),
+            album_artists_json: artists_json.to_string(),
+            track: Some(1),
+            disc_number: Some(1),
+            year: Some(2024),
+            genre: genre.map(str::to_string),
+            genres_json: "[]".to_string(),
+            is_compilation: false,
+            has_embedded_art: false,
+            folder_art_path: None,
+            cover_art_id: None,
+            size: 1024,
+            mtime_ms: 1000,
+            content_type: "audio/mpeg".to_string(),
+            suffix: "mp3".to_string(),
+            duration: 180,
+            bit_rate: Some(320),
+            bit_depth: None,
+            sampling_rate: Some(44100),
+            channel_count: Some(2),
+            bpm: None,
+            comment: None,
+            rg_track_gain: None,
+            rg_album_gain: None,
+            rg_track_peak: None,
+            rg_album_peak: None,
+        }
+    }
+
+    #[test]
+    fn search_punctuation_and_like_metachar_queries_succeed() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-search-punct-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let user = db.create_user("tester", "enc", None, true).unwrap();
+
+        db.commit_scan_changes(
+            &[
+                make_test_track("a/1.mp3", "!!!", "!!!", "!!!", "!!!", Some("Punk"), "[]"),
+                make_test_track("a/2.mp3", "???", "???", "???", "???", Some("Rock"), "[]"),
+                make_test_track("a/3.mp3", "foo_bar", "100%", "100%", "100%", Some("Pop"), "[]"),
+                make_test_track(
+                    "a/4.mp3",
+                    "Normal Song",
+                    "Normal Artist",
+                    "Normal Artist",
+                    "Normal Album",
+                    Some("Pop"),
+                    "[]",
+                ),
+            ],
+            &std::collections::HashSet::new(),
+            false,
+        )
+        .unwrap();
+
+        let (artists, albums, songs) = db.search(&user.id, "!!!", 10, 0, 10, 0, 10, 0).unwrap();
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "!!!");
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].name, "!!!");
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "!!!");
+
+        let (artists_q, _, _) = db.search(&user.id, "???", 10, 0, 10, 0, 10, 0).unwrap();
+        assert_eq!(artists_q.len(), 1);
+        assert_eq!(artists_q[0].name, "???");
+
+        let (artists_pct, albums_pct, songs_pct) =
+            db.search(&user.id, "%", 10, 0, 10, 0, 10, 0).unwrap();
+        assert_eq!(artists_pct.len(), 1);
+        assert_eq!(artists_pct[0].name, "100%");
+        assert_eq!(albums_pct.len(), 1);
+        assert_eq!(albums_pct[0].name, "100%");
+        assert_eq!(songs_pct.len(), 1);
+        assert_eq!(songs_pct[0].title, "foo_bar");
+
+        let (_, _, songs_us) = db.search(&user.id, "_", 10, 0, 10, 0, 10, 0).unwrap();
+        assert_eq!(songs_us.len(), 1);
+        assert_eq!(songs_us[0].title, "foo_bar");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn search_and_list_clamp_huge_limit_and_offset() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-clamp-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let user = db.create_user("tester", "enc", None, true).unwrap();
+
+        db.commit_scan_changes(
+            &[
+                make_test_track(
+                    "c/1.mp3",
+                    "Alpha Song",
+                    "Alpha",
+                    "Alpha",
+                    "Alpha Album",
+                    Some("Electronic"),
+                    "[]",
+                ),
+                make_test_track(
+                    "c/2.mp3",
+                    "Beta Song",
+                    "Beta",
+                    "Beta",
+                    "Beta Album",
+                    Some("Electronic"),
+                    "[]",
+                ),
+            ],
+            &std::collections::HashSet::new(),
+            false,
+        )
+        .unwrap();
+
+        // Huge offset must return empty results, never wrap negative to OFFSET 0
+        let (a_empty, al_empty, s_empty) = db
+            .search(&user.id, "", 10, usize::MAX, 10, usize::MAX, 10, usize::MAX)
+            .unwrap();
+        assert!(a_empty.is_empty());
+        assert!(al_empty.is_empty());
+        assert!(s_empty.is_empty());
+
+        let (a_q_empty, al_q_empty, s_q_empty) = db
+            .search(
+                &user.id,
+                "Alpha",
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+            )
+            .unwrap();
+        assert!(a_q_empty.is_empty());
+        assert!(al_q_empty.is_empty());
+        assert!(s_q_empty.is_empty());
+
+        // Huge song_count at offset 0 still works cleanly with clamped LIMIT
+        let (_, _, s_all) = db
+            .search(&user.id, "Alpha", 0, 0, 0, 0, usize::MAX, 0)
+            .unwrap();
+        assert_eq!(s_all.len(), 1);
+
+        // get_album_list & get_songs_by_genre with usize::MAX offset must return empty
+        let albums = db
+            .get_album_list(&user.id, "alphabeticalByName", 10, usize::MAX, None, None, None)
+            .unwrap();
+        assert!(albums.is_empty());
+
+        let genre_songs = db
+            .get_songs_by_genre(&user.id, "Electronic", 10, usize::MAX)
+            .unwrap();
+        assert!(genre_songs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn get_top_songs_matches_exact_and_delimited_artists_not_substrings() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-top-songs-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let user = db.create_user("tester", "enc", None, true).unwrap();
+
+        db.commit_scan_changes(
+            &[
+                make_test_track(
+                    "t/1.mp3",
+                    "La Femme d'Argent",
+                    "Air",
+                    "Air",
+                    "Moon Safari",
+                    Some("Electronic"),
+                    r#"[{"name":"Air"}]"#,
+                ),
+                make_test_track(
+                    "t/2.mp3",
+                    "All I Need",
+                    "Air",
+                    "Air; Guest",
+                    "Moon Safari",
+                    Some("Electronic"),
+                    "[]",
+                ),
+                make_test_track(
+                    "t/3.mp3",
+                    "You Make It Easy",
+                    "Beth Hirsch",
+                    "Beth Hirsch; Air",
+                    "Moon Safari",
+                    Some("Electronic"),
+                    "[]",
+                ),
+                make_test_track(
+                    "t/4.mp3",
+                    "Bruises",
+                    "Chairlift",
+                    "Chairlift",
+                    "Does You Inspire You",
+                    Some("Indie"),
+                    r#"[{"name":"Chairlift"}]"#,
+                ),
+                make_test_track(
+                    "t/5.mp3",
+                    "Master of Puppets",
+                    "Metallica",
+                    "Metallica",
+                    "Master of Puppets",
+                    Some("Metal"),
+                    r#"[{"name":"Metallica"}]"#,
+                ),
+                make_test_track(
+                    "t/6.mp3",
+                    "Collab Track",
+                    "Daft Punk",
+                    "Daft Punk feat. Chairlift",
+                    "Random",
+                    Some("Electronic"),
+                    r#"[{"name":"Daft Punk"},{"name":"Chairlift"}]"#,
+                ),
+            ],
+            &std::collections::HashSet::new(),
+            false,
+        )
+        .unwrap();
+
+        let air_top = db.get_top_songs(&user.id, "Air", 50).unwrap();
+        let air_titles: Vec<&str> = air_top.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(air_titles.len(), 3, "unexpected Air top songs: {air_titles:?}");
+        assert!(air_titles.contains(&"La Femme d'Argent"));
+        assert!(air_titles.contains(&"All I Need"));
+        assert!(air_titles.contains(&"You Make It Easy"));
+
+        let al_top = db.get_top_songs(&user.id, "Al", 50).unwrap();
+        assert!(al_top.is_empty(), "Al should not match Metallica: {al_top:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_sort_key_strips_all_ignored_articles() {
+        assert_eq!(normalize_sort_key("La Mer"), "mer");
+        assert_eq!(normalize_sort_key("Los Lobos"), "lobos");
+        assert_eq!(normalize_sort_key("El Paso"), "paso");
+        assert_eq!(normalize_sort_key("Les Mis"), "mis");
+        assert_eq!(normalize_sort_key("Las Vegas"), "vegas");
+        assert_eq!(normalize_sort_key("Le Freak"), "freak");
+        assert_eq!(normalize_sort_key("The Doors"), "doors");
+        assert_eq!(normalize_sort_key("An Honest Man"), "honest man");
+        assert_eq!(normalize_sort_key("A Tribe Called Quest"), "tribe called quest");
+        assert_eq!(normalize_sort_key("La"), "la");
     }
 }

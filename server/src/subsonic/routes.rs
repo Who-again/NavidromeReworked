@@ -8,14 +8,15 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::auth::AuthenticatedUser;
-use crate::db::{now_iso, ExpiresUpdate, ShareRecord, SubsonicAlbumDto, SubsonicArtistDto, SubsonicSongDto, UpdateShareOutcome};
+use crate::db::{
+    normalize_sort_key, now_iso, ExpiresUpdate, ShareRecord, SubsonicAlbumDto, SubsonicArtistDto,
+    SubsonicSongDto, UpdateShareOutcome, IGNORED_ARTICLES,
+};
 use crate::plugins::ServerEvent;
 use crate::scanner::read_lyrics_for_song;
 use crate::subsonic::media::{handle_get_cover_art, handle_stream_or_download, safe_resolve_music_path, serve_raw_audio_file};
 use crate::subsonic::response::{subsonic_error, subsonic_ok, ResponseFormat};
 use crate::subsonic::{NowPlayingEntry, SubsonicParams, SubsonicState};
-
-const IGNORED_ARTICLES: &str = "The El La Los Las Le Les An A";
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -25,14 +26,8 @@ fn now_unix_ms() -> u64 {
 }
 
 fn bucket_letter(name: &str) -> String {
-    let trimmed = name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let stripped = ["the ", "an ", "a "]
-        .iter()
-        .find_map(|p| lower.strip_prefix(p))
-        .unwrap_or(&lower)
-        .trim();
-    match stripped.chars().next() {
+    let normalized = normalize_sort_key(name);
+    match normalized.chars().next() {
         Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
         _ => "#".to_string(),
     }
@@ -1096,4 +1091,21 @@ pub async fn public_share_stream(
     };
     let etag = format!("\"{}-{}\"", info.id, info.mtime_ms);
     serve_raw_audio_file(&abs_path, &info.content_type, &headers, None, &etag).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bucket_letter;
+
+    #[test]
+    fn bucket_letter_respects_all_ignored_articles() {
+        assert_eq!(bucket_letter("La Mer"), "M");
+        assert_eq!(bucket_letter("Los Lobos"), "L");
+        assert_eq!(bucket_letter("El Paso"), "P");
+        assert_eq!(bucket_letter("Les Mis"), "M");
+        assert_eq!(bucket_letter("Las Vegas"), "V");
+        assert_eq!(bucket_letter("Le Freak"), "F");
+        assert_eq!(bucket_letter("The Beatles"), "B");
+        assert_eq!(bucket_letter("99 Luftballons"), "#");
+    }
 }
