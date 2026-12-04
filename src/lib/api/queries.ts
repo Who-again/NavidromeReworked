@@ -32,7 +32,9 @@ export function useCurrentUserQuery() {
   return useQuery<CurrentUserState>({
     queryKey: ['api', sessionId, 'me'],
     enabled: Boolean(sessionId),
-    retry: false,
+    retry: (count, err) =>
+      !(err instanceof ApiError && (err.status === 401 || err.status === 404 || err.status === 501)) &&
+      count < 1,
     staleTime: 60_000,
     queryFn: async () => {
       try {
@@ -42,10 +44,7 @@ export function useCurrentUserQuery() {
         if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
           return { user: null, isNativeApi: false };
         }
-        if (err instanceof ApiError && err.status === 401) {
-          throw err;
-        }
-        return { user: null, isNativeApi: false };
+        throw err;
       }
     },
   });
