@@ -31,7 +31,7 @@ Create a `docker-compose.yml` file (or adjust the paths to match your music and 
 ```yaml
 services:
   navidrome-reworked:
-    image: whoagainguy/navidrome-reworked:rust
+    image: whoagainguy/navidrome-reworked:v1.1.0 #or other versions
     container_name: navidrome-reworked
     restart: unless-stopped
     ports:
