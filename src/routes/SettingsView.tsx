@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useSearch } from '@tanstack/react-router';
+import { useNavigate, useSearch } from '@tanstack/react-router';
 import { RotateCcw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -22,6 +22,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '
 
 export function SettingsView() {
   const routeSearch = useSearch({ strict: false }) as { section?: string };
+  const navigate = useNavigate();
   const { ctx } = useModuleContext();
   const [search, setSearch] = useState('');
   const [activeId, setActiveId] = useState<string>(routeSearch.section ?? 'appearance');
@@ -29,10 +30,13 @@ export function SettingsView() {
   const resetAllSettings = useSettingsStore((s) => s.resetAllSettings);
 
   useEffect(() => {
-    if (routeSearch.section) {
-      setActiveId(routeSearch.section);
-    }
+    setActiveId(routeSearch.section ?? 'appearance');
   }, [routeSearch.section]);
+
+  const selectSection = (id: string) => {
+    setActiveId(id);
+    void navigate({ to: '/settings', search: { section: id }, replace: true });
+  };
 
   const filteredSections = useMemo(
     () => getVisibleSettingsSections(ctx, search),
@@ -130,7 +134,7 @@ export function SettingsView() {
                   key={section.id}
                   type="button"
                   data-testid={`settings-tab-${section.id}`}
-                  onClick={() => setActiveId(section.id)}
+                  onClick={() => selectSection(section.id)}
                   className={cn(
                     'relative flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer',
                     isActive

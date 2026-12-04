@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Pencil, Shield, Trash2, UserPlus, Users } from 'lucide-react';
 import { toast } from 'sonner';
 import type { UserAccount } from '@/lib/api/client';
+import { useAuthStore } from '@/stores/authStore';
 import {
   useAdminUsersQuery,
   useCreateAdminUserMutation,
@@ -97,6 +98,9 @@ export function AdminUsersTab() {
         password: editPassword ? editPassword : undefined,
         isAdmin: editIsAdmin,
       });
+      if (editIsSelf && editPassword) {
+        useAuthStore.getState().refreshActiveSessionPassword(editPassword);
+      }
       toast.success(`Updated user "${editingUser.username}"`);
       setEditingUser(null);
     } catch (err) {
@@ -115,7 +119,7 @@ export function AdminUsersTab() {
     }
   };
 
-  const editIsSelf = editingUser?.id === currentUser?.id;
+  const editIsSelf = Boolean(editingUser && currentUser && editingUser.id === currentUser.id);
   const editIsLastAdmin = Boolean(editingUser?.isAdmin && adminCount <= 1);
   const disableRoleToggle = editIsSelf || editIsLastAdmin;
 
