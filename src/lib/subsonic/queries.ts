@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/stores/authStore';
@@ -399,12 +400,14 @@ export function useUpdatePlaylistMutation() {
 export function useReorderPlaylistMutation() {
   const { session, client } = useSubsonicClient();
   const qc = useQueryClient();
+  const reorderSeqRef = useRef(0);
   return useMutation({
     onMutate: async (vars: {
       playlistId: string;
       songIds: string[];
       optimisticEntries: SubsonicSong[];
     }) => {
+      const seq = ++reorderSeqRef.current;
       const key = ['playlist', session?.id, vars.playlistId] as const;
       await qc.cancelQueries({ queryKey: key });
       const previous = qc.getQueryData<SubsonicPlaylist | null>(key);
@@ -414,14 +417,15 @@ export function useReorderPlaylistMutation() {
           entry: vars.optimisticEntries,
         });
       }
-      return { previous, key };
+      return { previous, key, seq };
     },
     mutationFn: (vars: {
       playlistId: string;
       songIds: string[];
       optimisticEntries: SubsonicSong[];
     }) => client!.replacePlaylistTracks(vars.playlistId, vars.songIds),
-    onSuccess: (updated, vars) => {
+    onSuccess: (updated, vars, ctx) => {
+      if (ctx?.seq !== reorderSeqRef.current) return;
       if (updated) {
         qc.setQueryData(['playlist', session?.id, vars.playlistId], updated);
       } else {
@@ -430,6 +434,7 @@ export function useReorderPlaylistMutation() {
       qc.invalidateQueries({ queryKey: ['playlists'] });
     },
     onError: (err: Error, _vars, ctx) => {
+      if (ctx?.seq !== reorderSeqRef.current) return;
       if (ctx?.previous !== undefined) {
         qc.setQueryData(ctx.key, ctx.previous);
       }

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Link } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp, GripVertical, Heart, Music2, Pause, Play, Trash2 } from 'lucide-react';
@@ -19,6 +19,7 @@ export function VirtualizedSongTable({
   useRowIndex = false,
   onReorder,
   onRemoveAtIndex,
+  actionsDisabled = false,
   maxHeight = 'calc(100vh - 280px)',
 }: {
   songs: SubsonicSong[];
@@ -27,10 +28,17 @@ export function VirtualizedSongTable({
   useRowIndex?: boolean;
   onReorder?: (fromIndex: number, toIndex: number) => void;
   onRemoveAtIndex?: (index: number) => void;
+  actionsDisabled?: boolean;
   maxHeight?: string;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
-  const { currentTrack, isPlaying, playTracks, togglePlay } = usePlayerStore();
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const currentIndex = usePlayerStore((s) => s.currentIndex);
+  const queue = usePlayerStore((s) => s.queue);
+  const shuffle = usePlayerStore((s) => s.shuffle);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const playTracks = usePlayerStore((s) => s.playTracks);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
   const toggleStar = useToggleStarMutation();
   const setRating = useSetRatingMutation();
 
@@ -38,6 +46,21 @@ export function VirtualizedSongTable({
   const [dropTarget, setDropTarget] = useState<{ index: number; position: 'above' | 'below' } | null>(
     null,
   );
+
+  useEffect(() => {
+    if (actionsDisabled) {
+      setDragIndex(null);
+      setDropTarget(null);
+      return;
+    }
+    if (dragIndex === null) return;
+    const clearDrag = () => {
+      setDragIndex(null);
+      setDropTarget(null);
+    };
+    window.addEventListener('dragend', clearDrag);
+    return () => window.removeEventListener('dragend', clearDrag);
+  }, [dragIndex, actionsDisabled]);
 
   const rowVirtualizer = useVirtualizer({
     count: songs.length,
@@ -63,9 +86,14 @@ export function VirtualizedSongTable({
   }
 
   const reorderable = Boolean(onReorder);
+  const canDrag = reorderable && !actionsDisabled;
   const gridColsClass = reorderable
-    ? 'grid-cols-[56px_1fr_auto] md:grid-cols-[60px_minmax(220px,2fr)_minmax(140px,1.2fr)_130px_100px_68px_108px]'
-    : 'grid-cols-[40px_1fr_auto] md:grid-cols-[44px_minmax(220px,2fr)_minmax(140px,1.2fr)_130px_100px_68px_60px]';
+    ? 'grid-cols-[56px_1fr_auto_auto] md:grid-cols-[60px_minmax(220px,2fr)_minmax(140px,1.2fr)_130px_100px_68px_108px]'
+    : 'grid-cols-[40px_1fr_auto_auto] md:grid-cols-[44px_minmax(220px,2fr)_minmax(140px,1.2fr)_130px_100px_68px_60px]';
+  const queueMatchesSongs =
+    !shuffle &&
+    queue.length === songs.length &&
+    queue.every((q, i) => q.id === songs[i]?.id);
 
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card/40">
@@ -95,15 +123,19 @@ export function VirtualizedSongTable({
           {rowVirtualizer.getVirtualItems().map((virtualRow) => {
             const index = virtualRow.index;
             const song = songs[index];
-            const isCurrent = currentTrack?.id === song.id;
+            const isCurrent = queueMatchesSongs
+              ? currentIndex === index
+              : currentTrack?.id === song.id;
             const isDragging = dragIndex === index;
             const isDropAbove = dropTarget?.index === index && dropTarget.position === 'above';
             const isDropBelow = dropTarget?.index === index && dropTarget.position === 'below';
 
             const playlistActions: TrackPlaylistActions | undefined = onReorder
               ? {
-                  canMoveUp: index > 0,
-                  canMoveDown: index < songs.length - 1,
+                  canMoveUp: !actionsDisabled && index > 0,
+                  canMoveDown: !actionsDisabled && index < songs.length - 1,
+                  canRemove: !actionsDisabled,
+                  disabled: actionsDisabled,
                   onMoveUp: () => onReorder(index, index - 1),
                   onMoveDown: () => onReorder(index, index + 1),
                   onMoveToTop: () => onReorder(index, 0),
@@ -128,9 +160,9 @@ export function VirtualizedSongTable({
                     height: `${virtualRow.size}px`,
                     transform: `translateY(${virtualRow.start}px)`,
                   }}
-                  draggable={reorderable}
+                  draggable={canDrag}
                   onDragStart={
-                    reorderable
+                    canDrag
                       ? (e) => {
                           setDragIndex(index);
                           e.dataTransfer.effectAllowed = 'move';
@@ -139,7 +171,7 @@ export function VirtualizedSongTable({
                       : undefined
                   }
                   onDragOver={
-                    reorderable
+                    canDrag
                       ? (e) => {
                           if (dragIndex === null) return;
                           e.preventDefault();
@@ -156,14 +188,29 @@ export function VirtualizedSongTable({
                         }
                       : undefined
                   }
+                  onDragLeave={
+                    canDrag
+                      ? (e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setDropTarget((prev) => (prev?.index === index ? null : prev));
+                          }
+                        }
+                      : undefined
+                  }
                   onDrop={
-                    reorderable
+                    canDrag
                       ? (e) => {
                           e.preventDefault();
-                          const parsed = Number(e.dataTransfer.getData('text/plain'));
-                          const from =
-                            dragIndex ?? (Number.isInteger(parsed) ? parsed : null);
-                          if (from !== null && onReorder) {
+                          const raw = e.dataTransfer.getData('text/plain').trim();
+                          let parsedFrom: number | null = null;
+                          if (raw !== '') {
+                            const parsed = Number(raw);
+                            if (Number.isInteger(parsed) && parsed >= 0 && parsed < songs.length) {
+                              parsedFrom = parsed;
+                            }
+                          }
+                          const from = dragIndex ?? parsedFrom;
+                          if (from !== null && from >= 0 && from < songs.length && onReorder) {
                             const rect = e.currentTarget.getBoundingClientRect();
                             const position =
                               e.clientY - rect.top > rect.height / 2 ? 'below' : 'above';
@@ -179,7 +226,7 @@ export function VirtualizedSongTable({
                       : undefined
                   }
                   onDragEnd={
-                    reorderable
+                    canDrag
                       ? () => {
                           setDragIndex(null);
                           setDropTarget(null);
@@ -199,13 +246,19 @@ export function VirtualizedSongTable({
                   <div className="flex items-center justify-center gap-1">
                     {reorderable && (
                       <GripVertical
-                        className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60 transition-colors group-hover:text-muted-foreground cursor-grab active:cursor-grabbing"
+                        className={cn(
+                          'h-3.5 w-3.5 shrink-0 text-muted-foreground/60 transition-colors',
+                          actionsDisabled
+                            ? 'opacity-30 cursor-not-allowed'
+                            : 'group-hover:text-muted-foreground cursor-grab active:cursor-grabbing',
+                        )}
                         aria-hidden="true"
                       />
                     )}
                     <button
                       type="button"
                       onClick={() => (isCurrent ? togglePlay() : playTracks(songs, index))}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       className="flex h-7 w-7 items-center justify-center rounded text-xs font-mono tabular-nums text-muted-foreground hover:text-zinc-100 cursor-pointer"
                     >
                       {isCurrent && isPlaying ? (
@@ -295,11 +348,12 @@ export function VirtualizedSongTable({
                       <>
                         <button
                           type="button"
-                          disabled={index === 0}
+                          disabled={actionsDisabled || index === 0}
                           onClick={(e) => {
                             e.stopPropagation();
                             onReorder(index, index - 1);
                           }}
+                          onDoubleClick={(e) => e.stopPropagation()}
                           className="p-1 text-zinc-500 transition-colors hover:text-zinc-100 disabled:pointer-events-none disabled:opacity-30 cursor-pointer"
                           title="Move up"
                           aria-label={`Move ${song.title} up`}
@@ -308,11 +362,12 @@ export function VirtualizedSongTable({
                         </button>
                         <button
                           type="button"
-                          disabled={index === songs.length - 1}
+                          disabled={actionsDisabled || index === songs.length - 1}
                           onClick={(e) => {
                             e.stopPropagation();
                             onReorder(index, index + 1);
                           }}
+                          onDoubleClick={(e) => e.stopPropagation()}
                           className="p-1 text-zinc-500 transition-colors hover:text-zinc-100 disabled:pointer-events-none disabled:opacity-30 cursor-pointer"
                           title="Move down"
                           aria-label={`Move ${song.title} down`}
@@ -327,6 +382,7 @@ export function VirtualizedSongTable({
                         e.stopPropagation();
                         toggleStar.mutate({ id: song.id, currentlyStarred: Boolean(song.starred) });
                       }}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       className="p-1 text-zinc-500 transition-colors hover:text-zinc-100 cursor-pointer"
                       title={song.starred ? 'Remove from Favorites' : 'Add to Favorites'}
                     >
@@ -335,11 +391,13 @@ export function VirtualizedSongTable({
                     {onRemoveAtIndex && (
                       <button
                         type="button"
+                        disabled={actionsDisabled}
                         onClick={(e) => {
                           e.stopPropagation();
                           onRemoveAtIndex(index);
                         }}
-                        className="p-1 text-zinc-500 transition-colors hover:text-danger cursor-pointer"
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        className="p-1 text-zinc-500 transition-colors hover:text-danger disabled:pointer-events-none disabled:opacity-30 cursor-pointer"
                         title="Remove from playlist"
                       >
                         <Trash2 className="h-3.5 w-3.5" />

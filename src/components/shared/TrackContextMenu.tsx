@@ -34,6 +34,8 @@ import { CreateShareDialog } from './CreateShareDialog';
 export interface TrackPlaylistActions {
   canMoveUp: boolean;
   canMoveDown: boolean;
+  canRemove?: boolean;
+  disabled?: boolean;
   onMoveUp: () => void;
   onMoveDown: () => void;
   onMoveToTop: () => void;
@@ -54,7 +56,10 @@ export function TrackContextMenu({
 }) {
   const navigate = useNavigate();
   const client = useAuthStore((s) => s.getClient());
-  const { playTrack, playTracks, playNext, addToQueue } = usePlayerStore();
+  const playTrack = usePlayerStore((s) => s.playTrack);
+  const playTracks = usePlayerStore((s) => s.playTracks);
+  const playNext = usePlayerStore((s) => s.playNext);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
   const toggleStar = useToggleStarMutation();
 
   const [playlistOpen, setPlaylistOpen] = useState(false);
@@ -114,31 +119,32 @@ export function TrackContextMenu({
             <>
               <ContextMenuSeparator />
               <ContextMenuItem
-                disabled={!playlistActions.canMoveUp}
+                disabled={playlistActions.disabled || !playlistActions.canMoveUp}
                 onClick={playlistActions.onMoveUp}
               >
                 <ArrowUp className="h-3.5 w-3.5" /> Move Up
               </ContextMenuItem>
               <ContextMenuItem
-                disabled={!playlistActions.canMoveDown}
+                disabled={playlistActions.disabled || !playlistActions.canMoveDown}
                 onClick={playlistActions.onMoveDown}
               >
                 <ArrowDown className="h-3.5 w-3.5" /> Move Down
               </ContextMenuItem>
               <ContextMenuItem
-                disabled={!playlistActions.canMoveUp}
+                disabled={playlistActions.disabled || !playlistActions.canMoveUp}
                 onClick={playlistActions.onMoveToTop}
               >
                 <ArrowUpToLine className="h-3.5 w-3.5" /> Move to Top
               </ContextMenuItem>
               <ContextMenuItem
-                disabled={!playlistActions.canMoveDown}
+                disabled={playlistActions.disabled || !playlistActions.canMoveDown}
                 onClick={playlistActions.onMoveToBottom}
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" /> Move to Bottom
               </ContextMenuItem>
               {playlistActions.onRemove && (
                 <ContextMenuItem
+                  disabled={playlistActions.disabled || playlistActions.canRemove === false}
                   onClick={playlistActions.onRemove}
                   className="text-danger focus:text-danger"
                 >
@@ -161,18 +167,22 @@ export function TrackContextMenu({
         </ContextMenuContent>
       </ContextMenu>
 
-      <AddToPlaylistDialog
-        open={playlistOpen}
-        onOpenChange={setPlaylistOpen}
-        songIds={[song.id]}
-        titleLabel={song.title}
-      />
-      <CreateShareDialog
-        open={shareOpen}
-        onOpenChange={setShareOpen}
-        itemIds={[song.id]}
-        defaultDescription={`${song.artist ?? ''} - ${song.title}`}
-      />
+      {playlistOpen && (
+        <AddToPlaylistDialog
+          open={playlistOpen}
+          onOpenChange={setPlaylistOpen}
+          songIds={[song.id]}
+          titleLabel={song.title}
+        />
+      )}
+      {shareOpen && (
+        <CreateShareDialog
+          open={shareOpen}
+          onOpenChange={setShareOpen}
+          itemIds={[song.id]}
+          defaultDescription={`${song.artist ?? ''} - ${song.title}`}
+        />
+      )}
     </>
   );
 }

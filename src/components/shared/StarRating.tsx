@@ -11,7 +11,11 @@ export function StarRating({
   size?: 'sm' | 'md';
 }) {
   return (
-    <div className="inline-flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="inline-flex items-center gap-0.5"
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
       {[1, 2, 3, 4, 5].map((star) => {
         const filled = star <= value;
         return (

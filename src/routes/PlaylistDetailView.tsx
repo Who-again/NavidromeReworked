@@ -40,17 +40,18 @@ export function PlaylistDetailView() {
   const playTracks = usePlayerStore((s) => s.playTracks);
 
   const [editing, setEditing] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [name, setName] = useState('');
   const [comment, setComment] = useState('');
   const [isPublic, setIsPublic] = useState(false);
 
   useEffect(() => {
-    if (playlist) {
+    if (playlist && !editing) {
       setName(playlist.name);
       setComment(playlist.comment ?? '');
       setIsPublic(Boolean(playlist.public));
     }
-  }, [playlist]);
+  }, [playlist, editing]);
 
   if (isLoading) return <div className="text-xs text-muted-foreground">Loading playlist...</div>;
   if (!playlist) return <div className="text-xs text-muted-foreground">Playlist not found.</div>;
@@ -60,10 +61,18 @@ export function PlaylistDetailView() {
     !playlist.owner ||
     !activeSession?.username ||
     playlist.owner.toLowerCase() === activeSession.username.toLowerCase();
+  const isMutatingTracks = reorderPlaylist.isPending || updatePlaylist.isPending;
+
+  const resetEditForm = () => {
+    setName(playlist.name);
+    setComment(playlist.comment ?? '');
+    setIsPublic(Boolean(playlist.public));
+  };
 
   const handleReorder = (fromIndex: number, toIndex: number) => {
     if (
       !canEdit ||
+      isMutatingTracks ||
       fromIndex === toIndex ||
       fromIndex < 0 ||
       toIndex < 0 ||
@@ -83,19 +92,28 @@ export function PlaylistDetailView() {
   };
 
   const handleSaveMeta = async () => {
-    await updatePlaylist.mutateAsync({
-      playlistId: playlist.id,
-      name: name.trim() || playlist.name,
-      comment,
-      public: isPublic,
-    });
-    setEditing(false);
-    toast.success('Playlist updated');
+    try {
+      await updatePlaylist.mutateAsync({
+        playlistId: playlist.id,
+        name: name.trim() || playlist.name,
+        comment,
+        public: isPublic,
+      });
+      setEditing(false);
+      toast.success('Playlist updated');
+    } catch {
+      // Mutation onError handles toast; keep editing open on failure
+    }
   };
 
   const handleDelete = async () => {
-    await deletePlaylist.mutateAsync(playlist.id);
-    navigate({ to: '/playlists' });
+    try {
+      await deletePlaylist.mutateAsync(playlist.id);
+      setDeleteDialogOpen(false);
+      navigate({ to: '/playlists' });
+    } catch {
+      // Mutation onError handles toast; keep dialog open on failure
+    }
   };
 
   return (
@@ -111,9 +129,22 @@ export function PlaylistDetailView() {
                 <Switch checked={isPublic} onCheckedChange={setIsPublic} id="pl-public" />
                 <Label htmlFor="pl-public">Public playlist</Label>
               </div>
-              <Button size="sm" onClick={handleSaveMeta}>
-                <Check className="h-3.5 w-3.5" /> Save Changes
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button size="sm" onClick={handleSaveMeta} disabled={updatePlaylist.isPending}>
+                  <Check className="h-3.5 w-3.5" /> Save Changes
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={updatePlaylist.isPending}
+                  onClick={() => {
+                    resetEditForm();
+                    setEditing(false);
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
             </div>
           ) : (
             <>
@@ -144,12 +175,30 @@ export function PlaylistDetailView() {
             </Button>
             {canEdit && (
               <>
-                <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={updatePlaylist.isPending}
+                  onClick={() => {
+                    resetEditForm();
+                    setEditing((v) => !v);
+                  }}
+                >
                   <Pencil className="size-3.5" /> Edit
                 </Button>
-                <AlertDialog>
+                <AlertDialog
+                  open={deleteDialogOpen}
+                  onOpenChange={(open) => {
+                    if (!deletePlaylist.isPending) setDeleteDialogOpen(open);
+                  }}
+                >
                   <AlertDialogTrigger asChild>
-                    <Button size="sm" variant="ghost" className="text-danger hover:text-danger">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-danger hover:text-danger"
+                      disabled={deletePlaylist.isPending}
+                    >
                       <Trash2 className="size-3.5" /> Delete
                     </Button>
                   </AlertDialogTrigger>
@@ -161,8 +210,15 @@ export function PlaylistDetailView() {
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
-                      <AlertDialogCancel>Cancel</AlertDialogCancel>
-                      <AlertDialogAction variant="destructive" onClick={handleDelete}>
+                      <AlertDialogCancel disabled={deletePlaylist.isPending}>Cancel</AlertDialogCancel>
+                      <AlertDialogAction
+                        variant="destructive"
+                        disabled={deletePlaylist.isPending}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          void handleDelete();
+                        }}
+                      >
                         Delete Playlist
                       </AlertDialogAction>
                     </AlertDialogFooter>
@@ -177,11 +233,15 @@ export function PlaylistDetailView() {
       <VirtualizedSongTable
         songs={songs}
         useRowIndex
+        actionsDisabled={isMutatingTracks}
         maxHeight="calc(100vh - 340px)"
         onReorder={canEdit ? handleReorder : undefined}
         onRemoveAtIndex={
           canEdit
-            ? (idx) => updatePlaylist.mutate({ playlistId: playlist.id, songIndexToRemove: [idx] })
+            ? (idx) => {
+                if (isMutatingTracks) return;
+                updatePlaylist.mutate({ playlistId: playlist.id, songIndexToRemove: [idx] });
+              }
             : undefined
         }
       />
