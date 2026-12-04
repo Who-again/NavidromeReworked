@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::auth::AuthenticatedUser;
-use crate::db::{now_iso, ShareRecord, SubsonicAlbumDto, SubsonicArtistDto, SubsonicSongDto};
+use crate::db::{now_iso, ExpiresUpdate, ShareRecord, SubsonicAlbumDto, SubsonicArtistDto, SubsonicSongDto, UpdateShareOutcome};
 use crate::plugins::ServerEvent;
 use crate::scanner::read_lyrics_for_song;
 use crate::subsonic::media::{handle_get_cover_art, handle_stream_or_download, safe_resolve_music_path, serve_raw_audio_file};
@@ -209,6 +209,9 @@ pub async fn handle_endpoint(
         ),
 
         "startscan" => {
+            if !user.is_admin {
+                return subsonic_error(format, 50, "Admin privileges required");
+            }
             let status = state.scanner.start_background_scan().await;
             subsonic_ok(format, json!({ "scanStatus": status }))
         }
@@ -775,6 +778,9 @@ pub async fn handle_endpoint(
         }
 
         "createinternetradiostation" => {
+            if !user.is_admin {
+                return subsonic_error(format, 50, "Admin privileges required");
+            }
             let Some(stream_url) = params.get_non_empty("streamUrl") else {
                 return subsonic_error(format, 10, "Missing required parameter 'streamUrl'");
             };
@@ -789,6 +795,9 @@ pub async fn handle_endpoint(
         }
 
         "updateinternetradiostation" => {
+            if !user.is_admin {
+                return subsonic_error(format, 50, "Admin privileges required");
+            }
             let Some(id) = params.get_non_empty("id") else {
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
@@ -807,6 +816,9 @@ pub async fn handle_endpoint(
         }
 
         "deleteinternetradiostation" => {
+            if !user.is_admin {
+                return subsonic_error(format, 50, "Admin privileges required");
+            }
             let Some(id) = params.get_non_empty("id") else {
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
@@ -861,16 +873,25 @@ pub async fn handle_endpoint(
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
             let description = params.get_non_empty("description");
-            let expires_iso = params.get_u64("expires").and_then(|ms| {
-                DateTime::from_timestamp_millis(ms as i64)
-                    .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            });
+            let expires = match params.get_u64("expires") {
+                Some(0) => ExpiresUpdate::Clear,
+                Some(ms) => match i64::try_from(ms).ok().and_then(DateTime::from_timestamp_millis) {
+                    Some(dt) => ExpiresUpdate::Set(
+                        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    ),
+                    None => return subsonic_error(format, 10, "Invalid 'expires' timestamp"),
+                },
+                None => ExpiresUpdate::Keep,
+            };
             match state
                 .db
-                .update_share(id, description, expires_iso.as_deref())
+                .update_share(&user.id, user.is_admin, id, description, expires)
             {
-                Ok(true) => subsonic_ok(format, json!({})),
-                Ok(false) => subsonic_error(format, 70, "Share not found"),
+                Ok(UpdateShareOutcome::Updated) => subsonic_ok(format, json!({})),
+                Ok(UpdateShareOutcome::NotFound) => subsonic_error(format, 70, "Share not found"),
+                Ok(UpdateShareOutcome::Forbidden) => {
+                    subsonic_error(format, 50, "Not authorized to update this share")
+                }
                 Err(e) => subsonic_error(format, 0, e),
             }
         }

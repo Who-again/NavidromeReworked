@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -44,6 +44,27 @@ pub enum RegisterError {
     Forbidden(String),
     Conflict(String),
     Internal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitialSetupError {
+    AlreadyInitialized,
+    BadRequest(String),
+    Internal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpiresUpdate {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateShareOutcome {
+    Updated,
+    NotFound,
+    Forbidden,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -730,6 +751,58 @@ impl Database {
         })
     }
 
+    pub fn create_initial_admin_if_empty(
+        &self,
+        username: &str,
+        password_enc: &str,
+        email: Option<&str>,
+    ) -> Result<UserRecord, InitialSetupError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(InitialSetupError::BadRequest(
+                "Username must be 1..64 characters".to_string(),
+            ));
+        }
+        let clean_email = email.map(str::trim).filter(|s| !s.is_empty());
+        let now = now_iso();
+        let id = format!("u-{}", uuid::Uuid::new_v4());
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| InitialSetupError::Internal(e.to_string()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| InitialSetupError::Internal(e.to_string()))?;
+
+        let count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .map_err(|e| InitialSetupError::Internal(e.to_string()))?;
+        if count > 0 {
+            return Err(InitialSetupError::AlreadyInitialized);
+        }
+
+        tx.execute(
+            "INSERT INTO users (id, username, password_enc, email, is_admin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+            params![id, trimmed, password_enc, clean_email, now, now],
+        )
+        .map_err(|e| InitialSetupError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| InitialSetupError::Internal(e.to_string()))?;
+
+        Ok(UserRecord {
+            id,
+            username: trimmed.to_string(),
+            password_enc: password_enc.to_string(),
+            email: clean_email.map(str::to_string),
+            is_admin: true,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
     pub fn update_user(
         &self,
         id: &str,
@@ -737,40 +810,107 @@ impl Database {
         email: Option<Option<&str>>,
         is_admin: Option<bool>,
     ) -> Result<Option<UserRecord>, String> {
-        let Some(existing) = self.find_user_by_id(id)? else {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+
+        let existing: Option<UserRecord> = tx
+            .query_row(
+                "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
+                 FROM users WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(UserRecord {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        password_enc: r.get(2)?,
+                        email: r.get(3)?,
+                        is_admin: r.get::<_, i64>(4)? != 0,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(existing) = existing else {
             return Ok(None);
         };
-        let next_pw = password_enc.unwrap_or(&existing.password_enc);
+
+        let next_pw = password_enc.unwrap_or(&existing.password_enc).to_string();
         let next_email = match email {
             Some(v) => v.map(str::to_string),
             None => existing.email.clone(),
         };
         let next_admin = is_admin.unwrap_or(existing.is_admin);
-        if existing.is_admin && !next_admin && self.admin_count()? <= 1 {
-            return Err("Cannot remove admin role from the last admin user".to_string());
+        if existing.is_admin && !next_admin {
+            let admin_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM users WHERE is_admin = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if admin_count <= 1 {
+                return Err("Cannot remove admin role from the last admin user".to_string());
+            }
         }
+
         let now = now_iso();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
+        tx.execute(
             "UPDATE users SET password_enc = ?1, email = ?2, is_admin = ?3, updated_at = ?4 WHERE id = ?5",
             params![next_pw, next_email, next_admin as i64, now, id],
         )
         .map_err(|e| e.to_string())?;
-        drop(conn);
-        self.find_user_by_id(id)
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(Some(UserRecord {
+            id: existing.id,
+            username: existing.username,
+            password_enc: next_pw,
+            email: next_email,
+            is_admin: next_admin,
+            created_at: existing.created_at,
+            updated_at: now,
+        }))
     }
 
     pub fn delete_user(&self, id: &str) -> Result<bool, String> {
-        let Some(existing) = self.find_user_by_id(id)? else {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+
+        let existing_is_admin: Option<bool> = tx
+            .query_row(
+                "SELECT is_admin FROM users WHERE id = ?1",
+                params![id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(is_admin) = existing_is_admin else {
             return Ok(false);
         };
-        if existing.is_admin && self.admin_count()? <= 1 {
-            return Err("Cannot delete the last admin user".to_string());
+
+        if is_admin {
+            let admin_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM users WHERE is_admin = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if admin_count <= 1 {
+                return Err("Cannot delete the last admin user".to_string());
+            }
         }
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let changed = conn
+
+        let changed = tx
             .execute("DELETE FROM users WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(changed > 0)
     }
 
@@ -2875,15 +3015,57 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    pub fn update_share(&self, id: &str, description: Option<&str>, expires: Option<&str>) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let changed = conn
-            .execute(
-                "UPDATE shares SET description = COALESCE(?1, description), expires_at = COALESCE(?2, expires_at) WHERE id = ?3",
-                params![description, expires, id],
-            )
+    pub fn update_share(
+        &self,
+        user_id: &str,
+        is_admin: bool,
+        id: &str,
+        description: Option<&str>,
+        expires: ExpiresUpdate,
+    ) -> Result<UpdateShareOutcome, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        Ok(changed > 0)
+
+        let owner_id: Option<String> = tx
+            .query_row("SELECT user_id FROM shares WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(owner_id) = owner_id else {
+            return Ok(UpdateShareOutcome::NotFound);
+        };
+        if !is_admin && owner_id != user_id {
+            return Ok(UpdateShareOutcome::Forbidden);
+        }
+
+        match expires {
+            ExpiresUpdate::Keep => {
+                tx.execute(
+                    "UPDATE shares SET description = COALESCE(?1, description) WHERE id = ?2",
+                    params![description, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            ExpiresUpdate::Clear => {
+                tx.execute(
+                    "UPDATE shares SET description = COALESCE(?1, description), expires_at = NULL WHERE id = ?2",
+                    params![description, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            ExpiresUpdate::Set(ref ts) => {
+                tx.execute(
+                    "UPDATE shares SET description = COALESCE(?1, description), expires_at = ?2 WHERE id = ?3",
+                    params![description, ts, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(UpdateShareOutcome::Updated)
     }
 
     pub fn delete_share(&self, user_id: &str, is_admin: bool, id: &str) -> Result<bool, String> {
@@ -2979,5 +3161,125 @@ fn build_fts_query(raw: &str) -> Option<String> {
         None
     } else {
         Some(terms.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_and_delete_user_protect_last_admin() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-admin-test-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let admin1 = db.create_user("admin1", "enc1", None, true).unwrap();
+        let member = db.create_user("member1", "enc2", None, false).unwrap();
+
+        // Cannot demote or delete the last admin
+        assert!(db.update_user(&admin1.id, None, None, Some(false)).is_err());
+        assert!(db.delete_user(&admin1.id).is_err());
+
+        // Non-admin deletion succeeds
+        assert!(db.delete_user(&member.id).unwrap());
+
+        // Promoting a second admin allows demoting/deleting the first
+        let admin2 = db.create_user("admin2", "enc3", None, true).unwrap();
+        let demoted = db
+            .update_user(&admin1.id, None, None, Some(false))
+            .unwrap()
+            .unwrap();
+        assert!(!demoted.is_admin);
+        assert!(db.delete_user(&admin1.id).unwrap());
+        assert!(db.delete_user(&admin2.id).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn create_initial_admin_if_empty_is_atomic_under_concurrent_calls() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-init-race-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let db_c = db.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                db_c.create_initial_admin_if_empty(&format!("admin_{i}"), "enc_pw", None)
+            }));
+        }
+
+        let mut successes = 0usize;
+        let mut already_init = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(u) => {
+                    assert!(u.is_admin);
+                    successes += 1;
+                }
+                Err(InitialSetupError::AlreadyInitialized) => already_init += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(already_init, 5);
+        assert_eq!(db.user_count().unwrap(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_share_enforces_ownership_and_expires_modes() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-share-test-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let admin = db.create_user("admin", "enc1", None, true).unwrap();
+        let member = db.create_user("member", "enc2", None, false).unwrap();
+
+        let share = db
+            .create_share(
+                &admin.id,
+                &["tr-1".to_string()],
+                Some("Initial"),
+                Some("2030-01-01T00:00:00Z".to_string()),
+            )
+            .unwrap();
+
+        // Missing share -> NotFound
+        assert_eq!(
+            db.update_share(&admin.id, true, "sh-missing", None, ExpiresUpdate::Keep)
+                .unwrap(),
+            UpdateShareOutcome::NotFound
+        );
+
+        // Non-owner non-admin -> Forbidden
+        assert_eq!(
+            db.update_share(&member.id, false, &share.id, Some("Hacked"), ExpiresUpdate::Keep)
+                .unwrap(),
+            UpdateShareOutcome::Forbidden
+        );
+
+        // Owner Keep preserves expires_at
+        assert_eq!(
+            db.update_share(&admin.id, false, &share.id, Some("Updated"), ExpiresUpdate::Keep)
+                .unwrap(),
+            UpdateShareOutcome::Updated
+        );
+        let after_keep = db.get_share(&share.id).unwrap().unwrap();
+        assert_eq!(after_keep.description.as_deref(), Some("Updated"));
+        assert_eq!(after_keep.expires.as_deref(), Some("2030-01-01T00:00:00Z"));
+
+        // Clear sets expires_at = NULL
+        assert_eq!(
+            db.update_share(&admin.id, false, &share.id, None, ExpiresUpdate::Clear)
+                .unwrap(),
+            UpdateShareOutcome::Updated
+        );
+        let after_clear = db.get_share(&share.id).unwrap().unwrap();
+        assert_eq!(after_clear.description.as_deref(), Some("Updated"));
+        assert_eq!(after_clear.expires, None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

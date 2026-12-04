@@ -1433,3 +1433,501 @@ async fn auth_setup_invites_registration_self_service_and_admin_rbac() {
     let api_404_json: Value = api_404.json().await.unwrap();
     assert_eq!(api_404_json["error"], "API route not found");
 }
+
+#[tokio::test]
+async fn subsonic_rbac_radio_scan_and_share_ownership_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-rbac-share-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("RBAC Artist").join("RBAC Album");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let cover_png = sandbox.path().join("cover.png");
+    create_test_png(&cover_png);
+    let track1 = album_dir.join("01 - RBAC Track.mp3");
+    generate_fixture_mp3(
+        &track1,
+        &cover_png,
+        "RBAC Artist",
+        "RBAC Album",
+        "RBAC Track",
+        "1",
+    );
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    let scan_res = state.scanner.run_full_scan().await.unwrap();
+    assert_eq!(scan_res.count, 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Create non-admin member "alice"
+    let create_alice = http
+        .post(format!("{base}/api/admin/users"))
+        .headers(subsonic_headers("admin", "admin123"))
+        .json(&json!({ "username": "alice", "password": "alicepass", "isAdmin": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_alice.status(), reqwest::StatusCode::CREATED);
+
+    // Find song id
+    let mut s_params = subsonic_qs("admin", "admin123", "json");
+    s_params.push(("query".into(), "".into()));
+    let s_res: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&s_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let song_id = s_res["subsonic-response"]["searchResult3"]["song"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Admin creates a radio station
+    let mut cr_params = subsonic_qs("admin", "admin123", "json");
+    cr_params.push(("name".into(), "Admin FM".into()));
+    cr_params.push(("streamUrl".into(), "https://example.com/admin.mp3".into()));
+    let cr_res: Value = http
+        .get(format!("{base}/rest/createInternetRadioStation.view"))
+        .query(&cr_params)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cr_res["subsonic-response"]["status"], "ok");
+
+    let radios: Value = http
+        .get(format!("{base}/rest/getInternetRadioStations.view"))
+        .query(&subsonic_qs("alice", "alicepass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(radios["subsonic-response"]["status"], "ok");
+    let radio_id = radios["subsonic-response"]["internetRadioStations"]["internetRadioStation"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Non-admin receives Subsonic error 50 on startScan & radio writes
+    let scan_deny: Value = http
+        .get(format!("{base}/rest/startScan.view"))
+        .query(&subsonic_qs("alice", "alicepass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scan_deny["subsonic-response"]["status"], "failed");
+    assert_eq!(scan_deny["subsonic-response"]["error"]["code"], 50);
+
+    let mut alice_cr = subsonic_qs("alice", "alicepass", "json");
+    alice_cr.push(("name".into(), "Rogue FM".into()));
+    alice_cr.push(("streamUrl".into(), "https://example.com/rogue.mp3".into()));
+    let cr_deny: Value = http
+        .get(format!("{base}/rest/createInternetRadioStation.view"))
+        .query(&alice_cr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cr_deny["subsonic-response"]["status"], "failed");
+    assert_eq!(cr_deny["subsonic-response"]["error"]["code"], 50);
+
+    let mut alice_ur = subsonic_qs("alice", "alicepass", "json");
+    alice_ur.push(("id".into(), radio_id.clone()));
+    alice_ur.push(("name".into(), "Hijacked FM".into()));
+    alice_ur.push(("streamUrl".into(), "https://example.com/hijacked.mp3".into()));
+    let ur_deny: Value = http
+        .get(format!("{base}/rest/updateInternetRadioStation.view"))
+        .query(&alice_ur)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ur_deny["subsonic-response"]["status"], "failed");
+    assert_eq!(ur_deny["subsonic-response"]["error"]["code"], 50);
+
+    let mut alice_dr = subsonic_qs("alice", "alicepass", "json");
+    alice_dr.push(("id".into(), radio_id));
+    let dr_deny: Value = http
+        .get(format!("{base}/rest/deleteInternetRadioStation.view"))
+        .query(&alice_dr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dr_deny["subsonic-response"]["status"], "failed");
+    assert_eq!(dr_deny["subsonic-response"]["error"]["code"], 50);
+
+    // Admin creates a share; non-admin gets Subsonic error 50 on updateShare
+    let mut admin_share_qs = subsonic_qs("admin", "admin123", "json");
+    admin_share_qs.push(("id".into(), song_id.clone()));
+    admin_share_qs.push(("description".into(), "Admin Share".into()));
+    let admin_share: Value = http
+        .get(format!("{base}/rest/createShare.view"))
+        .query(&admin_share_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_share_id = admin_share["subsonic-response"]["shares"]["share"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut alice_ush_qs = subsonic_qs("alice", "alicepass", "json");
+    alice_ush_qs.push(("id".into(), admin_share_id));
+    alice_ush_qs.push(("description".into(), "Hacked".into()));
+    let ush_deny: Value = http
+        .get(format!("{base}/rest/updateShare.view"))
+        .query(&alice_ush_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ush_deny["subsonic-response"]["status"], "failed");
+    assert_eq!(ush_deny["subsonic-response"]["error"]["code"], 50);
+
+    // Share owner creates an expired share, then clears expiration with expires=0
+    let mut alice_share_qs = subsonic_qs("alice", "alicepass", "json");
+    alice_share_qs.push(("id".into(), song_id));
+    alice_share_qs.push(("description".into(), "Temp Share".into()));
+    alice_share_qs.push(("expires".into(), "1000".into()));
+    let alice_share: Value = http
+        .get(format!("{base}/rest/createShare.view"))
+        .query(&alice_share_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_share_id = alice_share["subsonic-response"]["shares"]["share"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let expired_res = http
+        .get(format!("{base}/share/{alice_share_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_res.status(), reqwest::StatusCode::GONE);
+
+    let mut clear_exp_qs = subsonic_qs("alice", "alicepass", "json");
+    clear_exp_qs.push(("id".into(), alice_share_id.clone()));
+    clear_exp_qs.push(("expires".into(), "0".into()));
+    let clear_exp_res: Value = http
+        .get(format!("{base}/rest/updateShare.view"))
+        .query(&clear_exp_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_exp_res["subsonic-response"]["status"], "ok");
+
+    let unexp_res = http
+        .get(format!("{base}/share/{alice_share_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unexp_res.status(), reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ytdlp_ssrf_per_user_isolation_redaction_and_remote_fallback_e2e() {
+    use axum::routing::get;
+
+    // Mock legacy Navidrome server for remote fallback test
+    let mock_navidrome = Router::new().route(
+        "/rest/ping.view",
+        get(|| async { Json(json!({ "subsonic-response": { "status": "ok" } })) }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_navidrome).await;
+    });
+    let mock_url = format!("http://{mock_addr}");
+
+    let sandbox = TempDirGuard::new("nd-ytdlp-sec-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&music_dir).unwrap();
+
+    let mut cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    cfg.internal_navidrome_url = Some(mock_url);
+    cfg.ytdlp_path = "nonexistent-ytdlp-bin-for-test".to_string();
+    let (app, _state) = build_app(cfg).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Create non-admin user alice
+    let create_alice = http
+        .post(format!("{base}/api/admin/users"))
+        .headers(subsonic_headers("admin", "admin123"))
+        .json(&json!({ "username": "alice", "password": "alicepass", "isAdmin": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_alice.status(), reqwest::StatusCode::CREATED);
+
+    // 1. Status redaction: admin sees musicLibraryPath and internalNavidromeUrl; non-admin gets redacted
+    let admin_status: Value = http
+        .get(format!("{base}/api/ytdlp/status"))
+        .headers(subsonic_headers("admin", "admin123"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!admin_status["musicLibraryPath"].as_str().unwrap().is_empty());
+    assert!(admin_status["internalNavidromeUrl"].is_string());
+
+    let alice_status_resp = http
+        .get(format!("{base}/api/ytdlp/status"))
+        .headers(subsonic_headers("alice", "alicepass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_status_resp.status(), reqwest::StatusCode::OK);
+    let alice_status: Value = alice_status_resp.json().await.unwrap();
+    assert_eq!(alice_status["musicLibraryPath"], "");
+    assert!(alice_status["internalNavidromeUrl"].is_null());
+
+    // 2. SSRF blocking on /api/ytdlp/inspect and /api/ytdlp/download -> 400
+    for bad_url in ["http://127.0.0.1:4533", "http://169.254.169.254/latest/meta-data/"] {
+        let inspect_res = http
+            .post(format!("{base}/api/ytdlp/inspect"))
+            .headers(subsonic_headers("alice", "alicepass"))
+            .json(&json!({ "url": bad_url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect_res.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 on /inspect for {bad_url}"
+        );
+
+        let dl_res = http
+            .post(format!("{base}/api/ytdlp/download"))
+            .headers(subsonic_headers("alice", "alicepass"))
+            .json(&json!({
+                "url": bad_url,
+                "artist": "Test Artist",
+                "album": "Test Album",
+                "title": "Test Track",
+                "options": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            dl_res.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 on /download for {bad_url}"
+        );
+    }
+
+    // 3. Per-user job isolation: admin enqueues job, alice cannot see or cancel it
+    let admin_dl = http
+        .post(format!("{base}/api/ytdlp/download"))
+        .headers(subsonic_headers("admin", "admin123"))
+        .json(&json!({
+            "url": "https://music.youtube.com/watch?v=123",
+            "artist": "Admin Artist",
+            "album": "Admin Album",
+            "title": "Admin Track",
+            "options": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_dl.status(), reqwest::StatusCode::ACCEPTED);
+    let admin_job_id = admin_dl.json::<Value>().await.unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let alice_jobs: Value = http
+        .get(format!("{base}/api/ytdlp/jobs"))
+        .headers(subsonic_headers("alice", "alicepass"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_jobs["jobs"].as_array().unwrap().len(),
+        0,
+        "non-admin should not see admin jobs"
+    );
+
+    let alice_cancel = http
+        .delete(format!("{base}/api/ytdlp/jobs/{admin_job_id}"))
+        .headers(subsonic_headers("alice", "alicepass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_cancel.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Admin still sees their job
+    let admin_jobs: Value = http
+        .get(format!("{base}/api/ytdlp/jobs"))
+        .headers(subsonic_headers("admin", "admin123"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_jobs["jobs"].as_array().unwrap().len(), 1);
+
+    // 3b. SSE /api/ytdlp/events filters initial snapshot & live events per user
+    let mut sse_resp = http
+        .get(format!("{base}/api/ytdlp/events"))
+        .headers(subsonic_headers("alice", "alicepass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let first_chunk = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        sse_resp.chunk(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let sse_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        sse_text.contains(r#""jobs":[]"#),
+        "expected empty initial SSE snapshot for non-admin, got: {sse_text}"
+    );
+    assert!(
+        !sse_text.contains(&admin_job_id),
+        "non-admin SSE leaked admin job id"
+    );
+
+    // Trigger another admin job while alice's SSE stream is open, then trigger alice's own job
+    let admin_dl2 = http
+        .post(format!("{base}/api/ytdlp/download"))
+        .headers(subsonic_headers("admin", "admin123"))
+        .json(&json!({
+            "url": "https://music.youtube.com/watch?v=456",
+            "artist": "Admin Artist 2",
+            "album": "Admin Album 2",
+            "title": "Admin Secret Track",
+            "options": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_dl2.status(), reqwest::StatusCode::ACCEPTED);
+    let admin_job2_id = admin_dl2.json::<Value>().await.unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let alice_dl = http
+        .post(format!("{base}/api/ytdlp/download"))
+        .headers(subsonic_headers("alice", "alicepass"))
+        .json(&json!({
+            "url": "https://music.youtube.com/watch?v=789",
+            "artist": "Alice Artist",
+            "album": "Alice Album",
+            "title": "Alice Own Track",
+            "options": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_dl.status(), reqwest::StatusCode::ACCEPTED);
+    let alice_job_id = alice_dl.json::<Value>().await.unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut collected_sse = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !collected_sse.contains(&alice_job_id) {
+        if let Ok(Ok(Some(chunk))) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sse_resp.chunk(),
+        )
+        .await
+        {
+            collected_sse.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        collected_sse.contains(&alice_job_id),
+        "expected alice to receive her own job over SSE"
+    );
+    assert!(
+        !collected_sse.contains(&admin_job2_id) && !collected_sse.contains("Admin Secret Track"),
+        "non-admin SSE leaked admin's live job event: {collected_sse}"
+    );
+    drop(sse_resp);
+
+    // 4. Remote fallback user is ALWAYS non-admin (isAdmin: false, 403 on /api/admin/users)
+    let remote_me_res = http
+        .get(format!("{base}/api/auth/me"))
+        .headers(subsonic_headers("remote_ghost", "remotepass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_me_res.status(), reqwest::StatusCode::OK);
+    let remote_me: Value = remote_me_res.json().await.unwrap();
+    assert_eq!(remote_me["user"]["isAdmin"], false);
+    assert_eq!(remote_me["user"]["isRemote"], true);
+
+    let remote_admin_res = http
+        .get(format!("{base}/api/admin/users"))
+        .headers(subsonic_headers("remote_ghost", "remotepass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_admin_res.status(), reqwest::StatusCode::FORBIDDEN);
+}

@@ -16,9 +16,10 @@ use serde_json::json;
 use tokio::sync::RwLock;
 use url::Url;
 
-use crate::db::{Database, RegisterError};
+use crate::db::{Database, InitialSetupError, RegisterError};
 
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(60 * 5);
+const MAX_REMOTE_CACHE_ENTRIES: usize = 512;
 pub const SETTING_ALLOW_PUBLIC_SIGNUP: &str = "allow_public_signup";
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,9 +78,6 @@ impl AuthService {
         admin_user: Option<&str>,
         admin_pass: Option<&str>,
     ) -> Result<bool, String> {
-        if self.db.user_count()? > 0 {
-            return Ok(false);
-        }
         let (Some(user), Some(pass)) = (admin_user, admin_pass) else {
             return Ok(false);
         };
@@ -87,9 +85,15 @@ impl AuthService {
         if user.is_empty() || pass.is_empty() {
             return Ok(false);
         }
+        if self.db.user_count()? > 0 {
+            return Ok(false);
+        }
         let enc = self.encrypt_password(pass)?;
-        self.db.create_user(user, &enc, None, true)?;
-        Ok(true)
+        match self.db.create_initial_admin_if_empty(user, &enc, None) {
+            Ok(_) => Ok(true),
+            Err(InitialSetupError::AlreadyInitialized) => Ok(false),
+            Err(InitialSetupError::BadRequest(msg) | InitialSetupError::Internal(msg)) => Err(msg),
+        }
     }
 
     pub fn verify_credentials(
@@ -203,15 +207,23 @@ impl AuthService {
 
         {
             let mut cache = self.remote_cache.write().await;
-            if cache.len() > 256 {
-                let cutoff = Instant::now();
-                cache.retain(|_, v| v.expires_at > cutoff);
+            let cutoff = Instant::now();
+            cache.retain(|_, v| v.expires_at > cutoff);
+            while cache.len() >= MAX_REMOTE_CACHE_ENTRIES {
+                let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest_key);
             }
             cache.insert(
                 cache_key,
                 RemoteCacheEntry {
                     ok,
-                    expires_at: Instant::now() + REMOTE_CACHE_TTL,
+                    expires_at: cutoff + REMOTE_CACHE_TTL,
                 },
             );
         }
@@ -366,7 +378,7 @@ pub async fn api_auth_middleware(
                                 id: format!("remote:{uname}"),
                                 username: uname,
                                 email: None,
-                                is_admin: true,
+                                is_admin: false,
                             });
                             return next.run(req).await;
                         }
@@ -478,12 +490,6 @@ pub async fn auth_setup_handler(
     State(auth): State<AuthService>,
     Json(body): Json<SetupBody>,
 ) -> Response {
-    let Ok(count) = auth.db.user_count() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to check user state");
-    };
-    if count > 0 {
-        return json_error(StatusCode::CONFLICT, "Server is already initialized");
-    }
     if body.username.trim().is_empty() || body.password.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Username and password are required");
     }
@@ -500,10 +506,16 @@ pub async fn auth_setup_handler(
 
     match auth
         .db
-        .create_user(&body.username, &enc, clean_email, true)
+        .create_initial_admin_if_empty(&body.username, &enc, clean_email)
     {
         Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(InitialSetupError::AlreadyInitialized) => {
+            json_error(StatusCode::CONFLICT, "Server is already initialized")
+        }
+        Err(InitialSetupError::BadRequest(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(InitialSetupError::Internal(msg)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
     }
 }
 
@@ -901,6 +913,88 @@ mod tests {
             "expected Z suffix in expires_at, got {expires_at}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn remote_cache_is_bounded_to_512_entries() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let mock_app = axum::Router::new().route(
+            "/rest/ping.view",
+            get(|| async { Json(json!({ "subsonic-response": { "status": "ok" } })) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("nd-remote-cache-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let mock_url = format!("http://{addr}");
+        let auth = AuthService::new(db, [0x7au8; 32], Some(mock_url));
+
+        for i in 0..520 {
+            let ok = auth
+                .verify_remote_fallback(None, &format!("user-{i}"), "tok", "salt")
+                .await
+                .unwrap();
+            assert!(ok);
+        }
+
+        let len = auth.remote_cache.read().await.len();
+        assert!(
+            len <= 512,
+            "expected remote_cache to be bounded <= 512 entries, got {len}"
+        );
+
+        // Verify expired entries are pruned first and earliest-expiring entry is evicted when full
+        {
+            let mut cache = auth.remote_cache.write().await;
+            cache.clear();
+            let now = Instant::now();
+            cache.insert(
+                "expired".to_string(),
+                RemoteCacheEntry {
+                    ok: true,
+                    expires_at: now - Duration::from_secs(1),
+                },
+            );
+            for i in 0..511 {
+                cache.insert(
+                    format!("live-{i}"),
+                    RemoteCacheEntry {
+                        ok: true,
+                        expires_at: now + Duration::from_secs(100 + i as u64),
+                    },
+                );
+            }
+            // Now len is 512 (1 expired + 511 live). Calling verify_remote_fallback prunes "expired" -> 511 < 512, keeps all live-*!
+        }
+        assert!(auth
+            .verify_remote_fallback(None, "fresh-user", "tok", "salt")
+            .await
+            .unwrap());
+        {
+            let cache = auth.remote_cache.read().await;
+            assert_eq!(cache.len(), 512);
+            assert!(!cache.contains_key("expired"));
+            assert!(cache.contains_key("live-0"));
+        }
+
+        // Next insert with all 512 live evicts live-0 (earliest expiring)
+        assert!(auth
+            .verify_remote_fallback(None, "evictor-user", "tok", "salt")
+            .await
+            .unwrap());
+        {
+            let cache = auth.remote_cache.read().await;
+            assert_eq!(cache.len(), 512);
+            assert!(!cache.contains_key("live-0"));
+            assert!(cache.contains_key("live-1"));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::db::now_iso;
@@ -75,6 +76,8 @@ pub enum JobStatus {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadJob {
     pub id: String,
+    #[serde(skip)]
+    pub owner_id: String,
     pub url: String,
     pub artist: String,
     pub album: String,
@@ -149,12 +152,97 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0 // 0.0.0.0/8 (this network / unspecified)
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let seg = ip.segments();
+    if seg[0..6] == [0, 0, 0, 0, 0, 0] {
+        // Unspecified (::), loopback (::1), and deprecated IPv4-compatible (::a.b.c.d)
+        let v4 = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        return ip.is_loopback() || ip.is_unspecified() || is_forbidden_ipv4(v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+}
+
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
 pub fn assert_safe_remote_url(raw_url: &str) -> Result<String, String> {
     let parsed = Url::parse(raw_url.trim()).map_err(|_| "Invalid URL".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http:// and https:// URLs are allowed".to_string());
     }
+    match parsed.host() {
+        None => return Err("URL must include a valid host".to_string()),
+        Some(Host::Ipv4(ip)) => {
+            if is_forbidden_ipv4(ip) {
+                return Err("Access to private or loopback IP addresses is not allowed".to_string());
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            if is_forbidden_ipv6(ip) {
+                return Err("Access to private or loopback IPv6 addresses is not allowed".to_string());
+            }
+        }
+        Some(Host::Domain(domain)) => {
+            let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty()
+                || clean == "localhost"
+                || clean.ends_with(".localhost")
+                || clean.ends_with(".local")
+                || clean.ends_with(".internal")
+            {
+                return Err("Access to local or internal hosts is not allowed".to_string());
+            }
+        }
+    }
     Ok(parsed.to_string())
+}
+
+pub async fn validate_safe_remote_url(raw_url: &str) -> Result<String, String> {
+    let safe = assert_safe_remote_url(raw_url)?;
+    let parsed = Url::parse(&safe).map_err(|_| "Invalid URL".to_string())?;
+    if let Some(Host::Domain(domain)) = parsed.host() {
+        let clean = domain.trim_end_matches('.');
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = tokio::net::lookup_host((clean, port)).await {
+            for addr in addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err("URL resolves to a restricted network address".to_string());
+                }
+            }
+        }
+    }
+    Ok(safe)
 }
 
 fn build_hidden_command(bin: &str) -> Command {
@@ -331,7 +419,7 @@ pub async fn inspect_url(
     raw_url: &str,
     mode: InspectMode,
 ) -> Result<InspectResult, String> {
-    let safe_url = assert_safe_remote_url(raw_url)?;
+    let safe_url = validate_safe_remote_url(raw_url).await?;
     let info = classify_youtube_url(&safe_url);
     let effective_mode = match mode {
         InspectMode::Single => "single",
@@ -543,6 +631,17 @@ impl YtdlpJobManager {
         list
     }
 
+    pub async fn list_jobs_for_user(&self, user_id: &str, is_admin: bool) -> Vec<DownloadJob> {
+        let map = self.jobs.read().await;
+        let mut list: Vec<DownloadJob> = map
+            .values()
+            .filter(|j| is_admin || j.owner_id == user_id)
+            .cloned()
+            .collect();
+        list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        list
+    }
+
     fn emit_job(&self, job: &DownloadJob) {
         let _ = self.events_tx.send(JobEvent::Job(Box::new(job.clone())));
     }
@@ -552,8 +651,12 @@ impl YtdlpJobManager {
         let _ = self.events_tx.send(JobEvent::Snapshot(list));
     }
 
-    pub async fn enqueue(&self, input: EnqueueDownloadInput) -> Result<DownloadJob, String> {
-        let safe_url = assert_safe_remote_url(&input.url)?;
+    pub async fn enqueue(
+        &self,
+        input: EnqueueDownloadInput,
+        owner_id: String,
+    ) -> Result<DownloadJob, String> {
+        let safe_url = validate_safe_remote_url(&input.url).await?;
         let now = now_ms();
         let artist = input.artist.trim();
         let album = input.album.trim();
@@ -561,6 +664,7 @@ impl YtdlpJobManager {
 
         let job = DownloadJob {
             id: Uuid::new_v4().to_string(),
+            owner_id,
             url: safe_url,
             artist: if artist.is_empty() { "Unknown Artist" } else { artist }.to_string(),
             album: if album.is_empty() { "Singles" } else { album }.to_string(),
@@ -598,11 +702,7 @@ impl YtdlpJobManager {
         Ok(job)
     }
 
-    pub async fn cancel(&self, job_id: &str) -> bool {
-        if let Some(tx) = self.cancel_senders.lock().await.remove(job_id) {
-            let _ = tx.send(());
-        }
-
+    pub async fn cancel_for_user(&self, job_id: &str, user_id: &str, is_admin: bool) -> bool {
         let mut deleted_finished = false;
         let mut updated_active: Option<DownloadJob> = None;
 
@@ -611,6 +711,9 @@ impl YtdlpJobManager {
             let Some(job) = map.get_mut(job_id) else {
                 return false;
             };
+            if !is_admin && job.owner_id != user_id {
+                return false;
+            }
             match job.status {
                 JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing => {
                     job.status = JobStatus::Cancelled;
@@ -625,6 +728,10 @@ impl YtdlpJobManager {
             }
         }
 
+        if let Some(tx) = self.cancel_senders.lock().await.remove(job_id) {
+            let _ = tx.send(());
+        }
+
         if let Some(job) = updated_active {
             self.emit_job(&job);
         } else if deleted_finished {
@@ -633,7 +740,7 @@ impl YtdlpJobManager {
         true
     }
 
-    pub async fn clear_finished(&self) -> usize {
+    pub async fn clear_finished_for_user(&self, user_id: &str, is_admin: bool) -> usize {
         let mut cleared = 0usize;
         {
             let mut map = self.jobs.write().await;
@@ -642,7 +749,8 @@ impl YtdlpJobManager {
                     job.status,
                     JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
                 );
-                if is_finished {
+                let visible_owner = is_admin || job.owner_id == user_id;
+                if is_finished && visible_owner {
                     cleared += 1;
                     false
                 } else {
@@ -696,6 +804,16 @@ impl YtdlpJobManager {
         let Some(job_snapshot) = self.jobs.read().await.get(&job_id).cloned() else {
             return;
         };
+
+        if let Err(e) = validate_safe_remote_url(&job_snapshot.url).await {
+            self.update_job(&job_id, |j| {
+                j.status = JobStatus::Failed;
+                j.stage = "Failed".to_string();
+                j.error = Some(e);
+            })
+            .await;
+            return;
+        }
 
         let target_dir = match resolve_output_directory(
             &self.music_library_path,
@@ -977,6 +1095,135 @@ mod tests {
         );
         assert!(!tmp.join("PAPARAZZI.en-orig.lrc").exists());
         assert!(!tmp.join("PAPARAZZI.en.lrc").exists());
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn assert_safe_remote_url_blocks_ssrf_targets() {
+        let blocked = [
+            "http://127.0.0.1:4533",
+            "http://localhost:8080",
+            "http://sub.localhost/test",
+            "http://localhost./test",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://192.0.2.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+            "http://224.0.0.1/",
+            "http://[::1]:8080/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[2001:db8::1]/",
+            "http://[ff02::1]/",
+            "http://foo.local/",
+            "http://bar.internal/",
+            "ftp://example.com/file.mp3",
+            "file:///etc/passwd",
+        ];
+        for raw in blocked {
+            assert!(
+                assert_safe_remote_url(raw).is_err(),
+                "expected SSRF block for {raw}"
+            );
+        }
+
+        assert!(assert_safe_remote_url("https://music.youtube.com/watch?v=123").is_ok());
+    }
+
+    #[tokio::test]
+    async fn validate_safe_remote_url_blocks_ssrf_and_allows_public_url() {
+        let blocked = [
+            "http://127.0.0.1:4533",
+            "http://localhost:8080",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://foo.local/",
+            "http://bar.internal/",
+        ];
+        for raw in blocked {
+            assert!(
+                validate_safe_remote_url(raw).await.is_err(),
+                "expected validate_safe_remote_url to block {raw}"
+            );
+        }
+
+        assert!(validate_safe_remote_url("https://music.youtube.com/watch?v=123")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ytdlp_job_manager_enforces_per_user_isolation() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-mgr-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "nonexistent-ytdlp-test".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        );
+
+        let make_input = |title: &str| EnqueueDownloadInput {
+            url: "https://music.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            title: title.to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+        };
+
+        let job_admin = mgr
+            .enqueue(make_input("Admin Song"), "u-admin".to_string())
+            .await
+            .unwrap();
+        let job_alice = mgr
+            .enqueue(make_input("Alice Song"), "u-alice".to_string())
+            .await
+            .unwrap();
+
+        // Allow spawned tasks to settle into Failed (missing binary) or Queued
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(mgr.list_jobs_for_user("u-alice", false).await.len(), 1);
+        assert_eq!(mgr.list_jobs_for_user("u-alice", false).await[0].id, job_alice.id);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 2);
+
+        // Non-admin cannot cancel admin's job
+        assert!(!mgr.cancel_for_user(&job_admin.id, "u-alice", false).await);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 2);
+
+        // Mark both finished so clear_finished_for_user can be tested deterministically
+        mgr.update_job(&job_admin.id, |j| j.status = JobStatus::Completed)
+            .await;
+        mgr.update_job(&job_alice.id, |j| j.status = JobStatus::Completed)
+            .await;
+
+        // Alice clearing finished only clears Alice's job
+        let cleared_alice = mgr.clear_finished_for_user("u-alice", false).await;
+        assert_eq!(cleared_alice, 1);
+        assert_eq!(mgr.list_jobs_for_user("u-alice", false).await.len(), 0);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 1);
+
+        // Admin can cancel/clear remaining admin job
+        assert!(mgr.cancel_for_user(&job_admin.id, "u-admin", true).await);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 0);
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
