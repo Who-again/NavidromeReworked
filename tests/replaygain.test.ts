@@ -25,4 +25,20 @@ describe('computeReplayGainLinear', () => {
     const linear = computeReplayGainLinear({ trackGain: -6, trackPeak: 0.5 }, 'track', 3);
     expect(linear).toBeCloseTo(Math.pow(10, -3 / 20), 4);
   });
+
+  it('applies preAmpDb consistently for undefined and empty replayGain and sanitizes NaN preAmpDb', () => {
+    expect(computeReplayGainLinear(undefined, 'track', 3)).toBeCloseTo(Math.pow(10, 3 / 20), 6);
+    expect(computeReplayGainLinear({}, 'track', 3)).toBeCloseTo(Math.pow(10, 3 / 20), 6);
+    expect(computeReplayGainLinear(undefined, 'track', 3)).toBeCloseTo(
+      computeReplayGainLinear({}, 'track', 3),
+      10,
+    );
+
+    expect(computeReplayGainLinear(undefined, 'track', Number.NaN)).toBe(1);
+    expect(computeReplayGainLinear({}, 'track', Number.NaN)).toBe(1);
+    expect(computeReplayGainLinear({ trackGain: -6, trackPeak: 1 }, 'track', Number.NaN)).toBeCloseTo(
+      Math.pow(10, -6 / 20),
+      6,
+    );
+  });
 });
