@@ -150,6 +150,18 @@ fn album_to_v1_child(al: SubsonicAlbumDto) -> Value {
     Value::Object(obj)
 }
 
+fn parse_expires_update(params: &SubsonicParams) -> Result<ExpiresUpdate, &'static str> {
+    match params.get_u64("expires") {
+        Some(0) => Ok(ExpiresUpdate::Clear),
+        Some(ms) => i64::try_from(ms)
+            .ok()
+            .and_then(DateTime::from_timestamp_millis)
+            .map(|dt| ExpiresUpdate::Set(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
+            .ok_or("Invalid 'expires' timestamp"),
+        None => Ok(ExpiresUpdate::Keep),
+    }
+}
+
 fn share_to_json(share: &ShareRecord, base_url: &str, entry: Option<Vec<SubsonicSongDto>>) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), json!(share.id));
@@ -1009,10 +1021,11 @@ pub async fn handle_endpoint(
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             }
             let description = params.get_non_empty("description");
-            let expires_iso = params.get_u64("expires").and_then(|ms| {
-                DateTime::from_timestamp_millis(ms as i64)
-                    .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            });
+            let expires_iso = match parse_expires_update(params) {
+                Ok(ExpiresUpdate::Set(iso)) => Some(iso),
+                Ok(ExpiresUpdate::Clear | ExpiresUpdate::Keep) => None,
+                Err(msg) => return subsonic_error(format, 10, msg),
+            };
             match state
                 .db
                 .create_share(&user.id, &ids, description, expires_iso)
@@ -1034,15 +1047,9 @@ pub async fn handle_endpoint(
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
             let description = params.get_non_empty("description");
-            let expires = match params.get_u64("expires") {
-                Some(0) => ExpiresUpdate::Clear,
-                Some(ms) => match i64::try_from(ms).ok().and_then(DateTime::from_timestamp_millis) {
-                    Some(dt) => ExpiresUpdate::Set(
-                        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    ),
-                    None => return subsonic_error(format, 10, "Invalid 'expires' timestamp"),
-                },
-                None => ExpiresUpdate::Keep,
+            let expires = match parse_expires_update(params) {
+                Ok(exp) => exp,
+                Err(msg) => return subsonic_error(format, 10, msg),
             };
             match state
                 .db

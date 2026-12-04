@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Copy, KeyRound, Link2, Plus, Trash2, UserCheck } from 'lucide-react';
 import { toast } from 'sonner';
+import { copyTextToClipboard } from '@/lib/utils';
 import type { InviteCode } from '@/lib/api/client';
 import {
   useAdminInvitesQuery,
@@ -105,20 +106,18 @@ export function AdminRegistrationTab() {
   };
 
   const handleCopyCode = async (code: string) => {
-    try {
-      await navigator.clipboard.writeText(code);
+    if (await copyTextToClipboard(code)) {
       toast.success(`Copied ${code}`);
-    } catch {
+    } else {
       toast.error('Clipboard copy unavailable');
     }
   };
 
   const handleCopyLink = async (code: string) => {
     const url = `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
-    try {
-      await navigator.clipboard.writeText(url);
+    if (await copyTextToClipboard(url)) {
       toast.success('Copied invite link');
-    } catch {
+    } else {
       toast.error('Clipboard copy unavailable');
     }
   };

@@ -51,6 +51,19 @@ const mockCreateRadioMutateAsync = vi.fn();
 const mockRemoveRadioMutate = vi.fn();
 const mockRemoveRadioPending = { value: false };
 const mockCreateShareMutateAsync = vi.fn();
+const mockAdminInvitesData = {
+  value: [] as Array<{
+    id: string;
+    code: string;
+    label: string | null;
+    createdBy: string;
+    createdByUsername: string | null;
+    maxUses: number | null;
+    useCount: number;
+    expiresAt: string | null;
+    createdAt: string;
+  }>,
+};
 const mockSharesData = {
   value: [] as Array<{
     id: string;
@@ -83,6 +96,14 @@ vi.mock('@/stores/authStore', () => ({
         getSimilarSongs2: mockGetSimilarSongs2,
       }),
     }),
+}));
+
+vi.mock('@/lib/api/queries', () => ({
+  useAdminSettingsQuery: () => ({ data: { allowPublicSignup: false }, isPending: false }),
+  useUpdateAdminSettingsMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useAdminInvitesQuery: () => ({ data: mockAdminInvitesData.value, isPending: false }),
+  useCreateAdminInviteMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useDeleteAdminInviteMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
 vi.mock('@/lib/subsonic/queries', () => ({
@@ -120,6 +141,8 @@ import { ArtistDetailView } from '@/routes/ArtistDetailView';
 import { RadioView } from '@/routes/RadioView';
 import { CreateShareDialog } from '@/components/shared/CreateShareDialog';
 import { SharesView } from '@/routes/SharesView';
+import { AdminRegistrationTab } from '@/components/settings/admin/AdminRegistrationTab';
+import { AppearanceSettingsSection } from '@/components/settings/AppearanceSettingsSection';
 
 function setupDomPolyfills() {
   if (!globalThis.ResizeObserver) {
@@ -150,6 +173,7 @@ describe('Task 16: Security utilities, clipboard fallback, and view hardening', 
     mockRadioStations.value = [];
     mockRemoveRadioPending.value = false;
     mockSharesData.value = [];
+    mockAdminInvitesData.value = [];
     usePlayerStore.setState({
       queue: [],
       originalQueue: [],
@@ -610,6 +634,107 @@ describe('Task 16: Security utilities, clipboard fallback, and view hardening', 
         await Promise.resolve();
       });
       expect(toast.error).toHaveBeenCalledWith('Failed to copy share URL');
+    });
+  });
+
+  describe('AdminRegistrationTab & AppearanceSettingsSection clipboard fallback', () => {
+    it('AdminRegistrationTab copies invite code and link via execCommand("copy") when navigator.clipboard is undefined', async () => {
+      mockAdminInvitesData.value = [
+        {
+          id: 'inv-1',
+          code: 'FAMILY-2026',
+          label: 'Family',
+          createdBy: 'u-admin',
+          createdByUsername: 'admin',
+          maxUses: 5,
+          useCount: 1,
+          expiresAt: null,
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ];
+
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      const execCommandMock = vi.fn().mockReturnValue(true);
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execCommandMock,
+      });
+
+      act(() => {
+        root.render(React.createElement(AdminRegistrationTab));
+      });
+
+      const copyCodeBtn = container.querySelector('button[title="Copy invite code"]') as HTMLButtonElement;
+      const copyLinkBtn = container.querySelector('button[title="Copy direct invite sign-up URL"]') as HTMLButtonElement;
+      expect(copyCodeBtn).toBeTruthy();
+      expect(copyLinkBtn).toBeTruthy();
+
+      await act(async () => {
+        copyCodeBtn.click();
+        await Promise.resolve();
+      });
+      expect(execCommandMock).toHaveBeenCalledWith('copy');
+      expect(toast.success).toHaveBeenCalledWith('Copied FAMILY-2026');
+
+      execCommandMock.mockClear();
+      await act(async () => {
+        copyLinkBtn.click();
+        await Promise.resolve();
+      });
+      expect(execCommandMock).toHaveBeenCalledWith('copy');
+      expect(toast.success).toHaveBeenCalledWith('Copied invite link');
+
+      execCommandMock.mockReturnValue(false);
+      vi.mocked(toast.success).mockClear();
+      await act(async () => {
+        copyCodeBtn.click();
+        await Promise.resolve();
+      });
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith('Clipboard copy unavailable');
+
+      await act(async () => {
+        copyLinkBtn.click();
+        await Promise.resolve();
+      });
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith('Clipboard copy unavailable');
+    });
+
+    it('AppearanceSettingsSection copies theme JSON via execCommand("copy") when navigator.clipboard is undefined', async () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      const execCommandMock = vi.fn().mockReturnValue(true);
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execCommandMock,
+      });
+
+      act(() => {
+        root.render(React.createElement(AppearanceSettingsSection));
+      });
+
+      const copyJsonBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Copy JSON'),
+      ) as HTMLButtonElement | undefined;
+      expect(copyJsonBtn).toBeTruthy();
+
+      await act(async () => {
+        copyJsonBtn!.click();
+        await Promise.resolve();
+      });
+      expect(execCommandMock).toHaveBeenCalledWith('copy');
+      expect(toast.success).toHaveBeenCalledWith('Theme JSON copied to clipboard');
+
+      execCommandMock.mockReturnValue(false);
+      vi.mocked(toast.success).mockClear();
+      await act(async () => {
+        copyJsonBtn!.click();
+        await Promise.resolve();
+      });
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith('Clipboard access denied');
     });
   });
 });

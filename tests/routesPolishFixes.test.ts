@@ -788,4 +788,127 @@ describe('Task 18: Remaining Routes & Shared Component Polish', () => {
     expect(avatarDiv).not.toBeNull();
     expect(avatarDiv!.className).toContain('shrink-0');
   });
+
+  it('ImporterView displays "Managed by server" when musicLibraryPath is redacted and validates saved presets safely', async () => {
+    mockFetchYtdlpStatus.mockResolvedValue({
+      ytdlpAvailable: true,
+      ytdlpVersion: '2025.01.01',
+      ffmpegAvailable: true,
+      ffmpegVersion: '7.0',
+      musicLibraryPath: '',
+      musicLibraryWritable: true,
+      internalNavidromeUrl: null,
+    });
+
+    // 1. Primitive JSON string in localStorage must NOT spread characters onto presets
+    localStorage.setItem('navidrome-reworked-ytdlp-presets-v1', '"abc"');
+    mockSearchYtdlp.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'vid-1',
+          url: 'https://youtube.com/watch?v=vid-1',
+          rawTitle: 'Track 1',
+          artist: 'Artist',
+          album: 'Album',
+          title: 'Track 1',
+        },
+      ],
+    });
+
+    await renderWithQuery(React.createElement(ImporterView));
+    await flush();
+
+    expect(container.textContent).toContain('Managed by server');
+    expect(Array.from(container.querySelectorAll('code')).some((c) => c.textContent === '')).toBe(false);
+
+    // Verify default audioFormat ('opus') and no unexpected numeric keys leaked from string spread
+    const searchInput = container.querySelector('#ytdlp-search') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(searchInput, 'test');
+    });
+    const form = searchInput.closest('form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const importBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Import',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      importBtn.click();
+      await Promise.resolve();
+    });
+    expect(mockEnqueueYtdlpDownload).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        options: {
+          audioFormat: 'opus',
+          embedMetadata: true,
+          embedThumbnail: true,
+          squareCropThumbnail: true,
+          writeSyncedLyrics: true,
+          sponsorBlock: false,
+          organizeByArtistAlbum: true,
+          autoScan: true,
+        },
+      }),
+    );
+
+    // 2. Invalid audioFormat and non-boolean fields fall back cleanly to DEFAULT_PRESETS
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    localStorage.setItem(
+      'navidrome-reworked-ytdlp-presets-v1',
+      JSON.stringify({ audioFormat: 'invalid', embedMetadata: 'yes' }),
+    );
+    mockSearchYtdlp.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'vid-2',
+          url: 'https://youtube.com/watch?v=vid-2',
+          rawTitle: 'Track 2',
+          artist: 'Artist',
+          album: 'Album',
+          title: 'Track 2',
+        },
+      ],
+    });
+
+    await renderWithQuery(React.createElement(ImporterView));
+    await flush();
+
+    const searchInput2 = container.querySelector('#ytdlp-search') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(searchInput2, 'test 2');
+    });
+    const form2 = searchInput2.closest('form') as HTMLFormElement;
+    await act(async () => {
+      form2.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const importBtn2 = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Import',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      importBtn2.click();
+      await Promise.resolve();
+    });
+    expect(mockEnqueueYtdlpDownload).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        options: {
+          audioFormat: 'opus',
+          embedMetadata: true,
+          embedThumbnail: true,
+          squareCropThumbnail: true,
+          writeSyncedLyrics: true,
+          sponsorBlock: false,
+          organizeByArtistAlbum: true,
+          autoScan: true,
+        },
+      }),
+    );
+  });
 });

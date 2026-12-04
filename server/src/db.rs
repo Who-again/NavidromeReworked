@@ -2788,7 +2788,7 @@ impl Database {
             params![
                 user_id,
                 current_song_id,
-                position_ms.map(|v| v as i64),
+                position_ms.map(|v| v.min(i64::MAX as u64) as i64),
                 json_ids,
                 changed_by,
                 now
@@ -4110,6 +4110,52 @@ mod tests {
             artist_after.cover_art, None,
             "expected artist cover_art to clear to None"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_play_queue_clamps_u64_max_position_to_non_negative_i64_max() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-play-queue-clamp-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let user = db.create_user("tester", "enc", None, false).unwrap();
+
+        let track = make_test_track(
+            "q/1.mp3",
+            "Queue Track",
+            "Artist",
+            "Artist",
+            "Album",
+            None,
+            "[]",
+        );
+        let song_id = track.song_id.clone();
+        db.commit_scan_changes(&[track], &std::collections::HashSet::new(), false)
+            .unwrap();
+
+        db.save_play_queue(
+            &user.id,
+            Some(&song_id),
+            Some(u64::MAX),
+            std::slice::from_ref(&song_id),
+            "test-client",
+        )
+        .unwrap();
+
+        let stored_ms: Option<i64> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT position_ms FROM play_queues WHERE user_id = ?1",
+                params![user.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stored_ms, Some(i64::MAX));
+
+        let pq = db.get_play_queue(&user.id, "tester").unwrap().unwrap();
+        assert_eq!(pq.position, Some(i64::MAX as u64));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp);

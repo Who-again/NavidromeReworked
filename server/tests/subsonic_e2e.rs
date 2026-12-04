@@ -3179,3 +3179,99 @@ async fn task8_subsonic_xml_opensubsonic_compliance_e2e() {
 
     let _ = bare_song_id;
 }
+
+#[tokio::test]
+async fn createshare_validates_expires_timestamp_and_handles_zero_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for E2E tests");
+    let sandbox = TempDirGuard::new("nd-rust-createshare-exp");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("Share Artist").join("Share Album");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    generate_fixture_opus(
+        &album_dir.join("01 - Share Track.opus"),
+        "Share Artist",
+        "Share Album",
+        "Share Track",
+        "1",
+    );
+
+    let cfg = AppConfig::for_test(data_dir.clone(), music_dir.clone()).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    let scan_res = state.scanner.run_full_scan().await.unwrap();
+    assert_eq!(scan_res.count, 1);
+
+    let admin = state.db.find_user_by_username("admin").unwrap().unwrap();
+    let (_, _, songs) = state.db.search(&admin.id, "", 0, 0, 0, 0, 10, 0).unwrap();
+    let song_id = songs[0].id.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. i64::MAX must return Subsonic error 10 and NOT create a share
+    let mut i64_max_qs = subsonic_qs("admin", "admin123", "json");
+    i64_max_qs.push(("id".into(), song_id.clone()));
+    i64_max_qs.push(("expires".into(), i64::MAX.to_string()));
+    let i64_max_res: Value = http
+        .get(format!("{base}/rest/createShare.view"))
+        .query(&i64_max_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(i64_max_res["subsonic-response"]["status"], "failed");
+    assert_eq!(i64_max_res["subsonic-response"]["error"]["code"], 10);
+
+    // 2. u64::MAX must return Subsonic error 10 and NOT create a share
+    let mut u64_max_qs = subsonic_qs("admin", "admin123", "json");
+    u64_max_qs.push(("id".into(), song_id.clone()));
+    u64_max_qs.push(("expires".into(), u64::MAX.to_string()));
+    let u64_max_res: Value = http
+        .get(format!("{base}/rest/createShare.view"))
+        .query(&u64_max_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(u64_max_res["subsonic-response"]["status"], "failed");
+    assert_eq!(u64_max_res["subsonic-response"]["error"]["code"], 10);
+
+    assert!(
+        state.db.list_shares(&admin.id, true).unwrap().is_empty(),
+        "invalid expires must not create any shares"
+    );
+
+    // 3. expires=0 creates a never-expiring share with no expires field
+    let mut zero_qs = subsonic_qs("admin", "admin123", "json");
+    zero_qs.push(("id".into(), song_id));
+    zero_qs.push(("expires".into(), "0".into()));
+    let zero_res: Value = http
+        .get(format!("{base}/rest/createShare.view"))
+        .query(&zero_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(zero_res["subsonic-response"]["status"], "ok");
+    let share_obj = zero_res["subsonic-response"]["shares"]["share"][0]
+        .as_object()
+        .unwrap();
+    assert!(
+        share_obj.get("expires").is_none(),
+        "expires=0 should omit expires field, got: {:?}",
+        share_obj.get("expires")
+    );
+}

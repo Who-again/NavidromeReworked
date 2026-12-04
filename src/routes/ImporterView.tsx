@@ -133,6 +133,34 @@ const CHECKBOX_OPTIONS: {
   },
 ];
 
+const VALID_AUDIO_FORMATS: readonly YtdlpAudioFormat[] = ['opus', 'mp3', 'm4a', 'flac', 'best'];
+
+export function parseSavedPresets(raw: string | null): YtdlpPresetOptions {
+  if (!raw) return DEFAULT_PRESETS;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return DEFAULT_PRESETS;
+    }
+    const record = parsed as Record<string, unknown>;
+    const next: YtdlpPresetOptions = { ...DEFAULT_PRESETS };
+    if (
+      typeof record.audioFormat === 'string' &&
+      (VALID_AUDIO_FORMATS as readonly string[]).includes(record.audioFormat)
+    ) {
+      next.audioFormat = record.audioFormat as YtdlpAudioFormat;
+    }
+    for (const { key } of CHECKBOX_OPTIONS) {
+      if (typeof record[key] === 'boolean') {
+        next[key] = record[key];
+      }
+    }
+    return next;
+  } catch {
+    return DEFAULT_PRESETS;
+  }
+}
+
 export function ImporterView() {
   const startScan = useStartScanMutation();
   const startScanRef = useRef(startScan);
@@ -143,8 +171,7 @@ export function ImporterView() {
 
   const [presets, setPresets] = useState<YtdlpPresetOptions>(() => {
     try {
-      const saved = localStorage.getItem(PRESET_STORAGE_KEY);
-      return saved ? { ...DEFAULT_PRESETS, ...JSON.parse(saved) } : DEFAULT_PRESETS;
+      return parseSavedPresets(localStorage.getItem(PRESET_STORAGE_KEY));
     } catch {
       return DEFAULT_PRESETS;
     }
@@ -448,7 +475,12 @@ export function ImporterView() {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/40 px-3.5 py-2 text-xs">
           <span className="flex items-center gap-2 text-muted-foreground">
             <FolderOpen className="size-3.5" />
-            Destination: <code className="font-mono text-foreground">{status.musicLibraryPath}</code>
+            Destination:{' '}
+            {status.musicLibraryPath ? (
+              <code className="font-mono text-foreground">{status.musicLibraryPath}</code>
+            ) : (
+              <span className="text-foreground">Managed by server</span>
+            )}
           </span>
           <Badge variant={status.musicLibraryWritable ? 'success' : 'destructive'} className="text-[10px]">
             {status.musicLibraryWritable ? 'Writable' : 'Read-Only / Missing'}
