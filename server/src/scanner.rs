@@ -696,7 +696,8 @@ pub fn parse_lrc_text(
 ) -> StructuredLyricsDto {
     static TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static META_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]").unwrap());
+    let tag_re =
+        TAG_RE.get_or_init(|| Regex::new(r"\[([0-9]{1,2}):([0-9]{2})(?:\.([0-9]{1,3}))?\]").unwrap());
     let meta_re = META_RE.get_or_init(|| Regex::new(r"^\[[a-zA-Z]+:.*\]$").unwrap());
 
     let mut lines: Vec<LyricLineDto> = Vec::new();
@@ -710,10 +711,13 @@ pub fn parse_lrc_text(
             for m in caps {
                 let mins: u64 = m[1].parse().unwrap_or(0);
                 let secs: u64 = m[2].parse().unwrap_or(0);
-                let frac_raw = m.get(3).map(|s| s.as_str()).unwrap_or("0");
-                let mut padded = format!("{frac_raw}000");
-                padded.truncate(3);
-                let ms: u64 = padded.parse().unwrap_or(0);
+                let frac_raw = m.get(3).map(|s| s.as_str()).unwrap_or("");
+                let mut ms: u64 = 0;
+                for ch in frac_raw.chars().chain(std::iter::repeat('0')).take(3) {
+                    if let Some(d) = ch.to_digit(10) {
+                        ms = ms * 10 + u64::from(d);
+                    }
+                }
                 let start = mins * 60_000 + secs * 1000 + ms;
                 lines.push(LyricLineDto {
                     start: Some(start),
@@ -811,5 +815,21 @@ mod tests {
         assert_eq!(strip_track_prefix("03 - Midnight City"), (Some(3), "Midnight City".to_string()));
         assert_eq!(strip_track_prefix("12. Creep"), (Some(12), "Creep".to_string()));
         assert_eq!(strip_track_prefix("No Prefix"), (None, "No Prefix".to_string()));
+    }
+
+    #[test]
+    fn parse_lrc_text_handles_unicode_digits_without_panic() {
+        let raw = "[00:12.١٢]Line\n[00:13.1１]Line2";
+        let dto = parse_lrc_text(raw, None, None);
+        assert!(!dto.synced);
+        assert_eq!(dto.line.len(), 2);
+
+        let ascii = "[00:01.5]Half\n[00:02.05]Fifty\n[00:03.123]Exact\n[00:04]Zero";
+        let dto_ascii = parse_lrc_text(ascii, None, None);
+        assert!(dto_ascii.synced);
+        assert_eq!(dto_ascii.line[0].start, Some(1500));
+        assert_eq!(dto_ascii.line[1].start, Some(2050));
+        assert_eq!(dto_ascii.line[2].start, Some(3123));
+        assert_eq!(dto_ascii.line[3].start, Some(4000));
     }
 }

@@ -186,12 +186,11 @@ pub fn classify_youtube_url(raw_url: &str) -> YouTubeUrlInfo {
     let list_id = query_list_id;
     let is_auto_mix = list_id
         .as_deref()
-        .map(|l| l.len() >= 2 && l[..2].eq_ignore_ascii_case("RD"))
-        .unwrap_or(false);
-    let is_album_playlist = list_id
-        .as_deref()
-        .map(|l| l.len() >= 8 && l[..8].eq_ignore_ascii_case("OLAK5uy_"))
-        .unwrap_or(false);
+        .is_some_and(|l| l.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("RD")));
+    let is_album_playlist = list_id.as_deref().is_some_and(|l| {
+        l.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("OLAK5uy_"))
+    });
 
     YouTubeUrlInfo {
         is_youtube: true,
@@ -551,6 +550,21 @@ mod tests {
         assert!(album.has_playlist);
         assert!(!album.is_auto_mix);
         assert!(album.is_album_playlist);
+    }
+
+    #[test]
+    fn classifies_multibyte_list_param_without_panic() {
+        let info1 = classify_youtube_url("https://www.youtube.com/watch?v=abc&list=%E2%9C%93");
+        assert!(info1.is_youtube);
+        assert!(info1.has_playlist);
+        assert!(!info1.is_auto_mix);
+        assert!(!info1.is_album_playlist);
+
+        let info2 = classify_youtube_url("https://www.youtube.com/watch?v=abc&list=1234567%C3%A9");
+        assert!(info2.is_youtube);
+        assert!(info2.has_playlist);
+        assert!(!info2.is_auto_mix);
+        assert!(!info2.is_album_playlist);
     }
 
     #[test]

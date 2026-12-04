@@ -293,7 +293,10 @@ fn constant_time_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
 
 pub fn normalize_base(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("/rest") {
+    if trimmed.len() >= 5
+        && trimmed.is_char_boundary(trimmed.len() - 5)
+        && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("/rest")
+    {
         trimmed[..trimmed.len() - 5].to_string()
     } else {
         trimmed.to_string()
@@ -642,15 +645,21 @@ pub async fn create_invite_handler(
     axum::Extension(authed): axum::Extension<AuthenticatedUser>,
     Json(body): Json<CreateInviteBody>,
 ) -> Response {
+    const MAX_INVITE_EXPIRES_HOURS: i64 = 87_600;
     let expires_at = match body.expires_in_hours {
-        Some(hours) if hours > 0 => {
-            let dt = chrono::Utc::now() + chrono::Duration::hours(hours);
-            Some(dt.to_rfc3339())
+        Some(hours) if (1..=MAX_INVITE_EXPIRES_HOURS).contains(&hours) => {
+            let Some(dur) = chrono::Duration::try_hours(hours) else {
+                return json_error(StatusCode::BAD_REQUEST, "expiresInHours is out of range");
+            };
+            let Some(dt) = chrono::Utc::now().checked_add_signed(dur) else {
+                return json_error(StatusCode::BAD_REQUEST, "expiresInHours is out of range");
+            };
+            Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         }
         Some(_) => {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                "expiresInHours must be greater than 0",
+                "expiresInHours must be between 1 and 87600",
             )
         }
         None => None,
@@ -758,6 +767,14 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_multibyte_base_urls_without_panic() {
+        assert_eq!(normalize_base("http://a/éé"), "http://a/éé");
+        assert_eq!(normalize_base("http://a/ééé"), "http://a/ééé");
+        assert_eq!(normalize_base("http://a/éé/rest"), "http://a/éé");
+        assert_eq!(normalize_base("http://a/éé/REST/"), "http://a/éé");
+    }
+
+    #[test]
     fn aes_gcm_encrypt_decrypt_roundtrip() {
         let key = [0x42u8; 32];
         let enc = encrypt_secret(&key, "s3cr3t-p@ss!").unwrap();
@@ -805,6 +822,84 @@ mod tests {
             .verify_credentials(Some("admin"), None, None, Some(&legacy_hex))
             .unwrap();
         assert_eq!(ok2.id, ok.id);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_invite_handler_bounds_expires_in_hours_and_uses_z_format() {
+        let tmp = std::env::temp_dir().join(format!("nd-invite-test-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let auth = AuthService::new(db, [0x7au8; 32], None);
+        auth.bootstrap_admin_if_empty(Some("admin"), Some("hunter2"))
+            .unwrap();
+        let admin_rec = auth.db.find_user_by_username("admin").unwrap().unwrap();
+        let authed = AuthenticatedUser {
+            id: admin_rec.id,
+            username: admin_rec.username,
+            email: admin_rec.email,
+            is_admin: true,
+        };
+
+        let res_max = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed.clone()),
+            Json(CreateInviteBody {
+                label: Some("overflow".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(i64::MAX),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_max.status(), StatusCode::BAD_REQUEST);
+
+        let res_over = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed.clone()),
+            Json(CreateInviteBody {
+                label: Some("too-long".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(100_000),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_over.status(), StatusCode::BAD_REQUEST);
+
+        let res_zero = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed.clone()),
+            Json(CreateInviteBody {
+                label: Some("zero".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(0),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_zero.status(), StatusCode::BAD_REQUEST);
+
+        let res_ok = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed),
+            Json(CreateInviteBody {
+                label: Some("valid".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_ok.status(), StatusCode::CREATED);
+
+        let invites = auth.db.list_invite_codes().unwrap();
+        assert_eq!(invites.len(), 1);
+        let expires_at = invites[0].expires_at.as_deref().unwrap();
+        assert!(
+            expires_at.ends_with('Z'),
+            "expected Z suffix in expires_at, got {expires_at}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

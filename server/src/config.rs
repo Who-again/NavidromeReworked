@@ -86,6 +86,10 @@ pub fn resolve_secret_key(data_dir: &PathBuf) -> Result<[u8; 32], String> {
                 return Ok(out);
             }
         }
+        return Err(format!(
+            "Invalid .secret_key in {}: expected 64 hex chars (32 bytes)",
+            key_path.display()
+        ));
     }
 
     let mut key = [0u8; 32];
@@ -168,5 +172,30 @@ impl AppConfig {
             music_folder_name: "Music".to_string(),
             internal_navidrome_url: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_secret_key_does_not_overwrite_corrupted_file() {
+        let tmp = std::env::temp_dir().join(format!("nd-config-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let key_path = tmp.join(".secret_key");
+
+        std::fs::write(&key_path, "corrupt-not-hex").unwrap();
+        let res = resolve_secret_key(&tmp);
+        let after = std::fs::read_to_string(&key_path).unwrap();
+        assert!(res.is_err(), "expected Err for corrupted .secret_key, got {res:?}");
+        assert_eq!(after, "corrupt-not-hex");
+
+        std::fs::write(&key_path, "00112233").unwrap();
+        let res_short = resolve_secret_key(&tmp);
+        let after_short = std::fs::read_to_string(&key_path).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(res_short.is_err(), "expected Err for short .secret_key, got {res_short:?}");
+        assert_eq!(after_short, "00112233");
     }
 }
