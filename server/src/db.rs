@@ -308,6 +308,26 @@ pub struct SongFileInfo {
 }
 
 #[derive(Debug, Clone)]
+pub enum PlaylistCoverLookup {
+    Found {
+        songs: Vec<SongFileInfo>,
+        is_private: bool,
+    },
+    Forbidden,
+    NotFound,
+}
+
+#[derive(Debug, Clone)]
+pub enum CoverArtSongLookup {
+    Found {
+        song: Box<SongFileInfo>,
+        is_private_playlist: bool,
+    },
+    Forbidden,
+    NotFound,
+}
+
+#[derive(Debug, Clone)]
 pub struct UpsertTrackData {
     pub song_id: String,
     pub rel_path: String,
@@ -2068,53 +2088,92 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
-    pub fn resolve_cover_art_song_id(&self, cover_id: &str) -> Result<Option<SongFileInfo>, String> {
+    pub fn resolve_cover_art_song_id(
+        &self,
+        cover_id: &str,
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<CoverArtSongLookup, String> {
         let clean = cover_id.trim().strip_prefix("mf-").unwrap_or(cover_id.trim());
         if clean.starts_with("so-") {
-            return self.get_song_file_info(clean);
+            return Ok(match self.get_song_file_info(clean)? {
+                Some(song) => CoverArtSongLookup::Found {
+                    song: Box::new(song),
+                    is_private_playlist: false,
+                },
+                None => CoverArtSongLookup::NotFound,
+            });
         }
 
-        let target_song_id: Option<String> = {
+        let (target_song_id, is_private_playlist): (Option<String>, bool) = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             if clean.starts_with("al-") {
-                conn.query_row(
-                    "SELECT id FROM songs WHERE album_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
-                     ORDER BY COALESCE(disc_number, 1), COALESCE(track, 999) LIMIT 1",
-                    params![clean],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
+                let sid = conn
+                    .query_row(
+                        "SELECT id FROM songs WHERE album_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
+                         ORDER BY COALESCE(disc_number, 1), COALESCE(track, 999) LIMIT 1",
+                        params![clean],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                (sid, false)
             } else if clean.starts_with("ar-") {
-                conn.query_row(
-                    "SELECT id FROM songs WHERE artist_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
-                     ORDER BY created_at DESC LIMIT 1",
-                    params![clean],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
+                let sid = conn
+                    .query_row(
+                        "SELECT id FROM songs WHERE artist_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
+                         ORDER BY created_at DESC LIMIT 1",
+                        params![clean],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                (sid, false)
             } else if clean.starts_with("pl-") {
-                conn.query_row(
-                    "SELECT pt.song_id FROM playlist_tracks pt
-                     JOIN songs s ON s.id = pt.song_id
-                     WHERE pt.playlist_id = ?1 AND (s.has_embedded_art = 1 OR s.folder_art_path IS NOT NULL)
-                     ORDER BY pt.position ASC LIMIT 1",
-                    params![clean],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
+                let pl_meta: Option<(String, String, bool)> = conn
+                    .query_row(
+                        "SELECT id, owner_id, is_public FROM playlists WHERE id = ?1",
+                        params![clean],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some((pid, owner_id, is_public)) = pl_meta {
+                    if !is_admin && !is_public && owner_id != user_id {
+                        return Ok(CoverArtSongLookup::Forbidden);
+                    }
+                    let sid = conn
+                        .query_row(
+                            "SELECT pt.song_id FROM playlist_tracks pt
+                             JOIN songs s ON s.id = pt.song_id
+                             JOIN playlists p ON p.id = pt.playlist_id
+                             WHERE pt.playlist_id = ?1
+                               AND (p.owner_id = ?2 OR p.is_public = 1 OR ?3 = 1)
+                               AND (s.has_embedded_art = 1 OR s.folder_art_path IS NOT NULL)
+                             ORDER BY pt.position ASC LIMIT 1",
+                            params![pid, user_id, is_admin as i64],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    (sid, !is_public)
+                } else {
+                    (None, false)
+                }
             } else {
-                Some(clean.to_string())
+                (Some(clean.to_string()), false)
             }
         };
 
         if let Some(sid) = target_song_id {
-            self.get_song_file_info(&sid)
-        } else {
-            Ok(None)
+            if let Some(song) = self.get_song_file_info(&sid)? {
+                return Ok(CoverArtSongLookup::Found {
+                    song: Box::new(song),
+                    is_private_playlist,
+                });
+            }
         }
+        Ok(CoverArtSongLookup::NotFound)
     }
 
     fn playlist_cover_songs_with_conn(
@@ -2198,46 +2257,59 @@ impl Database {
     pub fn resolve_playlist_cover_art_songs(
         &self,
         cover_id: &str,
-    ) -> Result<Option<Vec<SongFileInfo>>, String> {
-        let clean = cover_id.trim();
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<PlaylistCoverLookup, String> {
+        let trimmed = cover_id.trim();
+        let clean = trimmed.strip_prefix("mf-").unwrap_or(trimmed);
         if clean.is_empty() {
-            return Ok(None);
+            return Ok(PlaylistCoverLookup::NotFound);
         }
 
-        fn push_unique<'a>(vec: &mut Vec<&'a str>, cand: &'a str) {
-            if !cand.is_empty() && !vec.contains(&cand) {
-                vec.push(cand);
+        fn push_unique(vec: &mut Vec<String>, cand: &str) {
+            if !cand.is_empty() && !vec.iter().any(|v| v == cand) {
+                vec.push(cand.to_string());
             }
         }
 
-        let mut candidates: Vec<&str> = Vec::with_capacity(4);
-        push_unique(&mut candidates, clean);
-        if let Some(stripped) = clean.strip_prefix("pl-") {
-            push_unique(&mut candidates, stripped);
+        fn add_playlist_variants(vec: &mut Vec<String>, id: &str) {
+            push_unique(vec, id);
+            if let Some(stripped) = id.strip_prefix("pl-") {
+                push_unique(vec, stripped);
+            } else if !id.starts_with("so-") && !id.starts_with("al-") && !id.starts_with("ar-") {
+                push_unique(vec, &format!("pl-{id}"));
+            }
         }
+
+        let mut candidates: Vec<String> = Vec::with_capacity(6);
+        add_playlist_variants(&mut candidates, clean);
         if let Some((base, _rev)) = clean.rsplit_once('_') {
-            push_unique(&mut candidates, base);
-            if let Some(stripped) = base.strip_prefix("pl-") {
-                push_unique(&mut candidates, stripped);
-            }
+            add_playlist_variants(&mut candidates, base);
         }
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         for cand in candidates {
-            let matched: Option<String> = conn
+            let matched: Option<(String, String, bool)> = conn
                 .query_row(
-                    "SELECT id FROM playlists WHERE id = ?1",
+                    "SELECT id, owner_id, is_public FROM playlists WHERE id = ?1",
                     params![cand],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            if let Some(pid) = matched {
-                return Self::playlist_cover_songs_with_conn(&conn, &pid).map(Some);
+            if let Some((pid, owner_id, is_public)) = matched {
+                if !is_admin && !is_public && owner_id != user_id {
+                    return Ok(PlaylistCoverLookup::Forbidden);
+                }
+                let songs = Self::playlist_cover_songs_with_conn(&conn, &pid)?;
+                return Ok(PlaylistCoverLookup::Found {
+                    songs,
+                    is_private: !is_public,
+                });
             }
         }
 
-        Ok(None)
+        Ok(PlaylistCoverLookup::NotFound)
     }
 
     pub fn get_genres(&self) -> Result<Vec<SubsonicGenreDto>, String> {

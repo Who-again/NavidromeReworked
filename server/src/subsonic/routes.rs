@@ -1039,6 +1039,8 @@ pub async fn handle_endpoint(
                 &state.config.data_dir,
                 id,
                 size,
+                &user.id,
+                user.is_admin,
                 format,
             )
             .await

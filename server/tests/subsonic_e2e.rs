@@ -2458,3 +2458,380 @@ async fn task5_get_now_playing_future_timestamp_does_not_underflow() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["minutesAgo"], 0);
 }
+
+#[tokio::test]
+async fn task7_private_playlist_collage_auth_and_cache_control_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task7-priv-collage");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("Private Artist").join("Private Album");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let cover_path = album_dir.join("cover.png");
+    let mut rgba = image::RgbaImage::new(64, 64);
+    for (x, y, px) in rgba.enumerate_pixels_mut() {
+        *px = image::Rgba([(x * 4) as u8, (y * 4) as u8, 220, 200]);
+    }
+    image::DynamicImage::ImageRgba8(rgba)
+        .save_with_format(&cover_path, image::ImageFormat::Png)
+        .unwrap();
+
+    let track_path = album_dir.join("01 - Secret.opus");
+    generate_fixture_opus(&track_path, "Private Artist", "Private Album", "Secret Track", "1");
+
+    let cfg = AppConfig::for_test(data_dir.clone(), music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    state
+        .db
+        .create_user(
+            "alice",
+            &state.auth.encrypt_password("alicepass").unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    state
+        .db
+        .create_user(
+            "bob",
+            &state.auth.encrypt_password("bobpass").unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let mut search_qs = subsonic_qs("alice", "alicepass", "json");
+    search_qs.push(("query".into(), "".into()));
+    search_qs.push(("songCount".into(), "10".into()));
+    let sr: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&search_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let song_id = sr["subsonic-response"]["searchResult3"]["song"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut cp_qs = subsonic_qs("alice", "alicepass", "json");
+    cp_qs.push(("name".into(), "Alice Secret Mix".into()));
+    cp_qs.push(("songId".into(), song_id));
+    let cp_res: Value = http
+        .get(format!("{base}/rest/createPlaylist.view"))
+        .query(&cp_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_id = cp_res["subsonic-response"]["playlist"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pl_cover = cp_res["subsonic-response"]["playlist"]["coverArt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bare_uuid = pl_id.strip_prefix("pl-").unwrap_or(&pl_id).to_string();
+
+    // Non-owner regular user gets Subsonic Error 50 on revisioned, pl-id, and bare ID
+    for cid in [&pl_cover, &pl_id, &bare_uuid] {
+        let mut qs = subsonic_qs("bob", "bobpass", "json");
+        qs.push(("id".into(), cid.clone()));
+        let resp: Value = http
+            .get(format!("{base}/rest/getCoverArt.view"))
+            .query(&qs)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["subsonic-response"]["status"], "failed");
+        assert_eq!(
+            resp["subsonic-response"]["error"]["code"], 50,
+            "bob must get Error 50 for Alice's private playlist cover ({cid})"
+        );
+    }
+
+    // Owner gets 200 OK with Cache-Control: private, max-age=300
+    // Also verify size=100 and size=120 both bucket to _128 (single cache file)
+    for (cid, sz) in [(&pl_cover, "100"), (&pl_id, "120")] {
+        let mut qs = subsonic_qs("alice", "alicepass", "json");
+        qs.push(("id".into(), cid.clone()));
+        qs.push(("size".into(), sz.into()));
+        let resp = http
+            .get(format!("{base}/rest/getCoverArt.view"))
+            .query(&qs)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=300"),
+            "private playlist cover must set private Cache-Control"
+        );
+    }
+    let cache_files: Vec<String> = std::fs::read_dir(data_dir.join("cache").join("covers"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(cache_files.len(), 1, "100 and 120 must bucket to single 128 cache entry: {cache_files:?}");
+    assert!(cache_files[0].ends_with("_128"), "expected _128 bucket, got {:?}", cache_files);
+
+    // Admin can access private playlist cover, still with private Cache-Control
+    let mut admin_qs = subsonic_qs("admin", "admin123", "json");
+    admin_qs.push(("id".into(), pl_cover.clone()));
+    admin_qs.push(("size".into(), "100".into()));
+    let admin_resp = http
+        .get(format!("{base}/rest/getCoverArt.view"))
+        .query(&admin_qs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        admin_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=300")
+    );
+
+    // Making playlist public switches Cache-Control to public, max-age=604800
+    let mut pub_qs = subsonic_qs("alice", "alicepass", "json");
+    pub_qs.push(("playlistId".into(), pl_id.clone()));
+    pub_qs.push(("public".into(), "true".into()));
+    http.get(format!("{base}/rest/updatePlaylist.view"))
+        .query(&pub_qs)
+        .send()
+        .await
+        .unwrap();
+    let mut bob_pub_qs = subsonic_qs("bob", "bobpass", "json");
+    bob_pub_qs.push(("id".into(), pl_cover));
+    bob_pub_qs.push(("size".into(), "100".into()));
+    let bob_pub_resp = http
+        .get(format!("{base}/rest/getCoverArt.view"))
+        .query(&bob_pub_qs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_pub_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        bob_pub_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=604800")
+    );
+}
+
+#[tokio::test]
+async fn task7_non_ascii_download_content_disposition_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task7-nonascii-dl");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("Utada").join("First Love");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let non_ascii_track = album_dir.join("01 - First Love.opus");
+    generate_fixture_opus(
+        &non_ascii_track,
+        "宇多田ヒカル",
+        "First Love",
+        "First Love (花)",
+        "1",
+    );
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let mut search_qs = subsonic_qs("admin", "admin123", "json");
+    search_qs.push(("query".into(), "".into()));
+    search_qs.push(("songCount".into(), "10".into()));
+    let sr: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&search_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let song_id = sr["subsonic-response"]["searchResult3"]["song"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut dl_qs = subsonic_qs("admin", "admin123", "json");
+    dl_qs.push(("id".into(), song_id));
+    let dl_resp = http
+        .get(format!("{base}/rest/download.view"))
+        .query(&dl_qs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), reqwest::StatusCode::OK);
+    let cd = dl_resp
+        .headers()
+        .get("content-disposition")
+        .expect("Content-Disposition header must be present for non-ASCII song")
+        .to_str()
+        .unwrap();
+    assert!(cd.contains("attachment; filename=\""), "unexpected CD: {cd}");
+    assert!(cd.contains("filename*=UTF-8''"), "missing RFC 5987 filename*: {cd}");
+}
+
+#[tokio::test]
+async fn task7_missing_file_transcode_returns_subsonic_error_70_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task7-missing-tc");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let del_dir = music_dir.join("Missing").join("Album");
+    std::fs::create_dir_all(&del_dir).unwrap();
+
+    let deleted_track = del_dir.join("01 - Vanished.opus");
+    generate_fixture_opus(
+        &deleted_track,
+        "Ghost Artist",
+        "Ghost Album",
+        "Vanished Track",
+        "1",
+    );
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let mut search_qs = subsonic_qs("admin", "admin123", "json");
+    search_qs.push(("query".into(), "".into()));
+    search_qs.push(("songCount".into(), "10".into()));
+    let sr: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&search_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vanished_id = sr["subsonic-response"]["searchResult3"]["song"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::fs::remove_file(&deleted_track).unwrap();
+    let mut tc_qs = subsonic_qs("admin", "admin123", "json");
+    tc_qs.push(("id".into(), vanished_id));
+    tc_qs.push(("format".into(), "mp3".into()));
+    let tc_resp = http
+        .get(format!("{base}/rest/stream.view"))
+        .query(&tc_qs)
+        .send()
+        .await
+        .unwrap();
+    let tc_body = tc_resp.bytes().await.unwrap();
+    let tc_json: Value = serde_json::from_slice(&tc_body)
+        .expect("missing-file transcode should return Subsonic JSON Error 70, not empty audio");
+    assert_eq!(tc_json["subsonic-response"]["status"], "failed");
+    assert_eq!(tc_json["subsonic-response"]["error"]["code"], 70);
+}
+
+#[tokio::test]
+async fn task7_multi_range_stream_returns_200_full_audio_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task7-multirange");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("Range Artist").join("Range Album");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let track_path = album_dir.join("01 - Range.opus");
+    generate_fixture_opus(&track_path, "Range Artist", "Range Album", "Range Track", "1");
+    let full_len = std::fs::metadata(&track_path).unwrap().len() as usize;
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let mut search_qs = subsonic_qs("admin", "admin123", "json");
+    search_qs.push(("query".into(), "".into()));
+    search_qs.push(("songCount".into(), "10".into()));
+    let sr: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&search_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let song_id = sr["subsonic-response"]["searchResult3"]["song"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut mr_qs = subsonic_qs("admin", "admin123", "json");
+    mr_qs.push(("id".into(), song_id));
+    let mr_resp = http
+        .get(format!("{base}/rest/stream.view"))
+        .query(&mr_qs)
+        .header("Range", "bytes=0-10, 20-30")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr_resp.status(), reqwest::StatusCode::OK);
+    let mr_bytes = mr_resp.bytes().await.unwrap();
+    assert_eq!(mr_bytes.len(), full_len);
+}
