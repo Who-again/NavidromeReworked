@@ -254,6 +254,13 @@ pub struct PlayQueueDto {
     pub entry: Vec<SubsonicSongDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaylistWriteError {
+    NotFound,
+    Forbidden,
+    Db(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RadioStationDto {
@@ -410,7 +417,7 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| format!("DB mutex poisoned: {e}"))?;
+        let mut conn = self.conn.lock().map_err(|e| format!("DB mutex poisoned: {e}"))?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS users (
@@ -630,6 +637,63 @@ impl Database {
             "#,
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to start playlist migration tx: {e}"))?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE song_id NOT IN (SELECT id FROM songs)",
+            [],
+        )
+        .map_err(|e| format!("Failed to prune orphaned playlist_tracks: {e}"))?;
+        let gapped_playlists: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT playlist_id
+                     FROM playlist_tracks
+                     GROUP BY playlist_id
+                     HAVING MIN(position) != 0 OR MAX(position) != COUNT(*) - 1",
+                )
+                .map_err(|e| format!("Failed to query gapped playlists: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))
+                .map_err(|e| format!("Failed to map gapped playlists: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to collect gapped playlists: {e}"))?
+        };
+        if !gapped_playlists.is_empty() {
+            Self::resequence_playlist_tracks_with_conn(&tx, &gapped_playlists)
+                .map_err(|e| format!("Failed to resequence playlist_tracks: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed to commit playlist migration tx: {e}"))?;
+        Ok(())
+    }
+
+    fn resequence_playlist_tracks_with_conn(
+        conn: &Connection,
+        playlist_ids: &[String],
+    ) -> rusqlite::Result<()> {
+        let mut sel = conn.prepare(
+            "SELECT song_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC",
+        )?;
+        let mut del = conn.prepare("DELETE FROM playlist_tracks WHERE playlist_id = ?1")?;
+        let mut ins = conn.prepare(
+            "INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut seen = HashSet::new();
+        for pid in playlist_ids {
+            if !seen.insert(pid.as_str()) {
+                continue;
+            }
+            let song_ids: Vec<String> = sel
+                .query_map(params![pid], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            del.execute(params![pid])?;
+            for (idx, sid) in song_ids.iter().enumerate() {
+                ins.execute(params![pid, idx as i64, sid])?;
+            }
+        }
         Ok(())
     }
 
@@ -1264,13 +1328,52 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             drop(stmt);
 
+            let mut find_pl_stmt = tx
+                .prepare("SELECT DISTINCT playlist_id FROM playlist_tracks WHERE song_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut del_pl_stmt = tx
+                .prepare("DELETE FROM playlist_tracks WHERE song_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut del_stats_stmt = tx
+                .prepare("DELETE FROM user_play_stats WHERE song_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut del_stars_stmt = tx
+                .prepare("DELETE FROM user_stars WHERE item_type = 'song' AND item_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut del_ratings_stmt = tx
+                .prepare("DELETE FROM user_ratings WHERE item_type = 'song' AND item_id = ?1")
+                .map_err(|e| e.to_string())?;
             let mut del_stmt = tx
                 .prepare("DELETE FROM songs WHERE id = ?1")
                 .map_err(|e| e.to_string())?;
+
+            let mut affected_playlists: Vec<String> = Vec::new();
             for (song_id, rel_path) in existing {
                 if !seen_rel_paths.contains(&rel_path) {
+                    let pl_ids: Vec<String> = find_pl_stmt
+                        .query_map(params![song_id], |r| r.get(0))
+                        .map_err(|e| e.to_string())?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    affected_playlists.extend(pl_ids);
+
+                    del_pl_stmt.execute(params![song_id]).map_err(|e| e.to_string())?;
+                    del_stats_stmt.execute(params![song_id]).map_err(|e| e.to_string())?;
+                    del_stars_stmt.execute(params![song_id]).map_err(|e| e.to_string())?;
+                    del_ratings_stmt.execute(params![song_id]).map_err(|e| e.to_string())?;
                     del_stmt.execute(params![song_id]).map_err(|e| e.to_string())?;
                 }
+            }
+            drop(find_pl_stmt);
+            drop(del_pl_stmt);
+            drop(del_stats_stmt);
+            drop(del_stars_stmt);
+            drop(del_ratings_stmt);
+            drop(del_stmt);
+
+            if !affected_playlists.is_empty() {
+                Self::resequence_playlist_tracks_with_conn(&tx, &affected_playlists)
+                    .map_err(|e| e.to_string())?;
             }
         }
 
@@ -1556,11 +1659,12 @@ impl Database {
                 s.track, s.disc_number, s.year, s.genre, s.genres_json, s.cover_art_id,
                 s.size, s.content_type, s.suffix, s.duration,
                 s.bit_rate, s.bit_depth, s.sampling_rate, s.channel_count, s.bpm,
-                s.path, s.play_count, s.last_played_at,
+                s.path, COALESCE(ups.play_count, 0), ups.last_played_at,
                 us.starred_at, ur.rating,
                 s.rg_track_gain, s.rg_album_gain, s.rg_track_peak, s.rg_album_peak,
                 s.comment, s.created_at
              FROM songs s
+             LEFT JOIN user_play_stats ups ON ups.user_id = ?1 AND ups.song_id = s.id
              LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'song' AND us.item_id = s.id
              LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'song' AND ur.item_id = s.id
              {where_clause}
@@ -1641,10 +1745,17 @@ impl Database {
         format!(
             "SELECT
                 a.id, a.name, a.artist_name, a.artist_id, a.display_artist,
-                a.cover_art_id, a.song_count, a.duration, a.play_count, a.last_played_at,
+                a.cover_art_id, a.song_count, a.duration, COALESCE(uas.play_count, 0), uas.last_played_at,
                 a.created_at, us.starred_at, ur.rating,
                 a.year, a.genre, a.genres_json, a.is_compilation
              FROM albums a
+             LEFT JOIN (
+                 SELECT s.album_id, SUM(ups.play_count) AS play_count, MAX(ups.last_played_at) AS last_played_at
+                 FROM user_play_stats ups
+                 JOIN songs s ON s.id = ups.song_id
+                 WHERE ups.user_id = ?1
+                 GROUP BY s.album_id
+             ) uas ON uas.album_id = a.id
              LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'album' AND us.item_id = a.id
              LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'album' AND ur.item_id = a.id
              {where_clause}
@@ -1795,15 +1906,15 @@ impl Database {
                 query_albums3(&sql)
             }
             "highest" => {
-                let sql = Self::album_select_sql("", "ORDER BY COALESCE(ur.rating, 0) DESC, a.play_count DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                let sql = Self::album_select_sql("", "ORDER BY COALESCE(ur.rating, 0) DESC, COALESCE(uas.play_count, 0) DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
                 query_albums3(&sql)
             }
             "frequent" => {
-                let sql = Self::album_select_sql("", "ORDER BY a.play_count DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
+                let sql = Self::album_select_sql("", "ORDER BY COALESCE(uas.play_count, 0) DESC, a.sort_name COLLATE NOCASE ASC LIMIT ?2 OFFSET ?3");
                 query_albums3(&sql)
             }
             "recent" => {
-                let sql = Self::album_select_sql("", "ORDER BY COALESCE(a.last_played_at, '') DESC, a.created_at DESC LIMIT ?2 OFFSET ?3");
+                let sql = Self::album_select_sql("", "ORDER BY COALESCE(uas.last_played_at, '') DESC, a.created_at DESC LIMIT ?2 OFFSET ?3");
                 query_albums3(&sql)
             }
             "alphabeticalByArtist" => {
@@ -2223,7 +2334,7 @@ impl Database {
                         OR LOWER(s.display_artist) LIKE '% x %'
                     )
                 )",
-            "ORDER BY s.play_count DESC, COALESCE(ur.rating, 0) DESC, s.sort_title COLLATE NOCASE ASC",
+            "ORDER BY COALESCE(ups.play_count, 0) DESC, COALESCE(ur.rating, 0) DESC, s.sort_title COLLATE NOCASE ASC",
         );
         let like_pattern = format!("%{}%", escape_like_pattern(target));
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -2683,6 +2794,15 @@ impl Database {
 
     pub fn get_playlist(&self, user_id: &str, playlist_id: &str) -> Result<Option<SubsonicPlaylistDto>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::get_playlist_with_conn(&conn, user_id, false, playlist_id)
+    }
+
+    fn get_playlist_with_conn(
+        conn: &Connection,
+        user_id: &str,
+        is_admin: bool,
+        playlist_id: &str,
+    ) -> Result<Option<SubsonicPlaylistDto>, String> {
         let mut playlist: Option<SubsonicPlaylistDto> = conn
             .query_row(
                 "SELECT
@@ -2690,8 +2810,8 @@ impl Database {
                     p.created_at, p.updated_at
                  FROM playlists p
                  LEFT JOIN users u ON u.id = p.owner_id
-                 WHERE p.id = ?1 AND (p.owner_id = ?2 OR p.is_public = 1)",
-                params![playlist_id, user_id],
+                 WHERE p.id = ?1 AND (?3 = 1 OR p.owner_id = ?2 OR p.is_public = 1)",
+                params![playlist_id, user_id, is_admin as i64],
                 |r| {
                     Ok(SubsonicPlaylistDto {
                         id: r.get(0)?,
@@ -2728,7 +2848,7 @@ impl Database {
 
         pl.song_count = songs.len() as u32;
         pl.duration = songs.iter().map(|s| s.duration).sum();
-        pl.cover_art = Self::playlist_cover_art_id_with_conn(&conn, &pl.id)?;
+        pl.cover_art = Self::playlist_cover_art_id_with_conn(conn, &pl.id)?;
         pl.entry = Some(songs);
         Ok(playlist)
     }
@@ -2736,46 +2856,59 @@ impl Database {
     pub fn create_or_replace_playlist(
         &self,
         user_id: &str,
+        is_admin: bool,
         playlist_id: Option<&str>,
         name: Option<&str>,
         song_ids: &[String],
-    ) -> Result<SubsonicPlaylistDto, String> {
+    ) -> Result<SubsonicPlaylistDto, PlaylistWriteError> {
         let now = now_iso();
-        let pid = playlist_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("pl-{}", uuid::Uuid::new_v4()));
+        let requested_pid = playlist_id.map(str::trim).filter(|s| !s.is_empty());
 
-        {
-            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+        let pid = {
+            let tx = conn
+                .transaction()
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
 
-            let exists: Option<String> = tx
-                .query_row("SELECT owner_id FROM playlists WHERE id = ?1", params![pid], |r| r.get(0))
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-            if let Some(owner) = exists {
-                if owner != user_id {
-                    return Err("Not authorized to modify playlist".to_string());
+            let pid = if let Some(existing_pid) = requested_pid {
+                let owner: Option<String> = tx
+                    .query_row(
+                        "SELECT owner_id FROM playlists WHERE id = ?1",
+                        params![existing_pid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+                let Some(owner) = owner else {
+                    return Err(PlaylistWriteError::NotFound);
+                };
+                if owner != user_id && !is_admin {
+                    return Err(PlaylistWriteError::Forbidden);
                 }
                 if let Some(new_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
                     tx.execute(
                         "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![new_name, now, pid],
+                        params![new_name, now, existing_pid],
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
                 } else {
                     tx.execute(
                         "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
-                        params![now, pid],
+                        params![now, existing_pid],
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
                 }
-                tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![pid])
-                    .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                    params![existing_pid],
+                )
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+                existing_pid.to_string()
             } else {
+                let new_pid = format!("pl-{}", uuid::Uuid::new_v4());
                 let pl_name = name
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2783,50 +2916,60 @@ impl Database {
                 tx.execute(
                     "INSERT INTO playlists (id, owner_id, name, comment, is_public, created_at, updated_at)
                      VALUES (?1, ?2, ?3, NULL, 0, ?4, ?4)",
-                    params![pid, user_id, pl_name, now],
+                    params![new_pid, user_id, pl_name, now],
                 )
-                .map_err(|e| e.to_string())?;
-            }
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+                new_pid
+            };
 
             let mut ins = tx
                 .prepare("INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES (?1, ?2, ?3)")
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             for (idx, sid) in song_ids.iter().enumerate() {
                 ins.execute(params![pid, idx as i64, sid])
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             }
             drop(ins);
-            tx.commit().map_err(|e| e.to_string())?;
-        }
+            tx.commit()
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+            pid
+        };
 
-        self.get_playlist(user_id, &pid)?
-            .ok_or_else(|| "Playlist disappeared after save".to_string())
+        Self::get_playlist_with_conn(&conn, user_id, is_admin, &pid)
+            .map_err(PlaylistWriteError::Db)?
+            .ok_or_else(|| PlaylistWriteError::Db("Playlist disappeared after save".to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn update_playlist(
         &self,
         user_id: &str,
+        is_admin: bool,
         playlist_id: &str,
         name: Option<&str>,
         comment: Option<&str>,
         is_public: Option<bool>,
         song_ids_to_add: &[String],
         song_indexes_to_remove: &[usize],
-    ) -> Result<bool, String> {
+    ) -> Result<(), PlaylistWriteError> {
         let now = now_iso();
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
 
         let owner: Option<String> = tx
             .query_row("SELECT owner_id FROM playlists WHERE id = ?1", params![playlist_id], |r| r.get(0))
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
         let Some(owner) = owner else {
-            return Ok(false);
+            return Err(PlaylistWriteError::NotFound);
         };
-        if owner != user_id {
-            return Err("Not authorized to update playlist".to_string());
+        if owner != user_id && !is_admin {
+            return Err(PlaylistWriteError::Forbidden);
         }
 
         if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2834,32 +2977,32 @@ impl Database {
                 "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
                 params![n, now, playlist_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
         }
         if let Some(c) = comment {
             tx.execute(
                 "UPDATE playlists SET comment = ?1, updated_at = ?2 WHERE id = ?3",
                 params![c, now, playlist_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
         }
         if let Some(pub_flag) = is_public {
             tx.execute(
                 "UPDATE playlists SET is_public = ?1, updated_at = ?2 WHERE id = ?3",
                 params![pub_flag as i64, now, playlist_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
         }
 
         if !song_indexes_to_remove.is_empty() || !song_ids_to_add.is_empty() {
             let mut stmt = tx
                 .prepare("SELECT song_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC")
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             let current: Vec<String> = stmt
                 .query_map(params![playlist_id], |r| r.get(0))
-                .map_err(|e| e.to_string())?
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             drop(stmt);
 
             let remove_set: HashSet<usize> = song_indexes_to_remove.iter().copied().collect();
@@ -2872,24 +3015,25 @@ impl Database {
             updated.extend(song_ids_to_add.iter().cloned());
 
             tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![playlist_id])
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             let mut ins = tx
                 .prepare("INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES (?1, ?2, ?3)")
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             for (idx, sid) in updated.iter().enumerate() {
                 ins.execute(params![playlist_id, idx as i64, sid])
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             }
             drop(ins);
             tx.execute(
                 "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
                 params![now, playlist_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
         }
 
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(true)
+        tx.commit()
+            .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+        Ok(())
     }
 
     pub fn delete_playlist(&self, user_id: &str, is_admin: bool, playlist_id: &str) -> Result<bool, String> {
@@ -3682,5 +3826,143 @@ mod tests {
         assert_eq!(normalize_sort_key("An Honest Man"), "honest man");
         assert_eq!(normalize_sort_key("A Tribe Called Quest"), "tribe called quest");
         assert_eq!(normalize_sort_key("La"), "la");
+    }
+
+    #[test]
+    fn startup_migration_heals_orphaned_playlist_tracks_and_gaps() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-pl-heal-{}", uuid::Uuid::new_v4()));
+        {
+            let db = Database::open(&tmp).unwrap();
+            let user = db.create_user("tester", "enc", None, true).unwrap();
+            db.commit_scan_changes(
+                &[
+                    make_test_track("p/1.mp3", "Song A", "Artist", "Artist", "Album", None, "[]"),
+                    make_test_track("p/2.mp3", "Song B", "Artist", "Artist", "Album", None, "[]"),
+                    make_test_track("p/3.mp3", "Song C", "Artist", "Artist", "Album", None, "[]"),
+                ],
+                &std::collections::HashSet::new(),
+                false,
+            )
+            .unwrap();
+
+            let (_, _, songs) = db.search(&user.id, "", 0, 0, 0, 0, 10, 0).unwrap();
+            let a = songs.iter().find(|s| s.title == "Song A").unwrap().id.clone();
+            let b = songs.iter().find(|s| s.title == "Song B").unwrap().id.clone();
+            let c = songs.iter().find(|s| s.title == "Song C").unwrap().id.clone();
+
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO playlists (id, owner_id, name, comment, is_public, created_at, updated_at)
+                 VALUES ('pl-heal', ?1, 'Healed Mix', NULL, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![user.id],
+            )
+            .unwrap();
+            // Non-contiguous positions with an orphaned deleted song_id at position 2
+            conn.execute(
+                "INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES
+                 ('pl-heal', 0, ?1),
+                 ('pl-heal', 2, 'deleted-song-id'),
+                 ('pl-heal', 5, ?2),
+                 ('pl-heal', 9, ?3)",
+                params![a, b, c],
+            )
+            .unwrap();
+        }
+
+        // Re-opening Database::open must heal orphaned rows and resequence positions 0..N-1
+        let db = Database::open(&tmp).unwrap();
+        let playlists = db.list_playlists(&db.find_user_by_username("tester").unwrap().unwrap().id).unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].song_count, 3);
+
+        let user = db.find_user_by_username("tester").unwrap().unwrap();
+        let pl = db.get_playlist(&user.id, "pl-heal").unwrap().unwrap();
+        let titles: Vec<&str> = pl.entry.as_ref().unwrap().iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["Song A", "Song B", "Song C"]);
+
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT position FROM playlist_tracks WHERE playlist_id = 'pl-heal' ORDER BY position ASC")
+            .unwrap();
+        let positions: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(positions, vec![0, 1, 2]);
+
+        drop(stmt);
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn per_user_play_stats_isolation_in_db() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-play-stats-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let alice = db.create_user("alice", "enc", None, false).unwrap();
+        let bob = db.create_user("bob", "enc", None, false).unwrap();
+
+        db.commit_scan_changes(
+            &[
+                make_test_track("a/1.mp3", "Track One", "Shared Artist", "Shared Artist", "Album One", None, "[]"),
+                make_test_track("b/1.mp3", "Track Two", "Shared Artist", "Shared Artist", "Album Two", None, "[]"),
+            ],
+            &std::collections::HashSet::new(),
+            false,
+        )
+        .unwrap();
+
+        let (_, albums, songs) = db.search(&alice.id, "", 0, 0, 10, 0, 10, 0).unwrap();
+        let s1 = songs.iter().find(|s| s.title == "Track One").unwrap().id.clone();
+        let s2 = songs.iter().find(|s| s.title == "Track Two").unwrap().id.clone();
+        let a1 = albums.iter().find(|a| a.name == "Album One").unwrap().id.clone();
+        let a2 = albums.iter().find(|a| a.name == "Album Two").unwrap().id.clone();
+
+        // Alice plays Track One twice; Bob plays Track Two once
+        db.record_scrobble(&alice.id, &s1).unwrap();
+        db.record_scrobble(&alice.id, &s1).unwrap();
+        db.record_scrobble(&bob.id, &s2).unwrap();
+
+        // Song stats are isolated per user
+        let alice_s1 = db.get_song(&alice.id, &s1).unwrap().unwrap();
+        assert_eq!(alice_s1.play_count, 2);
+        assert!(alice_s1.played.is_some());
+
+        let bob_s1 = db.get_song(&bob.id, &s1).unwrap().unwrap();
+        assert_eq!(bob_s1.play_count, 0);
+        assert!(bob_s1.played.is_none());
+
+        let bob_s2 = db.get_song(&bob.id, &s2).unwrap().unwrap();
+        assert_eq!(bob_s2.play_count, 1);
+        assert!(bob_s2.played.is_some());
+
+        // Album stats & album list ordering are isolated per user
+        let bob_a1 = db.get_album(&bob.id, &a1).unwrap().unwrap();
+        assert_eq!(bob_a1.play_count, 0);
+        assert!(bob_a1.played.is_none());
+
+        let alice_freq = db.get_album_list(&alice.id, "frequent", 10, 0, None, None, None).unwrap();
+        assert_eq!(alice_freq[0].id, a1);
+        assert_eq!(alice_freq[0].play_count, 2);
+
+        let bob_freq = db.get_album_list(&bob.id, "frequent", 10, 0, None, None, None).unwrap();
+        assert_eq!(bob_freq[0].id, a2);
+        assert_eq!(bob_freq[0].play_count, 1);
+        assert_eq!(bob_freq[1].id, a1);
+        assert_eq!(bob_freq[1].play_count, 0);
+
+        let bob_recent = db.get_album_list(&bob.id, "recent", 10, 0, None, None, None).unwrap();
+        assert_eq!(bob_recent[0].id, a2);
+
+        // get_top_songs orders by per-user play count
+        let alice_top = db.get_top_songs(&alice.id, "Shared Artist", 10).unwrap();
+        assert_eq!(alice_top[0].id, s1);
+        let bob_top = db.get_top_songs(&bob.id, "Shared Artist", 10).unwrap();
+        assert_eq!(bob_top[0].id, s2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

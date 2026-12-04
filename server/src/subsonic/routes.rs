@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, State};
@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 
 use crate::auth::AuthenticatedUser;
 use crate::db::{
-    normalize_sort_key, now_iso, ExpiresUpdate, ShareRecord, SubsonicAlbumDto, SubsonicArtistDto,
-    SubsonicSongDto, UpdateShareOutcome, IGNORED_ARTICLES,
+    normalize_sort_key, now_iso, ExpiresUpdate, PlaylistWriteError, ShareRecord, SubsonicAlbumDto,
+    SubsonicArtistDto, SubsonicSongDto, UpdateShareOutcome, IGNORED_ARTICLES,
 };
 use crate::plugins::ServerEvent;
 use crate::scanner::read_lyrics_for_song;
@@ -18,11 +18,35 @@ use crate::subsonic::media::{handle_get_cover_art, handle_stream_or_download, sa
 use crate::subsonic::response::{subsonic_error, subsonic_ok, ResponseFormat};
 use crate::subsonic::{NowPlayingEntry, SubsonicParams, SubsonicState};
 
+const NOW_PLAYING_TTL_MS: u64 = 15 * 60 * 1000;
+const MAX_NOW_PLAYING_ENTRIES: usize = 500;
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn upsert_now_playing(
+    map: &mut HashMap<String, NowPlayingEntry>,
+    entry: NowPlayingEntry,
+    now_ms: u64,
+) {
+    let cutoff = now_ms.saturating_sub(NOW_PLAYING_TTL_MS);
+    map.retain(|_, v| v.updated_at_ms >= cutoff);
+    let key = format!("{}::{}", entry.user_id, entry.player_name);
+    map.insert(key, entry);
+    while map.len() > MAX_NOW_PLAYING_ENTRIES {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.updated_at_ms)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
 }
 
 fn bucket_letter(name: &str) -> String {
@@ -610,7 +634,14 @@ pub async fn handle_endpoint(
                 if submission {
                     match state.db.record_scrobble(&user.id, &song_id) {
                         Ok(Some(_)) => {
-                            state.now_playing.write().await.remove(&format!("{}::{song_id}", user.id));
+                            {
+                                let mut guard = state.now_playing.write().await;
+                                let player_key = format!("{}::{}", user.id, player_name);
+                                if guard.get(&player_key).is_some_and(|e| e.song_id == song_id) {
+                                    guard.remove(&player_key);
+                                }
+                                guard.remove(&format!("{}::{song_id}", user.id));
+                            }
                             state.event_bus.emit(ServerEvent::TrackScrobbled {
                                 song_id,
                                 user_id: user.id.clone(),
@@ -622,16 +653,25 @@ pub async fn handle_endpoint(
                         Err(e) => return subsonic_error(format, 0, e),
                     }
                 } else {
-                    state.now_playing.write().await.insert(
-                        format!("{}::{song_id}", user.id),
-                        NowPlayingEntry {
-                            song_id: song_id.clone(),
-                            user_id: user.id.clone(),
-                            username: user.username.clone(),
-                            player_name: player_name.clone(),
-                            updated_at_ms: now_ms,
-                        },
-                    );
+                    match state.db.get_song(&user.id, &song_id) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return subsonic_error(format, 70, "Song not found"),
+                        Err(e) => return subsonic_error(format, 0, e),
+                    }
+                    {
+                        let mut guard = state.now_playing.write().await;
+                        upsert_now_playing(
+                            &mut guard,
+                            NowPlayingEntry {
+                                song_id: song_id.clone(),
+                                user_id: user.id.clone(),
+                                username: user.username.clone(),
+                                player_name: player_name.clone(),
+                                updated_at_ms: now_ms,
+                            },
+                            now_ms,
+                        );
+                    }
                     state.event_bus.emit(ServerEvent::TrackPlayed {
                         song_id,
                         user_id: user.id.clone(),
@@ -645,7 +685,7 @@ pub async fn handle_endpoint(
 
         "getnowplaying" => {
             let now = now_unix_ms();
-            let cutoff = now.saturating_sub(15 * 60 * 1000);
+            let cutoff = now.saturating_sub(NOW_PLAYING_TTL_MS);
             let active: Vec<NowPlayingEntry> = {
                 let mut guard = state.now_playing.write().await;
                 guard.retain(|_, v| v.updated_at_ms >= cutoff);
@@ -658,7 +698,7 @@ pub async fn handle_endpoint(
                     if let Ok(mut val) = serde_json::to_value(&song) {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("username".to_string(), json!(item.username));
-                            let mins = (now - item.updated_at_ms) / 60_000;
+                            let mins = now.saturating_sub(item.updated_at_ms) / 60_000;
                             obj.insert("minutesAgo".to_string(), json!(mins));
                             obj.insert("playerId".to_string(), json!(1));
                             obj.insert("playerName".to_string(), json!(item.player_name));
@@ -713,12 +753,21 @@ pub async fn handle_endpoint(
                 return subsonic_error(format, 10, "Missing required parameter 'name' or 'playlistId'");
             }
             let song_ids = params.get_all("songId");
-            match state
-                .db
-                .create_or_replace_playlist(&user.id, playlist_id, name, &song_ids)
-            {
+            match state.db.create_or_replace_playlist(
+                &user.id,
+                user.is_admin,
+                playlist_id,
+                name,
+                &song_ids,
+            ) {
                 Ok(pl) => subsonic_ok(format, json!({ "playlist": pl })),
-                Err(e) => subsonic_error(format, 50, e),
+                Err(PlaylistWriteError::NotFound) => {
+                    subsonic_error(format, 70, "Playlist not found")
+                }
+                Err(PlaylistWriteError::Forbidden) => {
+                    subsonic_error(format, 50, "Not authorized to modify playlist")
+                }
+                Err(PlaylistWriteError::Db(e)) => subsonic_error(format, 0, e),
             }
         }
 
@@ -738,6 +787,7 @@ pub async fn handle_endpoint(
 
             match state.db.update_playlist(
                 &user.id,
+                user.is_admin,
                 playlist_id,
                 name,
                 comment,
@@ -745,9 +795,14 @@ pub async fn handle_endpoint(
                 &add_ids,
                 &remove_idxs,
             ) {
-                Ok(true) => subsonic_ok(format, json!({})),
-                Ok(false) => subsonic_error(format, 70, "Playlist not found"),
-                Err(e) => subsonic_error(format, 50, e),
+                Ok(()) => subsonic_ok(format, json!({})),
+                Err(PlaylistWriteError::NotFound) => {
+                    subsonic_error(format, 70, "Playlist not found")
+                }
+                Err(PlaylistWriteError::Forbidden) => {
+                    subsonic_error(format, 50, "Not authorized to update playlist")
+                }
+                Err(PlaylistWriteError::Db(e)) => subsonic_error(format, 0, e),
             }
         }
 
@@ -1095,7 +1150,10 @@ pub async fn public_share_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::bucket_letter;
+    use std::collections::HashMap;
+
+    use super::{bucket_letter, upsert_now_playing, MAX_NOW_PLAYING_ENTRIES, NOW_PLAYING_TTL_MS};
+    use crate::subsonic::NowPlayingEntry;
 
     #[test]
     fn bucket_letter_respects_all_ignored_articles() {
@@ -1107,5 +1165,41 @@ mod tests {
         assert_eq!(bucket_letter("Le Freak"), "F");
         assert_eq!(bucket_letter("The Beatles"), "B");
         assert_eq!(bucket_letter("99 Luftballons"), "#");
+    }
+
+    #[test]
+    fn now_playing_prunes_expired_and_caps_total_entries() {
+        let mut map = HashMap::new();
+        let now_ms = 2_000_000;
+        // Insert an expired entry that should be pruned on next upsert
+        map.insert(
+            "stale::client".to_string(),
+            NowPlayingEntry {
+                song_id: "s-stale".to_string(),
+                user_id: "stale".to_string(),
+                username: "stale".to_string(),
+                player_name: "client".to_string(),
+                updated_at_ms: now_ms - NOW_PLAYING_TTL_MS - 1,
+            },
+        );
+
+        for i in 0..(MAX_NOW_PLAYING_ENTRIES + 10) {
+            upsert_now_playing(
+                &mut map,
+                NowPlayingEntry {
+                    song_id: format!("song-{i}"),
+                    user_id: format!("user-{i}"),
+                    username: format!("user-{i}"),
+                    player_name: "client".to_string(),
+                    updated_at_ms: now_ms + i as u64,
+                },
+                now_ms + i as u64,
+            );
+        }
+
+        assert!(!map.contains_key("stale::client"));
+        assert_eq!(map.len(), MAX_NOW_PLAYING_ENTRIES);
+        assert!(!map.contains_key("user-0::client"));
+        assert!(map.contains_key(&format!("user-{}::client", MAX_NOW_PLAYING_ENTRIES + 9)));
     }
 }

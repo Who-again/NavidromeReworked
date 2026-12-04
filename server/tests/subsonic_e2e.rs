@@ -1931,3 +1931,530 @@ async fn ytdlp_ssrf_per_user_isolation_redaction_and_remote_fallback_e2e() {
         .unwrap();
     assert_eq!(remote_admin_res.status(), reqwest::StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn task5_playlist_cascade_prune_auth_and_missing_id_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task5-playlist-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album_dir = music_dir.join("Cascade Artist").join("Cascade Album");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let track_a = album_dir.join("01 - Track A.opus");
+    let track_b = album_dir.join("02 - Track B.opus");
+    let track_c = album_dir.join("03 - Track C.opus");
+    generate_fixture_opus(&track_a, "Cascade Artist", "Cascade Album", "Track A", "1");
+    generate_fixture_opus(&track_b, "Cascade Artist", "Cascade Album", "Track B", "2");
+    generate_fixture_opus(&track_c, "Cascade Artist", "Cascade Album", "Track C", "3");
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+    state
+        .db
+        .create_user(
+            "alice",
+            &state.auth.encrypt_password("alicepass").unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    state
+        .db
+        .create_user(
+            "bob",
+            &state.auth.encrypt_password("bobpass").unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let mut search_qs = subsonic_qs("alice", "alicepass", "json");
+    search_qs.push(("query".into(), "".into()));
+    search_qs.push(("songCount".into(), "10".into()));
+    let sr: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&search_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let songs = sr["subsonic-response"]["searchResult3"]["song"].as_array().unwrap();
+    let find_id = |title: &str| {
+        songs
+            .iter()
+            .find(|s| s["title"] == title)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let id_a = find_id("Track A");
+    let id_b = find_id("Track B");
+    let id_c = find_id("Track C");
+
+    // 1. Missing playlistId on createPlaylist returns Subsonic Error 70 (does NOT create row)
+    let mut missing_cp = subsonic_qs("alice", "alicepass", "json");
+    missing_cp.push(("playlistId".into(), "missing-id".into()));
+    missing_cp.push(("name".into(), "Test".into()));
+    let missing_res: Value = http
+        .get(format!("{base}/rest/createPlaylist.view"))
+        .query(&missing_cp)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(missing_res["subsonic-response"]["status"], "failed");
+    assert_eq!(missing_res["subsonic-response"]["error"]["code"], 70);
+
+    let mut check_missing = subsonic_qs("alice", "alicepass", "json");
+    check_missing.push(("id".into(), "missing-id".into()));
+    let get_missing: Value = http
+        .get(format!("{base}/rest/getPlaylist.view"))
+        .query(&check_missing)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_missing["subsonic-response"]["error"]["code"], 70);
+
+    // 2. Alice creates playlist [A, B, C]
+    let mut cp_qs = subsonic_qs("alice", "alicepass", "json");
+    cp_qs.push(("name".into(), "Cascade Mix".into()));
+    cp_qs.push(("songId".into(), id_a.clone()));
+    cp_qs.push(("songId".into(), id_b.clone()));
+    cp_qs.push(("songId".into(), id_c.clone()));
+    let cp_res: Value = http
+        .get(format!("{base}/rest/createPlaylist.view"))
+        .query(&cp_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_id = cp_res["subsonic-response"]["playlist"]["id"].as_str().unwrap().to_string();
+    assert_eq!(cp_res["subsonic-response"]["playlist"]["songCount"], 3);
+
+    // 3. Bob (non-admin) gets Error 50 on updatePlaylist and createPlaylist?playlistId=...
+    let mut bob_upd = subsonic_qs("bob", "bobpass", "json");
+    bob_upd.push(("playlistId".into(), pl_id.clone()));
+    bob_upd.push(("name".into(), "Hijacked".into()));
+    let bob_upd_res: Value = http
+        .get(format!("{base}/rest/updatePlaylist.view"))
+        .query(&bob_upd)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_upd_res["subsonic-response"]["status"], "failed");
+    assert_eq!(bob_upd_res["subsonic-response"]["error"]["code"], 50);
+
+    let mut bob_rep = subsonic_qs("bob", "bobpass", "json");
+    bob_rep.push(("playlistId".into(), pl_id.clone()));
+    bob_rep.push(("songId".into(), id_a.clone()));
+    let bob_rep_res: Value = http
+        .get(format!("{base}/rest/createPlaylist.view"))
+        .query(&bob_rep)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_rep_res["subsonic-response"]["status"], "failed");
+    assert_eq!(bob_rep_res["subsonic-response"]["error"]["code"], 50);
+
+    // 4. Admin CAN updatePlaylist on Alice's playlist
+    let mut admin_upd = subsonic_qs("admin", "admin123", "json");
+    admin_upd.push(("playlistId".into(), pl_id.clone()));
+    admin_upd.push(("comment".into(), "Admin curated".into()));
+    let admin_upd_res: Value = http
+        .get(format!("{base}/rest/updatePlaylist.view"))
+        .query(&admin_upd)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_upd_res["subsonic-response"]["status"], "ok");
+
+    // 5. Delete Track A from disk and rescan -> playlist_tracks pruned & resequenced
+    std::fs::remove_file(&track_a).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    let pls_res: Value = http
+        .get(format!("{base}/rest/getPlaylists.view"))
+        .query(&subsonic_qs("alice", "alicepass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pl_list = pls_res["subsonic-response"]["playlists"]["playlist"].as_array().unwrap();
+    assert_eq!(pl_list.len(), 1);
+    assert_eq!(pl_list[0]["songCount"], 2);
+
+    let mut gp_qs = subsonic_qs("alice", "alicepass", "json");
+    gp_qs.push(("id".into(), pl_id.clone()));
+    let gp_res: Value = http
+        .get(format!("{base}/rest/getPlaylist.view"))
+        .query(&gp_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = gp_res["subsonic-response"]["playlist"]["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["id"], id_b);
+    assert_eq!(entries[1]["id"], id_c);
+
+    // Removing index 0 must remove Track B, leaving only [Track C]
+    let mut rem0 = subsonic_qs("alice", "alicepass", "json");
+    rem0.push(("playlistId".into(), pl_id.clone()));
+    rem0.push(("songIndexToRemove".into(), "0".into()));
+    let rem0_res: Value = http
+        .get(format!("{base}/rest/updatePlaylist.view"))
+        .query(&rem0)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rem0_res["subsonic-response"]["status"], "ok");
+
+    let gp_after: Value = http
+        .get(format!("{base}/rest/getPlaylist.view"))
+        .query(&gp_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let after_entries = gp_after["subsonic-response"]["playlist"]["entry"].as_array().unwrap();
+    assert_eq!(after_entries.len(), 1);
+    assert_eq!(after_entries[0]["id"], id_c);
+}
+
+#[tokio::test]
+async fn task5_per_user_play_stats_and_now_playing_safety_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task5-stats-np-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let album1_dir = music_dir.join("Stats Artist").join("Alpha Album");
+    let album2_dir = music_dir.join("Stats Artist").join("Beta Album");
+    std::fs::create_dir_all(&album1_dir).unwrap();
+    std::fs::create_dir_all(&album2_dir).unwrap();
+
+    generate_fixture_opus(&album1_dir.join("01 - Song A.opus"), "Stats Artist", "Alpha Album", "Song A", "1");
+    generate_fixture_opus(&album2_dir.join("01 - Song B.opus"), "Stats Artist", "Beta Album", "Song B", "1");
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+    state
+        .db
+        .create_user(
+            "alice",
+            &state.auth.encrypt_password("alicepass").unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    state
+        .db
+        .create_user(
+            "bob",
+            &state.auth.encrypt_password("bobpass").unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let mut search_qs = subsonic_qs("alice", "alicepass", "json");
+    search_qs.push(("query".into(), "".into()));
+    search_qs.push(("albumCount".into(), "10".into()));
+    search_qs.push(("songCount".into(), "10".into()));
+    let sr: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&search_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let songs = sr["subsonic-response"]["searchResult3"]["song"].as_array().unwrap();
+    let albums = sr["subsonic-response"]["searchResult3"]["album"].as_array().unwrap();
+    let song_a = songs.iter().find(|s| s["title"] == "Song A").unwrap()["id"].as_str().unwrap().to_string();
+    let song_b = songs.iter().find(|s| s["title"] == "Song B").unwrap()["id"].as_str().unwrap().to_string();
+    let album_a = albums.iter().find(|a| a["name"] == "Alpha Album").unwrap()["id"].as_str().unwrap().to_string();
+
+    // 1. scrobble?submission=false with nonexistent song returns Error 70 & does NOT populate getNowPlaying
+    let mut bad_np = subsonic_qs("alice", "alicepass", "json");
+    bad_np.push(("id".into(), "nonexistent-song-id".into()));
+    bad_np.push(("submission".into(), "false".into()));
+    let bad_np_res: Value = http
+        .get(format!("{base}/rest/scrobble.view"))
+        .query(&bad_np)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_np_res["subsonic-response"]["status"], "failed");
+    assert_eq!(bad_np_res["subsonic-response"]["error"]["code"], 70);
+
+    let np_empty: Value = http
+        .get(format!("{base}/rest/getNowPlaying.view"))
+        .query(&subsonic_qs("alice", "alicepass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(np_empty["subsonic-response"]["nowPlaying"]["entry"].as_array().unwrap().len(), 0);
+
+    // 2. Playing Song A then Song B from same user+client replaces Song A (count == 1)
+    let mut np_a = subsonic_qs("alice", "alicepass", "json");
+    np_a.push(("id".into(), song_a.clone()));
+    np_a.push(("submission".into(), "false".into()));
+    http.get(format!("{base}/rest/scrobble.view")).query(&np_a).send().await.unwrap();
+
+    let mut np_b = subsonic_qs("alice", "alicepass", "json");
+    np_b.push(("id".into(), song_b.clone()));
+    np_b.push(("submission".into(), "false".into()));
+    http.get(format!("{base}/rest/scrobble.view")).query(&np_b).send().await.unwrap();
+
+    let np_one: Value = http
+        .get(format!("{base}/rest/getNowPlaying.view"))
+        .query(&subsonic_qs("alice", "alicepass", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let np_entries = np_one["subsonic-response"]["nowPlaying"]["entry"].as_array().unwrap();
+    assert_eq!(np_entries.len(), 1);
+    assert_eq!(np_entries[0]["id"], song_b);
+
+    // 3. Alice scrobbles Song A (submission=true) -> isolated per-user play stats
+    let mut scr_a = subsonic_qs("alice", "alicepass", "json");
+    scr_a.push(("id".into(), song_a.clone()));
+    scr_a.push(("submission".into(), "true".into()));
+    http.get(format!("{base}/rest/scrobble.view")).query(&scr_a).send().await.unwrap();
+
+    let mut get_sa_alice = subsonic_qs("alice", "alicepass", "json");
+    get_sa_alice.push(("id".into(), song_a.clone()));
+    let alice_song: Value = http
+        .get(format!("{base}/rest/getSong.view"))
+        .query(&get_sa_alice)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_song["subsonic-response"]["song"]["playCount"], 1);
+    assert!(alice_song["subsonic-response"]["song"]["played"].is_string());
+
+    let mut get_sa_bob = subsonic_qs("bob", "bobpass", "json");
+    get_sa_bob.push(("id".into(), song_a.clone()));
+    let bob_song: Value = http
+        .get(format!("{base}/rest/getSong.view"))
+        .query(&get_sa_bob)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_song["subsonic-response"]["song"]["playCount"], 0);
+    assert!(bob_song["subsonic-response"]["song"]["played"].is_null());
+
+    let mut get_aa_bob = subsonic_qs("bob", "bobpass", "json");
+    get_aa_bob.push(("id".into(), album_a.clone()));
+    let bob_album: Value = http
+        .get(format!("{base}/rest/getAlbum.view"))
+        .query(&get_aa_bob)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_album["subsonic-response"]["album"]["playCount"], 0);
+    assert!(bob_album["subsonic-response"]["album"]["played"].is_null());
+
+    let mut freq_alice = subsonic_qs("alice", "alicepass", "json");
+    freq_alice.push(("type".into(), "frequent".into()));
+    let alice_freq: Value = http
+        .get(format!("{base}/rest/getAlbumList2.view"))
+        .query(&freq_alice)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_albums = alice_freq["subsonic-response"]["albumList2"]["album"].as_array().unwrap();
+    assert_eq!(alice_albums[0]["id"], album_a);
+    assert_eq!(alice_albums[0]["playCount"], 1);
+
+    let mut freq_bob = subsonic_qs("bob", "bobpass", "json");
+    freq_bob.push(("type".into(), "frequent".into()));
+    let bob_freq: Value = http
+        .get(format!("{base}/rest/getAlbumList2.view"))
+        .query(&freq_bob)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_albums = bob_freq["subsonic-response"]["albumList2"]["album"].as_array().unwrap();
+    for al in bob_albums {
+        assert_eq!(al["playCount"], 0);
+        assert!(al["played"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn task5_get_now_playing_future_timestamp_does_not_underflow() {
+    use navidrome_reworked_server::subsonic::{rest_router, NowPlayingEntry, SubsonicState};
+
+    let sandbox = TempDirGuard::new("nd-task5-np-underflow");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&music_dir).unwrap();
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (_app, state) = build_app(cfg).unwrap();
+    let user = state.db.find_user_by_username("admin").unwrap().unwrap();
+
+    // Seed one song via scan commit
+    let track = navidrome_reworked_server::db::UpsertTrackData {
+        song_id: "song-future-1".to_string(),
+        rel_path: "a/1.opus".to_string(),
+        parent_dir: "a".to_string(),
+        title: "Future Song".to_string(),
+        sort_title: "future song".to_string(),
+        album_id: "al-future-1".to_string(),
+        album_name: "Future Album".to_string(),
+        album_sort_name: "future album".to_string(),
+        artist_id: "ar-future-1".to_string(),
+        artist_name: "Future Artist".to_string(),
+        artist_sort_name: "future artist".to_string(),
+        album_artist_id: "ar-future-1".to_string(),
+        album_artist_name: "Future Artist".to_string(),
+        album_artist_sort_name: "future artist".to_string(),
+        display_artist: "Future Artist".to_string(),
+        display_album_artist: "Future Artist".to_string(),
+        artists_json: "[]".to_string(),
+        album_artists_json: "[]".to_string(),
+        track: Some(1),
+        disc_number: Some(1),
+        year: Some(2026),
+        genre: None,
+        genres_json: "[]".to_string(),
+        is_compilation: false,
+        has_embedded_art: false,
+        folder_art_path: None,
+        cover_art_id: None,
+        size: 1024,
+        mtime_ms: 1000,
+        content_type: "audio/ogg".to_string(),
+        suffix: "opus".to_string(),
+        duration: 120,
+        bit_rate: Some(128),
+        bit_depth: None,
+        sampling_rate: Some(48000),
+        channel_count: Some(2),
+        bpm: None,
+        comment: None,
+        rg_track_gain: None,
+        rg_album_gain: None,
+        rg_track_peak: None,
+        rg_album_peak: None,
+    };
+    state
+        .db
+        .commit_scan_changes(&[track], &std::collections::HashSet::new(), false)
+        .unwrap();
+
+    let sub_state = SubsonicState::new(
+        state.db.clone(),
+        state.auth.clone(),
+        state.scanner.clone(),
+        state.event_bus.clone(),
+        state.config.clone(),
+    );
+    sub_state.now_playing.write().await.insert(
+        format!("{}::FutureClient", user.id),
+        NowPlayingEntry {
+            song_id: "song-future-1".to_string(),
+            user_id: user.id.clone(),
+            username: user.username.clone(),
+            player_name: "FutureClient".to_string(),
+            updated_at_ms: u64::MAX,
+        },
+    );
+
+    let app = rest_router(sub_state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!("http://{addr}/rest/getNowPlaying.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let entries = body["subsonic-response"]["nowPlaying"]["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["minutesAgo"], 0);
+}
