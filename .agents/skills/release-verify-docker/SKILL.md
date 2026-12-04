@@ -21,6 +21,8 @@ npm run build
 
 All four commands must exit `0` with zero Clippy warnings.
 
+> **Windows Sandbox Note:** Two Rust unit tests (`remote_cache_is_bounded_to_512_entries` and `dispatch_event_caps_concurrent_hook_executions`) connect to localhost `127.0.0.1` mock servers, and `cargo test` / `cargo build --release` require MSVC `link.exe`. In restricted no-network/sandboxed terminals, keep `typecheck`, `vitest`, `clippy`, and `vite build` sandboxed, and run only `cargo test` / `cargo build --release` outside the sandbox (`BypassSandbox: true`).
+
 ## 2. Isolated Windows Release Server for `/browser` Stress Testing
 
 Never point test runs at `/music`, `D:\shs\navidrome\music`, or live `./data` volumes. Launch the release binary as a background daemon against a temporary directory under `$env:TEMP` with `API_PORT` unset so it serves `dist/client`:
