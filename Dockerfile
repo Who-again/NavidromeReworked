@@ -31,12 +31,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     atomicparsley \
     ca-certificates \
     curl \
-  && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+    tini \
+  && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
   && chmod a+rx /usr/local/bin/yt-dlp \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rust-builder /app/server/target/release/navidrome-reworked-server /app/navidrome-reworked-server
 COPY --from=web-builder /app/dist/client /app/dist/client
+
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /usr/sbin/nologin appuser \
+  && mkdir -p /data /music \
+  && chown -R appuser:appuser /app /data /music
 
 ENV PORT=3000
 ENV DATA_DIR=/data
@@ -47,4 +52,9 @@ ENV SCAN_ON_BOOT=true
 VOLUME ["/data", "/music"]
 EXPOSE 3000
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
+
+USER appuser
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/app/navidrome-reworked-server"]

@@ -2,6 +2,7 @@ services:
   navidrome-reworked:
     build: .
     container_name: navidrome-reworked
+    init: true
     restart: unless-stopped
     ports:
       - "3000:3000"
@@ -12,6 +13,7 @@ services:
       SCAN_ON_BOOT: "true"
       # On first launch, open the web UI to create your initial admin account.
       # See .env.example for optional overrides (ADMIN_USER/ADMIN_PASS, SECRET_KEY, PUBLIC_URL).
+    # Container runs as non-root appuser; ensure host ./data and ./music bind mounts are writable by its UID/GID (or set user:).
     volumes:
       - ./data:/data
       - ./music:/music

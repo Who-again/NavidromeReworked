@@ -3,5 +3,8 @@ dist
 server/target
 .env
 .git
+data
+data-test
+docs
 music
 *.log
