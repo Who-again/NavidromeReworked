@@ -17,6 +17,10 @@ export function SoundwaveCanvas() {
   const active = isPlaying && !muted;
   const activeRef = useRef(active);
   const amplitudeRef = useRef(active ? 1 : 0);
+  const barHeightsRef = useRef<Float32Array>(new Float32Array(256));
+  const clockRef = useRef(0);
+  const rafIdRef = useRef(0);
+  const ensureLoopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     soundwaveRef.current = soundwave;
@@ -24,6 +28,9 @@ export function SoundwaveCanvas() {
 
   useEffect(() => {
     activeRef.current = active;
+    if (active) {
+      ensureLoopRef.current?.();
+    }
   }, [active]);
 
   useEffect(() => {
@@ -33,9 +40,6 @@ export function SoundwaveCanvas() {
     if (!ctx) return;
 
     const bins = new Uint8Array(new ArrayBuffer(128));
-    let barHeights = new Float32Array(256);
-    let rafId = 0;
-    let clock = 0;
     let running = true;
 
     const resize = () => {
@@ -54,6 +58,7 @@ export function SoundwaveCanvas() {
     resize();
 
     const render = () => {
+      rafIdRef.current = 0;
       if (!running) return;
       const targetAmp = activeRef.current ? 1 : 0;
       amplitudeRef.current += (targetAmp - amplitudeRef.current) * 0.12;
@@ -64,7 +69,8 @@ export function SoundwaveCanvas() {
       ctx.clearRect(0, 0, w, h);
 
       if (amplitudeRef.current > 0.005) {
-        clock += 0.06;
+        clockRef.current += 0.06;
+        const clock = clockRef.current;
         const hasLive = playerEngine.getFrequencyData(bins);
 
         const barW = Math.max(2, Math.round(2.5 * dpr));
@@ -74,9 +80,12 @@ export function SoundwaveCanvas() {
         const totalUsedWidth = barCount * barW + (barCount - 1) * gap;
         const offsetX = Math.max(0, (w - totalUsedWidth) / 2);
 
-        if (barHeights.length < barCount) {
-          barHeights = new Float32Array(barCount);
+        if (barHeightsRef.current.length < barCount) {
+          const next = new Float32Array(barCount);
+          next.set(barHeightsRef.current);
+          barHeightsRef.current = next;
         }
+        const barHeights = barHeightsRef.current;
 
         const maxBarH = h * 0.8;
         const radius = barW / 2;
@@ -138,24 +147,33 @@ export function SoundwaveCanvas() {
           ctx.fill();
         }
 
-        rafId = requestAnimationFrame(render);
+        rafIdRef.current = requestAnimationFrame(render);
       } else {
         amplitudeRef.current = 0;
-        barHeights.fill(0);
-        rafId = 0;
+        barHeightsRef.current.fill(0);
       }
     };
 
-    if (active || amplitudeRef.current > 0.005) {
-      rafId = requestAnimationFrame(render);
+    const ensureLoop = () => {
+      if (!running || rafIdRef.current !== 0) return;
+      rafIdRef.current = requestAnimationFrame(render);
+    };
+    ensureLoopRef.current = ensureLoop;
+
+    if (activeRef.current || amplitudeRef.current > 0.005) {
+      ensureLoop();
     }
 
     return () => {
       running = false;
+      ensureLoopRef.current = null;
       observer.disconnect();
-      if (rafId) cancelAnimationFrame(rafId);
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
     };
-  }, [active]);
+  }, []);
 
   return (
     <canvas

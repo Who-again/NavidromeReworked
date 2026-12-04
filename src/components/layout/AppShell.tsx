@@ -1,5 +1,5 @@
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Outlet } from '@tanstack/react-router';
 import { cn } from '@/lib/utils';
 import { useGlobalShortcuts } from '@/hooks/useGlobalShortcuts';
@@ -73,6 +73,7 @@ interface WorkspaceLayoutProps {
   resizingSide: 'left' | 'right' | null;
   setResizingSide: (side: 'left' | 'right' | null) => void;
   showDesktopDrawer: boolean;
+  isDesktopLarge: boolean;
   onOpenCommand: () => void;
   onOpenShortcuts: () => void;
 }
@@ -85,6 +86,7 @@ function WorkspaceLayout({
   resizingSide,
   setResizingSide,
   showDesktopDrawer,
+  isDesktopLarge,
   onOpenCommand,
   onOpenShortcuts,
 }: WorkspaceLayoutProps) {
@@ -97,12 +99,20 @@ function WorkspaceLayout({
     latestWidth: number;
   } | null>(null);
 
-  useEffect(() => {
-    if (!showDesktopDrawer && rightPanelRef.current) {
+  useLayoutEffect(() => {
+    const el = rightPanelRef.current;
+    if (!el) return;
+    if (!showDesktopDrawer) {
       const active = document.activeElement;
-      if (active instanceof HTMLElement && rightPanelRef.current.contains(active)) {
+      if (active instanceof HTMLElement && el.contains(active)) {
         active.blur();
       }
+      el.setAttribute('aria-hidden', 'true');
+      el.inert = true;
+    } else {
+      el.removeAttribute('aria-hidden');
+      el.inert = false;
+      el.removeAttribute('inert');
     }
   }, [showDesktopDrawer]);
 
@@ -181,6 +191,7 @@ function WorkspaceLayout({
           onPointerMove={moveResize}
           onPointerUp={endResize}
           onPointerCancel={endResize}
+          onLostPointerCapture={endResize}
           onDoubleClick={() => {
             if (!leftHandleActive) return;
             setLeftWidth(LEFT_DEFAULT_WIDTH);
@@ -191,7 +202,12 @@ function WorkspaceLayout({
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
               e.preventDefault();
               const delta = e.key === 'ArrowRight' ? 16 : -16;
-              const next = clampWidth(leftWidth + delta, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH);
+              const viewportMax = Math.max(
+                LEFT_MIN_WIDTH,
+                window.innerWidth - (showDesktopDrawer ? rightWidth : 0) - 360,
+              );
+              const maxWidth = Math.min(LEFT_MAX_WIDTH, viewportMax);
+              const next = clampWidth(leftWidth + delta, LEFT_MIN_WIDTH, maxWidth);
               setLeftWidth(next);
               persistWidth(LEFT_WIDTH_KEY, next);
             }
@@ -214,9 +230,9 @@ function WorkspaceLayout({
         <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border/80 bg-background shadow-sm">
           <TopBar onOpenCommand={onOpenCommand} onOpenShortcuts={onOpenShortcuts} />
           <ScrollArea className="min-h-0 flex-1">
-            <main className="mx-auto max-w-7xl p-6 pb-28">
+            <div className="mx-auto max-w-7xl p-6 pb-28">
               <Outlet />
-            </main>
+            </div>
           </ScrollArea>
         </div>
 
@@ -236,6 +252,7 @@ function WorkspaceLayout({
           onPointerMove={moveResize}
           onPointerUp={endResize}
           onPointerCancel={endResize}
+          onLostPointerCapture={endResize}
           onDoubleClick={() => {
             if (!showDesktopDrawer) return;
             setRightWidth(RIGHT_DEFAULT_WIDTH);
@@ -246,7 +263,10 @@ function WorkspaceLayout({
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
               e.preventDefault();
               const delta = e.key === 'ArrowLeft' ? 16 : -16;
-              const next = clampWidth(rightWidth + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH);
+              const occupiedLeft = sidebarState === 'expanded' ? leftWidth : 64;
+              const viewportMax = Math.max(RIGHT_MIN_WIDTH, window.innerWidth - occupiedLeft - 360);
+              const maxWidth = Math.min(RIGHT_MAX_WIDTH, viewportMax);
+              const next = clampWidth(rightWidth + delta, RIGHT_MIN_WIDTH, maxWidth);
               setRightWidth(next);
               persistWidth(RIGHT_WIDTH_KEY, next);
             }
@@ -270,8 +290,6 @@ function WorkspaceLayout({
         <div
           ref={rightPanelRef}
           data-testid="right-sidebar-panel"
-          aria-hidden={!showDesktopDrawer}
-          inert={!showDesktopDrawer ? true : undefined}
           style={{ width: showDesktopDrawer ? `${rightWidth}px` : '0px' }}
           className={cn(
             'hidden h-full shrink-0 overflow-hidden lg:block',
@@ -283,7 +301,7 @@ function WorkspaceLayout({
             className="h-full overflow-hidden rounded-xl border border-border/80 bg-card shadow-sm"
             style={{ width: `${rightWidth}px` }}
           >
-            <RightDrawer />
+            {isDesktopLarge && <RightDrawer />}
           </div>
         </div>
       </div>
@@ -337,6 +355,7 @@ export function AppShell() {
           resizingSide={resizingSide}
           setResizingSide={setResizingSide}
           showDesktopDrawer={showDesktopDrawer}
+          isDesktopLarge={isDesktopLarge}
           onOpenCommand={() => setCommandOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
         />
@@ -354,7 +373,7 @@ export function AppShell() {
             <SheetTitle>Queue, Lyrics and Specs</SheetTitle>
             <SheetDescription>Audio queue, synced lyrics, and track specifications.</SheetDescription>
           </SheetHeader>
-          <RightDrawer />
+          {!isDesktopLarge && <RightDrawer />}
         </SheetContent>
       </Sheet>
 

@@ -10,15 +10,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Slider } from '@/components/ui/slider';
 
 export function PlaybackSettingsSection() {
-  const {
-    streamQuality,
-    replayGainMode,
-    replayGainPreAmp,
-    setStreamQuality,
-    setReplayGainMode,
-    setReplayGainPreAmp,
-    resetPlaybackSettings,
-  } = usePlayerStore();
+  const streamQuality = usePlayerStore((s) => s.streamQuality);
+  const replayGainMode = usePlayerStore((s) => s.replayGainMode);
+  const replayGainPreAmp = usePlayerStore((s) => s.replayGainPreAmp);
+  const setStreamQuality = usePlayerStore((s) => s.setStreamQuality);
+  const setReplayGainMode = usePlayerStore((s) => s.setReplayGainMode);
+  const setReplayGainPreAmp = usePlayerStore((s) => s.setReplayGainPreAmp);
+  const resetPlaybackSettings = usePlayerStore((s) => s.resetPlaybackSettings);
 
   return (
     <Card>
