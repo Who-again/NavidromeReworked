@@ -194,6 +194,7 @@ async fn events_handler(
     State(state): State<AppState>,
     axum::Extension(authed): axum::Extension<AuthenticatedUser>,
 ) -> Response {
+    let rx = state.jobs.subscribe();
     let initial_jobs = state
         .jobs
         .list_jobs_for_user(&authed.id, authed.is_admin)
@@ -204,9 +205,10 @@ async fn events_handler(
 
     let user_id = authed.id;
     let is_admin = authed.is_admin;
-    let rx = state.jobs.subscribe();
+    let jobs_mgr = state.jobs.clone();
     let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
         let user_id = user_id.clone();
+        let jobs_mgr = jobs_mgr.clone();
         async move {
             match msg {
                 Ok(JobEvent::Job(job)) => {
@@ -228,7 +230,13 @@ async fn events_handler(
                         Event::default().event("snapshot").data(data),
                     ))
                 }
-                Err(_) => None,
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
+                    let fresh_jobs = jobs_mgr.list_jobs_for_user(&user_id, is_admin).await;
+                    let data = json!({ "jobs": fresh_jobs }).to_string();
+                    Some(Ok::<Event, Infallible>(
+                        Event::default().event("snapshot").data(data),
+                    ))
+                }
             }
         }
     });
@@ -385,4 +393,102 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
     }
 
     Ok((app, state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ytdlp::{DownloadJob, JobStatus};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn events_handler_emits_resync_snapshot_when_broadcast_lags() {
+        let tmp = std::env::temp_dir().join(format!("nd-sse-lag-{}", Uuid::new_v4()));
+        let config = AppConfig {
+            port: 0,
+            serve_static: false,
+            static_dir: tmp.join("static"),
+            music_library_path: tmp.join("music"),
+            data_dir: tmp.join("data"),
+            secret_key: [7u8; 32],
+            admin_user: Some("admin".to_string()),
+            admin_pass: Some("adminpass".to_string()),
+            scan_on_boot: false,
+            scan_interval_secs: 0,
+            ytdlp_path: "yt-dlp".to_string(),
+            ffmpeg_path: "ffmpeg".to_string(),
+            public_url: None,
+            music_folder_name: "Music".to_string(),
+            internal_navidrome_url: None,
+        };
+        let (_router, state) = build_app(config).unwrap();
+
+        let authed = AuthenticatedUser {
+            id: "u-alice".to_string(),
+            username: "alice".to_string(),
+            email: None,
+            is_admin: false,
+        };
+
+        let response = events_handler(State(state.clone()), axum::Extension(authed)).await;
+        let mut body_stream = response.into_body().into_data_stream();
+
+        // First chunk should be the initial empty snapshot
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("initial sse chunk timeout")
+            .expect("initial sse chunk missing")
+            .expect("initial sse chunk error");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(first_text.contains("event: snapshot"));
+        assert!(first_text.contains("\"jobs\":[]"));
+
+        // Insert a job for Alice and a job for Bob, then overflow the 256-slot broadcast buffer
+        let make_job = |id: &str, owner: &str| DownloadJob {
+            id: id.to_string(),
+            owner_id: owner.to_string(),
+            url: "https://music.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            title: id.to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+            status: JobStatus::Downloading,
+            stage: "Downloading".to_string(),
+            percent: 50.0,
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        let alice_job = make_job("alice-job-1", "u-alice");
+        let bob_job = make_job("bob-job-1", "u-bob");
+        state.jobs.insert_test_job(alice_job.clone()).await;
+        state.jobs.insert_test_job(bob_job).await;
+
+        for _ in 0..300 {
+            state.jobs.emit_test_job(&alice_job);
+        }
+
+        // Next SSE chunk after lag MUST be a resync snapshot containing Alice's job (and NOT Bob's)
+        let resync_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("expected resync snapshot after broadcast lag, timed out")
+            .expect("resync sse chunk missing")
+            .expect("resync sse chunk error");
+        let resync_text = String::from_utf8_lossy(&resync_chunk);
+        assert!(
+            resync_text.contains("event: snapshot"),
+            "expected resync snapshot event, got: {resync_text}"
+        );
+        assert!(resync_text.contains("alice-job-1"));
+        assert!(!resync_text.contains("bob-job-1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

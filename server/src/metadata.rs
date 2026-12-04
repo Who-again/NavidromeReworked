@@ -92,7 +92,7 @@ fn noise_patterns() -> &'static [Regex] {
 
 fn windows_reserved_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)").unwrap())
 }
 
 fn multi_space_re() -> &'static Regex {
@@ -128,8 +128,8 @@ fn is_youtube_host(host: &str) -> bool {
 }
 
 pub fn quote_shlex_arg(value: &str) -> String {
-    let re = OnceLock::<Regex>::new();
-    let nl_re = re.get_or_init(|| Regex::new(r"[\r\n]+").unwrap());
+    static NL_RE: OnceLock<Regex> = OnceLock::new();
+    let nl_re = NL_RE.get_or_init(|| Regex::new(r"[\r\n]+").unwrap());
     let normalized = nl_re.replace_all(value, " ");
     let trimmed = normalized.trim();
     let escaped = trimmed.replace('\'', r#"'"'"'"#);
@@ -315,9 +315,13 @@ pub fn sanitize_path_segment(segment: &str, fallback: &str) -> String {
     };
 
     let truncated: String = safe.chars().take(120).collect();
-    let final_str = truncated.trim();
-    if final_str.is_empty() {
+    let final_str = truncated
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_str.is_empty() || final_str == "." || final_str == ".." {
         fallback.to_string()
+    } else if windows_reserved_re().is_match(final_str) {
+        format!("_{final_str}")
     } else {
         final_str.to_string()
     }
@@ -509,6 +513,30 @@ mod tests {
         assert_eq!(sanitize_path_segment("AC/DC: Back*In?Black", "Fallback"), "AC DC Back In Black");
         assert_eq!(sanitize_path_segment("CON", "Fallback"), "_CON");
         assert_eq!(sanitize_path_segment("   ...   ", "Fallback"), "Fallback");
+    }
+
+    #[test]
+    fn sanitizes_windows_reserved_names_with_dot_extensions() {
+        assert_eq!(sanitize_path_segment("CON.1", "Track"), "_CON.1");
+        assert_eq!(sanitize_path_segment("NUL.Remix", "Track"), "_NUL.Remix");
+        assert_eq!(sanitize_path_segment("AUX.Vol2", "Track"), "_AUX.Vol2");
+        assert_eq!(sanitize_path_segment("LPT1.foo", "Track"), "_LPT1.foo");
+        assert_eq!(sanitize_path_segment("CONAN", "Track"), "CONAN");
+    }
+
+    #[test]
+    fn truncates_long_segment_without_trailing_dot_or_whitespace() {
+        let raw = format!("{}.rest", "a".repeat(119));
+        let sanitized = sanitize_path_segment(&raw, "Track");
+        assert!(!sanitized.ends_with('.'), "unexpected trailing dot: {sanitized}");
+        assert!(!sanitized.ends_with(char::is_whitespace));
+        assert_eq!(sanitized, "a".repeat(119));
+
+        let raw_space_dot = format!("{} .rest", "b".repeat(118));
+        let sanitized2 = sanitize_path_segment(&raw_space_dot, "Track");
+        assert!(!sanitized2.ends_with('.'));
+        assert!(!sanitized2.ends_with(char::is_whitespace));
+        assert_eq!(sanitized2, "b".repeat(118));
     }
 
     #[test]
