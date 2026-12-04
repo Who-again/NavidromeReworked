@@ -126,6 +126,11 @@ fn render_envelope(format: &ResponseFormat, inner: Value) -> Response {
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if (ch < '\u{20}' && !matches!(ch, '\t' | '\n' | '\r'))
+            || matches!(ch, '\u{7F}' | '\u{FFFE}' | '\u{FFFF}')
+        {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -149,6 +154,19 @@ fn scalar_to_string(v: &Value) -> Option<String> {
 
 fn is_text_content_tag(tag_name: &str) -> bool {
     matches!(tag_name, "genre" | "lyrics" | "line")
+}
+
+fn is_artist_info_child_field(tag_name: &str, key: &str) -> bool {
+    matches!(tag_name, "artistInfo" | "artistInfo2")
+        && matches!(
+            key,
+            "biography"
+                | "musicBrainzId"
+                | "lastFmUrl"
+                | "smallImageUrl"
+                | "mediumImageUrl"
+                | "largeImageUrl"
+        )
 }
 
 fn write_xml_object(out: &mut String, tag_name: &str, val: &Value, is_root: bool) {
@@ -182,6 +200,7 @@ fn write_xml_object(out: &mut String, tag_name: &str, val: &Value, is_root: bool
         match v {
             Value::Null => {}
             Value::Object(_) | Value::Array(_) => children.push((k, v)),
+            _ if is_artist_info_child_field(tag_name, k) => children.push((k, v)),
             _ => {
                 if let Some(attr_val) = scalar_to_string(v) {
                     out.push(' ');
@@ -208,8 +227,7 @@ fn write_xml_object(out: &mut String, tag_name: &str, val: &Value, is_root: bool
                     write_xml_object(out, k, item, false);
                 }
             }
-            Value::Object(_) => write_xml_object(out, k, v, false),
-            _ => {}
+            _ => write_xml_object(out, k, v, false),
         }
     }
 
@@ -269,5 +287,62 @@ mod tests {
         assert!(xml.contains(">Rock &amp; Roll</genre>"));
         assert!(xml.contains(r#"<line start="1200">Hello &lt;World&gt;</line>"#));
         assert!(xml.contains("<folder>1</folder>"));
+    }
+
+    #[test]
+    fn write_xml_object_strips_control_chars_keeps_newline_tab() {
+        let mut root = Map::new();
+        root.insert("status".to_string(), Value::String("ok".to_string()));
+        root.insert(
+            "badAttr".to_string(),
+            Value::String("A\x00B\x08C\x0BD\x1FE\x7FF\u{FFFE}G\u{FFFF}H\tI\nJ".to_string()),
+        );
+        root.insert(
+            "genre".to_string(),
+            json!({
+                "value": "Rock\x00\x08\x0B\x1F\x7F\t&\nRoll"
+            }),
+        );
+
+        let mut xml = String::new();
+        write_xml_object(&mut xml, "subsonic-response", &Value::Object(root), true);
+
+        assert!(xml.contains("badAttr=\"ABCDEFGH\tI\nJ\""), "xml was: {xml}");
+        assert!(xml.contains("<genre>Rock\t&amp;\nRoll</genre>"), "xml was: {xml}");
+        for bad in ['\x00', '\x08', '\x0B', '\x1F', '\x7F', '\u{FFFE}', '\u{FFFF}'] {
+            assert!(!xml.contains(bad), "unexpected control char {bad:?} in xml");
+        }
+    }
+
+    #[test]
+    fn write_xml_object_serializes_artist_info_fields_as_child_elements() {
+        let mut root = Map::new();
+        root.insert("status".to_string(), Value::String("ok".to_string()));
+        root.insert(
+            "artistInfo2".to_string(),
+            json!({
+                "biography": "Bio & details",
+                "musicBrainzId": "mbid-123",
+                "lastFmUrl": "https://last.fm/music/Test",
+                "smallImageUrl": "http://localhost/rest/getCoverArt.view?id=al-1&s=1",
+                "mediumImageUrl": "http://localhost/rest/getCoverArt.view?id=al-1&s=2",
+                "largeImageUrl": "http://localhost/rest/getCoverArt.view?id=al-1&s=3",
+                "similarArtist": [
+                    { "id": "ar-2", "name": "Other", "albumCount": 1 }
+                ]
+            }),
+        );
+
+        let mut xml = String::new();
+        write_xml_object(&mut xml, "subsonic-response", &Value::Object(root), true);
+
+        assert!(xml.contains("<artistInfo2>"), "expected no attributes on <artistInfo2>, got: {xml}");
+        assert!(xml.contains("<biography>Bio &amp; details</biography>"), "xml was: {xml}");
+        assert!(xml.contains("<musicBrainzId>mbid-123</musicBrainzId>"), "xml was: {xml}");
+        assert!(xml.contains("<lastFmUrl>https://last.fm/music/Test</lastFmUrl>"), "xml was: {xml}");
+        assert!(xml.contains("<smallImageUrl>http://localhost/rest/getCoverArt.view?id=al-1&amp;s=1</smallImageUrl>"), "xml was: {xml}");
+        assert!(xml.contains("<mediumImageUrl>http://localhost/rest/getCoverArt.view?id=al-1&amp;s=2</mediumImageUrl>"), "xml was: {xml}");
+        assert!(xml.contains("<largeImageUrl>http://localhost/rest/getCoverArt.view?id=al-1&amp;s=3</largeImageUrl>"), "xml was: {xml}");
+        assert!(xml.contains(r#"<similarArtist"#), "xml was: {xml}");
     }
 }

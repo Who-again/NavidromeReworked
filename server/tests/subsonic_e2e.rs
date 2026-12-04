@@ -2835,3 +2835,347 @@ async fn task7_multi_range_stream_returns_200_full_audio_e2e() {
     let mr_bytes = mr_resp.bytes().await.unwrap();
     assert_eq!(mr_bytes.len(), full_len);
 }
+
+#[tokio::test]
+async fn task8_subsonic_xml_opensubsonic_compliance_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for audio E2E tests");
+
+    let sandbox = TempDirGuard::new("nd-task8-compliance");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+
+    // Artist 1: Has cover art & genre
+    let covered_dir = music_dir.join("Covered Artist").join("Covered Album");
+    std::fs::create_dir_all(&covered_dir).unwrap();
+    let cover_png = sandbox.path().join("cover_src.png");
+    create_test_png(&cover_png);
+    let covered_track = covered_dir.join("01 - Covered Track.mp3");
+    generate_fixture_mp3(
+        &covered_track,
+        &cover_png,
+        "Covered Artist",
+        "Covered Album",
+        "Covered Track",
+        "1",
+    );
+
+    // Artist 2: No cover art & no genre metadata -> coverArt and genre are None
+    let bare_dir = music_dir.join("Bare Artist").join("Bare Album");
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    let bare_track = bare_dir.join("01 - Bare Track.opus");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:duration=2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-metadata",
+            "title=Bare Track",
+            "-metadata",
+            "artist=Bare Artist",
+            "-metadata",
+            "album_artist=Bare Artist",
+            "-metadata",
+            "album=Bare Album",
+            "-metadata",
+            "track=1",
+        ])
+        .arg(&bare_track)
+        .status()
+        .expect("ffmpeg should run");
+    assert!(status.success(), "ffmpeg failed generating bare opus fixture");
+
+    let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    let scan_res = state.scanner.run_full_scan().await.unwrap();
+    assert_eq!(scan_res.count, 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. /rest/ping.VIEW case-insensitive suffix returns status == "ok"
+    let ping_upper: Value = http
+        .get(format!("{base}/rest/ping.VIEW"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ping_upper["subsonic-response"]["status"], "ok");
+
+    // Fetch IDs via search3
+    let mut s3_qs = subsonic_qs("admin", "admin123", "json");
+    s3_qs.push(("query".into(), "".into()));
+    s3_qs.push(("songCount".into(), "10".into()));
+    let s3: Value = http
+        .get(format!("{base}/rest/search3.view"))
+        .query(&s3_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let songs = s3["subsonic-response"]["searchResult3"]["song"].as_array().unwrap();
+    let covered_song = songs.iter().find(|s| s["title"] == "Covered Track").unwrap();
+    let covered_song_id = covered_song["id"].as_str().unwrap().to_string();
+    let covered_artist_id = covered_song["artistId"].as_str().unwrap().to_string();
+
+    let bare_song = songs.iter().find(|s| s["title"] == "Bare Track").unwrap();
+    let bare_song_id = bare_song["id"].as_str().unwrap().to_string();
+    let bare_artist_id = bare_song["artistId"].as_str().unwrap().to_string();
+    let bare_album_id = bare_song["albumId"].as_str().unwrap().to_string();
+
+    // 2. /rest/setRating.view missing rating returns Error 10 and preserves existing rating
+    let mut rate_set = subsonic_qs("admin", "admin123", "json");
+    rate_set.push(("id".into(), covered_song_id.clone()));
+    rate_set.push(("rating".into(), "4".into()));
+    let rate_ok: Value = http
+        .get(format!("{base}/rest/setRating.view"))
+        .query(&rate_set)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rate_ok["subsonic-response"]["status"], "ok");
+
+    let mut rate_missing = subsonic_qs("admin", "admin123", "json");
+    rate_missing.push(("id".into(), covered_song_id.clone()));
+    let rate_err: Value = http
+        .get(format!("{base}/rest/setRating.view"))
+        .query(&rate_missing)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rate_err["subsonic-response"]["status"], "failed");
+    assert_eq!(rate_err["subsonic-response"]["error"]["code"], 10);
+
+    let mut get_song_qs = subsonic_qs("admin", "admin123", "json");
+    get_song_qs.push(("id".into(), covered_song_id.clone()));
+    let song_after: Value = http
+        .get(format!("{base}/rest/getSong.view"))
+        .query(&get_song_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(song_after["subsonic-response"]["song"]["userRating"], 4);
+
+    // 3. Batch scrobble skips missing song IDs and increments playCount for valid ones
+    let mut batch_scr = subsonic_qs("admin", "admin123", "json");
+    batch_scr.push(("id".into(), "missing-song".into()));
+    batch_scr.push(("id".into(), covered_song_id.clone()));
+    batch_scr.push(("submission".into(), "true".into()));
+    let scr_res: Value = http
+        .get(format!("{base}/rest/scrobble.view"))
+        .query(&batch_scr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scr_res["subsonic-response"]["status"], "ok");
+
+    let song_scrobbled: Value = http
+        .get(format!("{base}/rest/getSong.view"))
+        .query(&get_song_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(song_scrobbled["subsonic-response"]["song"]["playCount"], 1);
+
+    // Single missing song scrobble still returns Error 70
+    let mut single_missing_scr = subsonic_qs("admin", "admin123", "json");
+    single_missing_scr.push(("id".into(), "missing-song".into()));
+    single_missing_scr.push(("submission".into(), "true".into()));
+    let single_err: Value = http
+        .get(format!("{base}/rest/scrobble.view"))
+        .query(&single_missing_scr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_err["subsonic-response"]["status"], "failed");
+    assert_eq!(single_err["subsonic-response"]["error"]["code"], 70);
+
+    // 4. Star bare album, then verify getAlbumList, search2, getStarred return v1 Child objects,
+    // and getMusicDirectory omits null fields.
+    let mut star_qs = subsonic_qs("admin", "admin123", "json");
+    star_qs.push(("albumId".into(), bare_album_id.clone()));
+    http.get(format!("{base}/rest/star.view"))
+        .query(&star_qs)
+        .send()
+        .await
+        .unwrap();
+
+    let mut al1_qs = subsonic_qs("admin", "admin123", "json");
+    al1_qs.push(("type".into(), "alphabeticalByName".into()));
+    let al1: Value = http
+        .get(format!("{base}/rest/getAlbumList.view"))
+        .query(&al1_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let al1_albums = al1["subsonic-response"]["albumList"]["album"].as_array().unwrap();
+    assert_eq!(al1_albums.len(), 2);
+    let bare_al1 = al1_albums.iter().find(|a| a["id"] == bare_album_id).unwrap();
+    assert_eq!(bare_al1["title"], "Bare Album");
+    assert_eq!(bare_al1["album"], "Bare Album");
+    assert_eq!(bare_al1["isDir"], true);
+    assert!(bare_al1.as_object().unwrap().get("coverArt").is_none());
+    assert!(bare_al1.as_object().unwrap().get("genre").is_none());
+
+    let mut s2_qs = subsonic_qs("admin", "admin123", "json");
+    s2_qs.push(("query".into(), "Bare".into()));
+    let s2: Value = http
+        .get(format!("{base}/rest/search2.view"))
+        .query(&s2_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s2_albums = s2["subsonic-response"]["searchResult2"]["album"].as_array().unwrap();
+    assert_eq!(s2_albums.len(), 1);
+    assert_eq!(s2_albums[0]["title"], "Bare Album");
+    assert_eq!(s2_albums[0]["isDir"], true);
+
+    let starred1: Value = http
+        .get(format!("{base}/rest/getStarred.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let st_albums = starred1["subsonic-response"]["starred"]["album"].as_array().unwrap();
+    assert_eq!(st_albums.len(), 1);
+    assert_eq!(st_albums[0]["title"], "Bare Album");
+    assert_eq!(st_albums[0]["isDir"], true);
+
+    // getMusicDirectory omits null fields on bare artist and bare album
+    let mut dir1_qs = subsonic_qs("admin", "admin123", "json");
+    dir1_qs.push(("id".into(), "1".into()));
+    let dir1: Value = http
+        .get(format!("{base}/rest/getMusicDirectory.view"))
+        .query(&dir1_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bare_dir_artist = dir1["subsonic-response"]["directory"]["child"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == bare_artist_id)
+        .unwrap();
+    assert!(bare_dir_artist.as_object().unwrap().get("coverArt").is_none());
+
+    let mut dir_ar_qs = subsonic_qs("admin", "admin123", "json");
+    dir_ar_qs.push(("id".into(), bare_artist_id.clone()));
+    let dir_ar: Value = http
+        .get(format!("{base}/rest/getMusicDirectory.view"))
+        .query(&dir_ar_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bare_dir_album = &dir_ar["subsonic-response"]["directory"]["child"][0];
+    let bare_dir_obj = bare_dir_album.as_object().unwrap();
+    assert!(bare_dir_obj.get("coverArt").is_none());
+    assert!(bare_dir_obj.get("year").is_none());
+    assert!(bare_dir_obj.get("genre").is_none());
+
+    // 5. getArtistInfo2 XML child elements + authenticated image URLs / omitted when no cover
+    let mut ai_covered_xml_qs = subsonic_qs("admin", "admin123", "xml");
+    ai_covered_xml_qs.push(("id".into(), covered_artist_id.clone()));
+    let ai_xml = http
+        .get(format!("{base}/rest/getArtistInfo2.view"))
+        .query(&ai_covered_xml_qs)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ai_xml.contains("<artistInfo2>"), "expected no attributes on <artistInfo2>: {ai_xml}");
+    assert!(ai_xml.contains("<biography>Covered Artist (1 albums in local library)</biography>"), "xml: {ai_xml}");
+    assert!(ai_xml.contains("<largeImageUrl>"), "xml: {ai_xml}");
+    assert!(ai_xml.contains("u=admin&amp;t="), "expected authenticated query params in largeImageUrl: {ai_xml}");
+    assert!(!ai_xml.contains("p="), "must never leak plaintext p: {ai_xml}");
+
+    // Bare artist omits image URLs completely in JSON and XML
+    let mut ai_bare_json_qs = subsonic_qs("admin", "admin123", "json");
+    ai_bare_json_qs.push(("id".into(), bare_artist_id));
+    let ai_bare_json: Value = http
+        .get(format!("{base}/rest/getArtistInfo2.view"))
+        .query(&ai_bare_json_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ai_bare_obj = ai_bare_json["subsonic-response"]["artistInfo2"].as_object().unwrap();
+    assert!(ai_bare_obj.get("smallImageUrl").is_none());
+    assert!(ai_bare_obj.get("mediumImageUrl").is_none());
+    assert!(ai_bare_obj.get("largeImageUrl").is_none());
+
+    // Plaintext password auth (`p=...` without `t`/`s`) omits image URLs instead of leaking `p`
+    let ai_plain_json: Value = http
+        .get(format!("{base}/rest/getArtistInfo2.view"))
+        .query(&[
+            ("u", "admin"),
+            ("p", "admin123"),
+            ("v", "1.16.1"),
+            ("c", "PlainTest"),
+            ("f", "json"),
+            ("id", covered_artist_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ai_plain_obj = ai_plain_json["subsonic-response"]["artistInfo2"].as_object().unwrap();
+    assert!(ai_plain_obj.get("largeImageUrl").is_none());
+
+    let _ = bare_song_id;
+}

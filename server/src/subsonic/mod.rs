@@ -141,10 +141,8 @@ async fn dispatch_subsonic(
     let params = SubsonicParams::from_request(raw_query.as_deref(), &body, content_type);
     let format = ResponseFormat::from_params(params.get("f"), params.get("callback"));
 
-    let clean_ep = endpoint
-        .trim()
-        .trim_end_matches(".view")
-        .to_ascii_lowercase();
+    let lower_ep = endpoint.trim().to_ascii_lowercase();
+    let clean_ep = lower_ep.trim_end_matches(".view");
 
     let user: AuthenticatedUser = match state.auth.verify_credentials(
         params.get("u"),
@@ -156,5 +154,5 @@ async fn dispatch_subsonic(
         Err((code, msg)) => return subsonic_error(&format, code, msg),
     };
 
-    routes::handle_endpoint(&state, &clean_ep, &params, &headers, &user, &format).await
+    routes::handle_endpoint(&state, clean_ep, &params, &headers, &user, &format).await
 }

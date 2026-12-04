@@ -73,6 +73,13 @@ fn group_artists_by_index(artists: Vec<SubsonicArtistDto>) -> Vec<Value> {
         .collect()
 }
 
+fn is_valid_host(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        })
+}
+
 fn resolve_public_base(state: &SubsonicState, headers: &HeaderMap) -> String {
     if let Some(ref pub_url) = state.config.public_url {
         return pub_url.clone();
@@ -81,16 +88,66 @@ fn resolve_public_base(state: &SubsonicState, headers: &HeaderMap) -> String {
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            if s.eq_ignore_ascii_case("https") {
+                Some("https")
+            } else if s.eq_ignore_ascii_case("http") {
+                Some("http")
+            } else {
+                None
+            }
+        })
         .unwrap_or("http");
     let host = headers
         .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_host(s))
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| is_valid_host(s))
+        })
         .unwrap_or("localhost:3000");
     format!("{proto}://{host}")
+}
+
+fn album_to_v1_child(al: SubsonicAlbumDto) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_string(), json!(al.id));
+    obj.insert("title".to_string(), json!(al.name));
+    obj.insert("album".to_string(), json!(al.name));
+    obj.insert("isDir".to_string(), json!(true));
+    if let Some(artist) = al.artist {
+        obj.insert("artist".to_string(), json!(artist));
+    }
+    if let Some(artist_id) = al.artist_id {
+        obj.insert("artistId".to_string(), json!(artist_id));
+    }
+    if let Some(cover_art) = al.cover_art {
+        obj.insert("coverArt".to_string(), json!(cover_art));
+    }
+    if let Some(year) = al.year {
+        obj.insert("year".to_string(), json!(year));
+    }
+    if let Some(genre) = al.genre {
+        obj.insert("genre".to_string(), json!(genre));
+    }
+    obj.insert("duration".to_string(), json!(al.duration));
+    obj.insert("created".to_string(), json!(al.created));
+    if let Some(starred) = al.starred {
+        obj.insert("starred".to_string(), json!(starred));
+    }
+    if let Some(user_rating) = al.user_rating {
+        obj.insert("userRating".to_string(), json!(user_rating));
+    }
+    obj.insert("playCount".to_string(), json!(al.play_count));
+    if let Some(played) = al.played {
+        obj.insert("played".to_string(), json!(played));
+    }
+    Value::Object(obj)
 }
 
 fn share_to_json(share: &ShareRecord, base_url: &str, entry: Option<Vec<SubsonicSongDto>>) -> Value {
@@ -296,28 +353,42 @@ pub async fn handle_endpoint(
                 .db
                 .get_similar_artists(&user.id, id, count)
                 .unwrap_or_default();
-            let base = resolve_public_base(state, headers);
-            let cover_url = artist
-                .cover_art
-                .as_ref()
-                .map(|cid| format!("{base}/rest/getCoverArt.view?id={cid}"));
+            let cover_url = match (
+                artist.cover_art.as_ref(),
+                params.get_non_empty("u"),
+                params.get_non_empty("t"),
+                params.get_non_empty("s"),
+            ) {
+                (Some(cid), Some(u), Some(t), Some(s)) => {
+                    let base = resolve_public_base(state, headers);
+                    let mut qs = url::form_urlencoded::Serializer::new(String::new());
+                    qs.append_pair("id", cid)
+                        .append_pair("u", u)
+                        .append_pair("t", t)
+                        .append_pair("s", s)
+                        .append_pair("v", crate::subsonic::response::SUBSONIC_VERSION)
+                        .append_pair("c", crate::subsonic::response::SERVER_TYPE);
+                    Some(format!("{base}/rest/getCoverArt.view?{}", qs.finish()))
+                }
+                _ => None,
+            };
+            let mut info = Map::new();
+            info.insert(
+                "biography".to_string(),
+                json!(format!("{} ({} albums in local library)", artist.name, artist.album_count)),
+            );
+            if let Some(ref url) = cover_url {
+                info.insert("smallImageUrl".to_string(), json!(url));
+                info.insert("mediumImageUrl".to_string(), json!(url));
+                info.insert("largeImageUrl".to_string(), json!(url));
+            }
+            info.insert("similarArtist".to_string(), json!(similar));
             let key = if endpoint == "getartistinfo" {
                 "artistInfo"
             } else {
                 "artistInfo2"
             };
-            subsonic_ok(
-                format,
-                json!({
-                    key: {
-                        "biography": format!("{} ({} albums in local library)", artist.name, artist.album_count),
-                        "smallImageUrl": cover_url,
-                        "mediumImageUrl": cover_url,
-                        "largeImageUrl": cover_url,
-                        "similarArtist": similar
-                    }
-                }),
-            )
+            subsonic_ok(format, json!({ key: Value::Object(info) }))
         }
 
         "getmusicdirectory" => {
@@ -330,14 +401,16 @@ pub async fn handle_endpoint(
                         let children: Vec<Value> = artists
                             .into_iter()
                             .map(|a| {
-                                json!({
-                                    "id": a.id,
-                                    "parent": "1",
-                                    "title": a.name,
-                                    "isDir": true,
-                                    "coverArt": a.cover_art,
-                                    "artist": a.name
-                                })
+                                let mut obj = Map::new();
+                                obj.insert("id".to_string(), json!(a.id));
+                                obj.insert("parent".to_string(), json!("1"));
+                                obj.insert("title".to_string(), json!(a.name));
+                                obj.insert("isDir".to_string(), json!(true));
+                                if let Some(cover_art) = a.cover_art {
+                                    obj.insert("coverArt".to_string(), json!(cover_art));
+                                }
+                                obj.insert("artist".to_string(), json!(a.name));
+                                Value::Object(obj)
                             })
                             .collect();
                         subsonic_ok(
@@ -361,18 +434,26 @@ pub async fn handle_endpoint(
                             .unwrap_or_default()
                             .into_iter()
                             .map(|al: SubsonicAlbumDto| {
-                                json!({
-                                    "id": al.id,
-                                    "parent": artist.id,
-                                    "title": al.name,
-                                    "album": al.name,
-                                    "artist": al.artist,
-                                    "isDir": true,
-                                    "coverArt": al.cover_art,
-                                    "year": al.year,
-                                    "genre": al.genre,
-                                    "duration": al.duration
-                                })
+                                let mut obj = Map::new();
+                                obj.insert("id".to_string(), json!(al.id));
+                                obj.insert("parent".to_string(), json!(artist.id));
+                                obj.insert("title".to_string(), json!(al.name));
+                                obj.insert("album".to_string(), json!(al.name));
+                                if let Some(al_artist) = al.artist {
+                                    obj.insert("artist".to_string(), json!(al_artist));
+                                }
+                                obj.insert("isDir".to_string(), json!(true));
+                                if let Some(cover_art) = al.cover_art {
+                                    obj.insert("coverArt".to_string(), json!(cover_art));
+                                }
+                                if let Some(year) = al.year {
+                                    obj.insert("year".to_string(), json!(year));
+                                }
+                                if let Some(genre) = al.genre {
+                                    obj.insert("genre".to_string(), json!(genre));
+                                }
+                                obj.insert("duration".to_string(), json!(al.duration));
+                                Value::Object(obj)
                             })
                             .collect();
                         subsonic_ok(
@@ -429,12 +510,12 @@ pub async fn handle_endpoint(
                 genre,
             ) {
                 Ok(albums) => {
-                    let key = if endpoint == "getalbumlist" {
-                        "albumList"
+                    if endpoint == "getalbumlist" {
+                        let children: Vec<Value> = albums.into_iter().map(album_to_v1_child).collect();
+                        subsonic_ok(format, json!({ "albumList": { "album": children } }))
                     } else {
-                        "albumList2"
-                    };
-                    subsonic_ok(format, json!({ key: { "album": albums } }))
+                        subsonic_ok(format, json!({ "albumList2": { "album": albums } }))
+                    }
                 }
                 Err(e) => subsonic_error(format, 0, e),
             }
@@ -542,21 +623,30 @@ pub async fn handle_endpoint(
                 song_offset,
             ) {
                 Ok((artists, albums, songs)) => {
-                    let key = if endpoint == "search2" {
-                        "searchResult2"
+                    if endpoint == "search2" {
+                        let album_children: Vec<Value> = albums.into_iter().map(album_to_v1_child).collect();
+                        subsonic_ok(
+                            format,
+                            json!({
+                                "searchResult2": {
+                                    "artist": artists,
+                                    "album": album_children,
+                                    "song": songs
+                                }
+                            }),
+                        )
                     } else {
-                        "searchResult3"
-                    };
-                    subsonic_ok(
-                        format,
-                        json!({
-                            key: {
-                                "artist": artists,
-                                "album": albums,
-                                "song": songs
-                            }
-                        }),
-                    )
+                        subsonic_ok(
+                            format,
+                            json!({
+                                "searchResult3": {
+                                    "artist": artists,
+                                    "album": albums,
+                                    "song": songs
+                                }
+                            }),
+                        )
+                    }
                 }
                 Err(e) => subsonic_error(format, 0, e),
             }
@@ -587,21 +677,30 @@ pub async fn handle_endpoint(
 
         "getstarred" | "getstarred2" => match state.db.get_starred(&user.id) {
             Ok((artists, albums, songs)) => {
-                let key = if endpoint == "getstarred" {
-                    "starred"
+                if endpoint == "getstarred" {
+                    let album_children: Vec<Value> = albums.into_iter().map(album_to_v1_child).collect();
+                    subsonic_ok(
+                        format,
+                        json!({
+                            "starred": {
+                                "artist": artists,
+                                "album": album_children,
+                                "song": songs
+                            }
+                        }),
+                    )
                 } else {
-                    "starred2"
-                };
-                subsonic_ok(
-                    format,
-                    json!({
-                        key: {
-                            "artist": artists,
-                            "album": albums,
-                            "song": songs
-                        }
-                    }),
-                )
+                    subsonic_ok(
+                        format,
+                        json!({
+                            "starred2": {
+                                "artist": artists,
+                                "album": albums,
+                                "song": songs
+                            }
+                        }),
+                    )
+                }
             }
             Err(e) => subsonic_error(format, 0, e),
         },
@@ -610,7 +709,9 @@ pub async fn handle_endpoint(
             let Some(id) = params.get_non_empty("id") else {
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
-            let rating = params.get_u32("rating").unwrap_or(0);
+            let Some(rating) = params.get_u32("rating") else {
+                return subsonic_error(format, 10, "Missing required parameter 'rating'");
+            };
             match state.db.set_rating(&user.id, id, rating) {
                 Ok(()) => subsonic_ok(format, json!({})),
                 Err(e) => subsonic_error(format, 0, e),
@@ -622,6 +723,7 @@ pub async fn handle_endpoint(
             if ids.is_empty() {
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             }
+            let single_id = ids.len() == 1;
             let submission = params.get_bool("submission").unwrap_or(true);
             let player_name = params
                 .get_non_empty("c")
@@ -649,13 +751,22 @@ pub async fn handle_endpoint(
                                 timestamp: ts.clone(),
                             });
                         }
-                        Ok(None) => return subsonic_error(format, 70, "Song not found"),
+                        Ok(None) => {
+                            if single_id {
+                                return subsonic_error(format, 70, "Song not found");
+                            }
+                        }
                         Err(e) => return subsonic_error(format, 0, e),
                     }
                 } else {
                     match state.db.get_song(&user.id, &song_id) {
                         Ok(Some(_)) => {}
-                        Ok(None) => return subsonic_error(format, 70, "Song not found"),
+                        Ok(None) => {
+                            if single_id {
+                                return subsonic_error(format, 70, "Song not found");
+                            }
+                            continue;
+                        }
                         Err(e) => return subsonic_error(format, 0, e),
                     }
                     {
@@ -1203,5 +1314,48 @@ mod tests {
         assert_eq!(map.len(), MAX_NOW_PLAYING_ENTRIES);
         assert!(!map.contains_key("user-0::client"));
         assert!(map.contains_key(&format!("user-{}::client", MAX_NOW_PLAYING_ENTRIES + 9)));
+    }
+
+    #[tokio::test]
+    async fn resolve_public_base_validates_forwarded_proto_and_host() {
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use crate::{build_app, AppConfig};
+        use crate::subsonic::SubsonicState;
+
+        let temp_root = std::env::temp_dir().join(format!("nd-task8-rpb-{}", uuid::Uuid::new_v4()));
+        let data_dir = temp_root.join("data");
+        let music_dir = temp_root.join("music");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+        let (_app, app_state) = build_app(cfg).unwrap();
+        let state = SubsonicState::new(
+            app_state.db,
+            app_state.auth,
+            app_state.scanner,
+            app_state.event_bus,
+            app_state.config,
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("javascript"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("evil.com/path@x"));
+        headers.insert(header::HOST, HeaderValue::from_static("safe.example.com:8080"));
+        assert_eq!(super::resolve_public_base(&state, &headers), "http://safe.example.com:8080");
+
+        let mut bad_both = HeaderMap::new();
+        bad_both.insert("x-forwarded-proto", HeaderValue::from_static("HTTPS"));
+        bad_both.insert("x-forwarded-host", HeaderValue::from_static("bad host"));
+        bad_both.insert(header::HOST, HeaderValue::from_static("also?bad#host"));
+        assert_eq!(super::resolve_public_base(&state, &bad_both), "https://localhost:3000");
+
+        let mut valid_xfh = HeaderMap::new();
+        valid_xfh.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        valid_xfh.insert("x-forwarded-host", HeaderValue::from_static("music.example.com"));
+        valid_xfh.insert(header::HOST, HeaderValue::from_static("internal:3000"));
+        assert_eq!(super::resolve_public_base(&state, &valid_xfh), "https://music.example.com");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
