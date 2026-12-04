@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { ListMusic, Plus, Trash2 } from 'lucide-react';
+import type { SubsonicPlaylist } from '@/lib/subsonic/types';
 import { formatDuration } from '@/lib/utils';
 import {
   useCreatePlaylistMutation,
@@ -8,6 +9,7 @@ import {
   usePlaylistsQuery,
 } from '@/lib/subsonic/queries';
 import { Artwork } from '@/components/shared/Artwork';
+import { ConfirmActionDialog } from '@/components/shared/ModulePrimitives';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -26,13 +28,28 @@ export function PlaylistsView() {
   const deletePlaylist = useDeletePlaylistMutation();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<SubsonicPlaylist | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    await createPlaylist.mutateAsync({ name: name.trim() });
-    setName('');
-    setOpen(false);
+    if (!name.trim() || createPlaylist.isPending) return;
+    try {
+      await createPlaylist.mutateAsync({ name: name.trim() });
+      setName('');
+      setOpen(false);
+    } catch {
+      // Error toast is handled by useCreatePlaylistMutation; keep dialog open
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deletePlaylist.isPending) return;
+    try {
+      await deletePlaylist.mutateAsync(deleteTarget.id);
+      setDeleteTarget(null);
+    } catch {
+      // Error toast is handled by useDeletePlaylistMutation
+    }
   };
 
   return (
@@ -87,9 +104,11 @@ export function PlaylistsView() {
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-danger"
-                onClick={() => deletePlaylist.mutate(pl.id)}
+                className="h-8 w-8 text-zinc-500 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
+                onClick={() => setDeleteTarget(pl)}
+                disabled={deletePlaylist.isPending}
                 title="Delete playlist"
+                aria-label={`Delete ${pl.name}`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
@@ -118,13 +137,25 @@ export function PlaylistsView() {
               <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={!name.trim()}>
+              <Button type="submit" disabled={!name.trim() || createPlaylist.isPending}>
                 Create
               </Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
+
+      <ConfirmActionDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(next) => {
+          if (!next) setDeleteTarget(null);
+        }}
+        title={`Delete "${deleteTarget?.name ?? ''}"?`}
+        description="This permanently deletes the playlist. Audio files in your library are untouched."
+        confirmLabel={deletePlaylist.isPending ? 'Deleting...' : 'Delete Playlist'}
+        pending={deletePlaylist.isPending}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

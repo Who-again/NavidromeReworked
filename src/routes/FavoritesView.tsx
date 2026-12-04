@@ -74,7 +74,7 @@ export function FavoritesView() {
                     params={{ artistId: artist.id }}
                     className="flex items-center gap-3 rounded-lg border border-border bg-card/50 p-3 hover:border-zinc-700"
                   >
-                    <div className="flex h-9 w-9 items-center justify-center rounded-full border border-border bg-zinc-900">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border bg-zinc-900">
                       <User className="h-4 w-4 text-zinc-400" />
                     </div>
                     <span className="truncate text-sm font-medium">{artist.name}</span>

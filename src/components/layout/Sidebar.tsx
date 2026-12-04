@@ -65,8 +65,11 @@ import {
 
 export function Sidebar() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { sessions, getActiveSession, setMusicFolderId, switchSession, logout } = useAuthStore();
-  const activeSession = getActiveSession();
+  const sessions = useAuthStore((s) => s.sessions);
+  const activeSession = useAuthStore((s) => s.getActiveSession());
+  const setMusicFolderId = useAuthStore((s) => s.setMusicFolderId);
+  const switchSession = useAuthStore((s) => s.switchSession);
+  const logout = useAuthStore((s) => s.logout);
   const { ctx, currentUser } = useModuleContext();
   const libraryNavItems = getVisibleNavItems(ctx, 'library');
   const toolNavItems = getVisibleNavItems(ctx, 'tools');
@@ -82,10 +85,14 @@ export function Sidebar() {
 
   const handleCreatePlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPlName.trim()) return;
-    await createPlaylist.mutateAsync({ name: newPlName.trim() });
-    setNewPlName('');
-    setNewPlOpen(false);
+    if (!newPlName.trim() || createPlaylist.isPending) return;
+    try {
+      await createPlaylist.mutateAsync({ name: newPlName.trim() });
+      setNewPlName('');
+      setNewPlOpen(false);
+    } catch {
+      // Error toast is handled by useCreatePlaylistMutation; keep dialog open
+    }
   };
 
   return (

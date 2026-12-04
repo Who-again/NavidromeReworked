@@ -12,8 +12,9 @@ export function ArtistsView() {
   const { data: artists = [], isLoading } = useArtistsQuery();
   const [filter, setFilter] = useState('');
 
-  const filtered = filter.trim()
-    ? artists.filter((a) => a.name.toLowerCase().includes(filter.toLowerCase()))
+  const trimmedFilter = filter.trim().toLowerCase();
+  const filtered = trimmedFilter
+    ? artists.filter((a) => a.name.toLowerCase().includes(trimmedFilter))
     : artists;
 
   return (

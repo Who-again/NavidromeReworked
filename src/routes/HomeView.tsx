@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { ArrowRight, Disc3, DownloadCloud, Shuffle } from 'lucide-react';
+import { toast } from 'sonner';
 import { useAlbumsQuery, useStartScanMutation } from '@/lib/subsonic/queries';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
@@ -81,8 +82,12 @@ export function HomeView() {
 
   const handleShuffleAll = async () => {
     if (!client) return;
-    const songs = await client.getRandomSongs({ size: 50 });
-    if (songs.length > 0) playTracks(songs, 0);
+    try {
+      const songs = await client.getRandomSongs({ size: 50 });
+      if (songs.length > 0) playTracks(songs, 0);
+    } catch {
+      toast.error('Failed to load shuffle mix');
+    }
   };
 
   return (
