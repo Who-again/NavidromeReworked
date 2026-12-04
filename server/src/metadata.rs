@@ -323,7 +323,7 @@ pub fn sanitize_path_segment(segment: &str, fallback: &str) -> String {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

@@ -19,7 +19,7 @@ use crate::db::{
 use crate::plugins::{EventBus, ServerEvent};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "opus", "ogg", "m4a", "aac", "wav", "aiff", "aif", "wv", "wma",
+    "mp3", "flac", "opus", "ogg", "m4a", "aac", "wav", "aiff", "aif", "wv", "wma", "webm",
 ];
 
 const FOLDER_ART_BASES: &[&str] = &["cover", "folder", "front", "album"];
@@ -136,14 +136,26 @@ impl LibraryScanner {
     async fn execute_scan_internal(&self) -> Result<ScanStatusSnapshot, String> {
         let db = self.db.clone();
         let root = self.music_library_path.clone();
-
-        let res = tokio::task::spawn_blocking(move || scan_directory_blocking(&db, &root))
+        self.execute_scan_with(move || scan_directory_blocking(&db, &root))
             .await
-            .map_err(|e| format!("Scan task join error: {e}"))?;
+    }
+
+    async fn execute_scan_with<F>(&self, scan_fn: F) -> Result<ScanStatusSnapshot, String>
+    where
+        F: FnOnce() -> Result<(usize, usize, usize), String> + Send + 'static,
+    {
+        let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
+        let join_res = tokio::task::spawn_blocking(scan_fn).await;
+        let res = match join_res {
+            Ok(inner) => inner,
+            Err(e) => {
+                let mut guard = self.status.write().await;
+                guard.scanning = false;
+                return Err(format!("Scan task join error: {e}"));
+            }
+        };
 
         let finished_at = now_iso();
-        self.scanning_flag.store(false, Ordering::SeqCst);
-
         match res {
             Ok((song_count, folder_count, changed)) => {
                 let snapshot = {
@@ -154,6 +166,7 @@ impl LibraryScanner {
                     guard.last_scan = Some(finished_at.clone());
                     guard.clone()
                 };
+                drop(flag_guard);
                 self.event_bus.emit(ServerEvent::ScanCompleted {
                     song_count,
                     folder_count,
@@ -165,6 +178,7 @@ impl LibraryScanner {
             Err(e) => {
                 let mut guard = self.status.write().await;
                 guard.scanning = false;
+                drop(flag_guard);
                 Err(e)
             }
         }
@@ -215,9 +229,22 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
     for entry in WalkDir::new(root)
         .follow_links(true)
         .into_iter()
-        .filter_entry(|e| !is_hidden_or_temp(e.file_name().to_string_lossy().as_ref()))
+        .filter_entry(|e| {
+            e.depth() == 0 || !is_hidden_or_temp(e.file_name().to_string_lossy().as_ref())
+        })
     {
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                if err.depth() == 0 || err.path() == Some(root) {
+                    return Err(format!(
+                        "Failed to read music library root {}: {err}",
+                        root.display()
+                    ));
+                }
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -242,14 +269,6 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
         let rel_str = normalize_rel_path(rel);
         seen_rel_paths.insert(rel_str.clone());
 
-        let unchanged = existing
-            .get(&rel_str)
-            .map(|&(prev_s, prev_m)| prev_s == size && prev_m == mtime_ms)
-            .unwrap_or(false);
-        if unchanged {
-            continue;
-        }
-
         let folder_art = match abs_path.parent() {
             Some(parent) => folder_art_cache
                 .entry(parent.to_path_buf())
@@ -257,6 +276,18 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
                 .clone(),
             None => None,
         };
+
+        let unchanged = existing
+            .get(&rel_str)
+            .map(|prev| {
+                prev.size == size
+                    && prev.mtime_ms == mtime_ms
+                    && prev.folder_art_path == folder_art
+            })
+            .unwrap_or(false);
+        if unchanged {
+            continue;
+        }
 
         to_parse.push((abs_path.to_path_buf(), rel_str, size, mtime_ms, folder_art));
     }
@@ -271,6 +302,14 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
     let changed = parsed.len();
     let (song_count, folder_count) = db.commit_scan_changes(&parsed, &seen_rel_paths, true)?;
     Ok((song_count, folder_count, changed))
+}
+
+struct ScanFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ScanFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 trait TupleExt {
@@ -315,6 +354,7 @@ fn content_type_for_suffix(suffix: &str) -> &'static str {
         "aiff" | "aif" => "audio/aiff",
         "wv" => "audio/wavpack",
         "wma" => "audio/x-ms-wma",
+        "webm" => "audio/webm",
         _ => "application/octet-stream",
     }
 }
@@ -619,20 +659,9 @@ pub fn parse_audio_file(
         ),
     );
 
-    let artists_refs: Vec<ContributorRef> = artist_list
-        .iter()
-        .map(|name| ContributorRef {
-            id: Some(deterministic_id("ar", &name.to_ascii_lowercase())),
-            name: name.clone(),
-        })
-        .collect();
-    let album_artists_refs: Vec<ContributorRef> = album_artist_list
-        .iter()
-        .map(|name| ContributorRef {
-            id: Some(deterministic_id("ar", &name.to_ascii_lowercase())),
-            name: name.clone(),
-        })
-        .collect();
+    let artists_refs = build_contributor_refs(&artist_list, &artist_id, &album_artist_id);
+    let album_artists_refs =
+        build_contributor_refs(&album_artist_list, &artist_id, &album_artist_id);
 
     let genre = genre_list.first().cloned();
     let genres_dto: Vec<ItemGenre> = genre_list.into_iter().map(|name| ItemGenre { name }).collect();
@@ -687,6 +716,29 @@ pub fn parse_audio_file(
         rg_track_peak,
         rg_album_peak,
     })
+}
+
+fn build_contributor_refs(
+    names: &[String],
+    artist_id: &str,
+    album_artist_id: &str,
+) -> Vec<ContributorRef> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            let candidate_id = deterministic_id("ar", &name.to_ascii_lowercase());
+            let id = if idx == 0 || candidate_id == artist_id || candidate_id == album_artist_id {
+                Some(candidate_id)
+            } else {
+                None
+            };
+            ContributorRef {
+                id,
+                name: name.clone(),
+            }
+        })
+        .collect()
 }
 
 pub fn parse_lrc_text(
@@ -831,5 +883,155 @@ mod tests {
         assert_eq!(dto_ascii.line[1].start, Some(2050));
         assert_eq!(dto_ascii.line[2].start, Some(3123));
         assert_eq!(dto_ascii.line[3].start, Some(4000));
+    }
+
+    #[test]
+    fn recognizes_webm_audio_extension() {
+        assert!(is_supported_audio(Path::new("track.webm")));
+        assert!(is_supported_audio(Path::new("TRACK.WEBM")));
+        assert_eq!(content_type_for_suffix("webm"), "audio/webm");
+    }
+
+    #[tokio::test]
+    async fn scan_hidden_root_directory_indexes_tracks() {
+        let base = std::env::temp_dir().join(format!("nd-scan-hidden-{}", uuid::Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let music_root = base.join(".hidden-music");
+        let album_dir = music_root.join("Hidden Artist").join("Hidden Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        std::fs::write(album_dir.join("01 - Hidden Track.mp3"), b"dummy-audio").unwrap();
+
+        let db = Database::open(&data_dir).unwrap();
+        let scanner = LibraryScanner::new(db, music_root, EventBus::new());
+        let snap = scanner.run_full_scan().await.unwrap();
+        assert_eq!(snap.count, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn incremental_scan_detects_added_and_deleted_folder_art() {
+        let base = std::env::temp_dir().join(format!("nd-scan-art-{}", uuid::Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let music_root = base.join("music");
+        let album_dir = music_root.join("Art Artist").join("Art Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        std::fs::write(album_dir.join("01 - Track.mp3"), b"dummy-audio").unwrap();
+
+        let db = Database::open(&data_dir).unwrap();
+        let user = db.create_user("tester", "enc", None, true).unwrap();
+        let scanner = LibraryScanner::new(db.clone(), music_root, EventBus::new());
+
+        let snap1 = scanner.run_full_scan().await.unwrap();
+        assert_eq!(snap1.count, 1);
+        let (_, albums1, songs1) = db.search(&user.id, "", 0, 0, 10, 0, 10, 0).unwrap();
+        assert_eq!(songs1[0].cover_art, None);
+        assert_eq!(albums1[0].cover_art, None);
+
+        // Add cover.jpg without modifying audio file's mtime/size
+        let cover_path = album_dir.join("cover.jpg");
+        std::fs::write(&cover_path, b"fake-jpeg").unwrap();
+
+        scanner.run_full_scan().await.unwrap();
+        let (artists2, albums2, songs2) = db.search(&user.id, "", 10, 0, 10, 0, 10, 0).unwrap();
+        assert!(songs2[0].cover_art.is_some(), "expected song cover_art after adding cover.jpg");
+        assert!(albums2[0].cover_art.is_some(), "expected album cover_art after adding cover.jpg");
+        assert!(artists2[0].cover_art.is_some(), "expected artist cover_art after adding cover.jpg");
+
+        // Delete cover.jpg without modifying audio file's mtime/size
+        std::fs::remove_file(&cover_path).unwrap();
+        scanner.run_full_scan().await.unwrap();
+        let (artists3, albums3, songs3) = db.search(&user.id, "", 10, 0, 10, 0, 10, 0).unwrap();
+        assert_eq!(songs3[0].cover_art, None, "expected song cover_art cleared after deleting cover.jpg");
+        assert_eq!(albums3[0].cover_art, None, "expected album cover_art cleared after deleting cover.jpg");
+        assert_eq!(artists3[0].cover_art, None, "expected artist cover_art cleared after deleting cover.jpg");
+
+        drop(scanner);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_artist_track_omits_dangling_secondary_artist_ids() {
+        use lofty::tag::{Tag, TagExt, TagType};
+        let base = std::env::temp_dir().join(format!("nd-scan-multi-{}", uuid::Uuid::new_v4()));
+        let album_dir = base.join("Dir Artist").join("Collab Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let mp3_path = album_dir.join("01 - Collab Track.mp3");
+
+        // Write 5 consecutive valid MPEG-1 Layer III 128kbps 44.1kHz frames (417 bytes each)
+        // so lofty::read_from_path recognizes the MP3 and reads the ID3v2 tag.
+        let mut frame = vec![0xFFu8, 0xFB, 0x90, 0x00];
+        frame.resize(417, 0);
+        let mut mp3_bytes = Vec::with_capacity(417 * 5);
+        for _ in 0..5 {
+            mp3_bytes.extend_from_slice(&frame);
+        }
+        std::fs::write(&mp3_path, &mp3_bytes).unwrap();
+
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Collab Track".to_string());
+        tag.set_album("Collab Album".to_string());
+        tag.set_artist("Primary Artist; Featured Artist".to_string());
+        tag.save_to_path(&mp3_path, lofty::config::WriteOptions::default())
+            .unwrap();
+
+        let parsed = parse_audio_file(&base, &mp3_path, None).unwrap();
+        let artists: Vec<ContributorRef> = serde_json::from_str(&parsed.artists_json).unwrap();
+        assert_eq!(artists.len(), 2, "expected 2 contributors, got {artists:?}");
+        assert_eq!(artists[0].name, "Primary Artist");
+        assert!(artists[0].id.is_some());
+        assert_eq!(artists[1].name, "Featured Artist");
+        assert_eq!(artists[1].id, None, "secondary contributor must not have dangling ar- ID");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn scan_clears_scanning_flag_when_future_is_cancelled() {
+        let base = std::env::temp_dir().join(format!("nd-scan-flag-{}", uuid::Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let music_root = base.join("music");
+        std::fs::create_dir_all(&music_root).unwrap();
+
+        let db = Database::open(&data_dir).unwrap();
+        let scanner = LibraryScanner::new(db, music_root, EventBus::new());
+        scanner.scanning_flag.store(true, Ordering::SeqCst);
+
+        // Poll execute_scan_internal once so it creates its guard and suspends on spawn_blocking,
+        // then immediately drop it via biased select!
+        tokio::select! {
+            biased;
+            _ = scanner.execute_scan_internal() => {}
+            _ = std::future::ready(()) => {}
+        }
+
+        assert!(
+            !scanner.scanning_flag.load(Ordering::SeqCst),
+            "expected scanning_flag to reset to false when scan future is dropped"
+        );
+
+        // Also verify JoinError (blocking task panic) and blocking Err both clear scanning + scanning_flag
+        scanner.scanning_flag.store(true, Ordering::SeqCst);
+        scanner.status.write().await.scanning = true;
+        let panic_res = scanner
+            .execute_scan_with(|| -> Result<(usize, usize, usize), String> {
+                panic!("simulated blocking scan panic");
+            })
+            .await;
+        assert!(panic_res.is_err());
+        assert!(!scanner.scanning_flag.load(Ordering::SeqCst));
+        assert!(!scanner.status().await.scanning);
+
+        scanner.scanning_flag.store(true, Ordering::SeqCst);
+        scanner.status.write().await.scanning = true;
+        let err_res = scanner
+            .execute_scan_with(|| Err("simulated root read failure".to_string()))
+            .await;
+        assert!(err_res.is_err());
+        assert!(!scanner.scanning_flag.load(Ordering::SeqCst));
+        assert!(!scanner.status().await.scanning);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

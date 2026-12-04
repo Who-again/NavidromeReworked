@@ -67,6 +67,13 @@ pub enum UpdateShareOutcome {
     Forbidden,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SongScanState {
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub folder_art_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContributorRef {
@@ -1283,24 +1290,27 @@ impl Database {
 
     // ==================== Scanner Persistence ====================
 
-    pub fn existing_song_signatures(&self) -> Result<HashMap<String, (u64, i64)>, String> {
+    pub fn existing_song_signatures(&self) -> Result<HashMap<String, SongScanState>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT path, size, mtime_ms FROM songs")
+            .prepare("SELECT path, size, mtime_ms, folder_art_path FROM songs")
             .map_err(|e| e.to_string())?;
         let mut map = HashMap::new();
         let rows = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, i64>(2)?,
+                    SongScanState {
+                        size: r.get::<_, i64>(1)?.max(0) as u64,
+                        mtime_ms: r.get::<_, i64>(2)?,
+                        folder_art_path: r.get::<_, Option<String>>(3)?,
+                    },
                 ))
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
-            let (p, s, m) = row.map_err(|e| e.to_string())?;
-            map.insert(p, (s, m));
+            let (p, state) = row.map_err(|e| e.to_string())?;
+            map.insert(p, state);
         }
         Ok(map)
     }
@@ -1319,6 +1329,7 @@ impl Database {
             Self::upsert_track_in_tx(&tx, t, &now).map_err(|e| e.to_string())?;
         }
 
+        let mut deleted_any = false;
         if prune_missing {
             let mut stmt = tx.prepare("SELECT id, path FROM songs").map_err(|e| e.to_string())?;
             let existing: Vec<(String, String)> = stmt
@@ -1350,6 +1361,7 @@ impl Database {
             let mut affected_playlists: Vec<String> = Vec::new();
             for (song_id, rel_path) in existing {
                 if !seen_rel_paths.contains(&rel_path) {
+                    deleted_any = true;
                     let pl_ids: Vec<String> = find_pl_stmt
                         .query_map(params![song_id], |r| r.get(0))
                         .map_err(|e| e.to_string())?
@@ -1377,7 +1389,9 @@ impl Database {
             }
         }
 
-        Self::recompute_aggregates_and_fts_in_tx(&tx, &now).map_err(|e| e.to_string())?;
+        if !upserts.is_empty() || deleted_any {
+            Self::recompute_aggregates_and_fts_in_tx(&tx, &now).map_err(|e| e.to_string())?;
+        }
 
         let song_count: i64 = tx
             .query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))
@@ -1602,9 +1616,9 @@ impl Database {
             "UPDATE albums SET
                 song_count = COALESCE((SELECT COUNT(*) FROM songs s WHERE s.album_id = albums.id), 0),
                 duration = COALESCE((SELECT SUM(s.duration) FROM songs s WHERE s.album_id = albums.id), 0),
-                year = COALESCE((SELECT MAX(s.year) FROM songs s WHERE s.album_id = albums.id), albums.year),
-                genre = COALESCE((SELECT s.genre FROM songs s WHERE s.album_id = albums.id AND s.genre IS NOT NULL LIMIT 1), albums.genre),
-                cover_art_id = COALESCE((SELECT s.cover_art_id FROM songs s WHERE s.album_id = albums.id AND s.cover_art_id IS NOT NULL ORDER BY COALESCE(s.disc_number, 1), COALESCE(s.track, 999) LIMIT 1), albums.cover_art_id),
+                year = (SELECT MAX(s.year) FROM songs s WHERE s.album_id = albums.id),
+                genre = (SELECT s.genre FROM songs s WHERE s.album_id = albums.id AND s.genre IS NOT NULL LIMIT 1),
+                cover_art_id = (SELECT s.cover_art_id FROM songs s WHERE s.album_id = albums.id AND s.cover_art_id IS NOT NULL ORDER BY COALESCE(s.disc_number, 1), COALESCE(s.track, 999) LIMIT 1),
                 updated_at = ?1",
             params![now],
         )?;
@@ -1613,8 +1627,7 @@ impl Database {
             "UPDATE artists SET
                 cover_art_id = COALESCE(
                     (SELECT a.cover_art_id FROM albums a WHERE a.artist_id = artists.id AND a.cover_art_id IS NOT NULL LIMIT 1),
-                    (SELECT s.cover_art_id FROM songs s WHERE s.artist_id = artists.id AND s.cover_art_id IS NOT NULL LIMIT 1),
-                    artists.cover_art_id
+                    (SELECT s.cover_art_id FROM songs s WHERE s.artist_id = artists.id AND s.cover_art_id IS NOT NULL LIMIT 1)
                 ),
                 updated_at = ?1",
             params![now],
@@ -3961,6 +3974,70 @@ mod tests {
         assert_eq!(alice_top[0].id, s1);
         let bob_top = db.get_top_songs(&bob.id, "Shared Artist", 10).unwrap();
         assert_eq!(bob_top[0].id, s2);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recompute_aggregates_clears_stale_year_genre_and_cover_art() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-stale-agg-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let user = db.create_user("tester", "enc", None, true).unwrap();
+
+        let mut initial = make_test_track(
+            "a/1.mp3",
+            "Track One",
+            "Solo Artist",
+            "Solo Artist",
+            "Test Album",
+            Some("Synthwave"),
+            "[]",
+        );
+        initial.year = Some(2024);
+        initial.cover_art_id = Some(initial.song_id.clone());
+        initial.folder_art_path = Some("a/cover.jpg".to_string());
+        let album_id = initial.album_id.clone();
+        let artist_id = initial.artist_id.clone();
+
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(initial.rel_path.clone());
+        db.commit_scan_changes(&[initial], &seen, true).unwrap();
+
+        let album_before = db.get_album(&user.id, &album_id).unwrap().unwrap();
+        assert_eq!(album_before.year, Some(2024));
+        assert_eq!(album_before.genre.as_deref(), Some("Synthwave"));
+        assert!(album_before.cover_art.is_some());
+        let artist_before = db.get_artist(&user.id, &artist_id).unwrap().unwrap();
+        assert!(artist_before.cover_art.is_some());
+
+        // Replace track metadata with year=None, genre=None, cover_art_id=None
+        let mut cleared = make_test_track(
+            "a/1.mp3",
+            "Track One",
+            "Solo Artist",
+            "Solo Artist",
+            "Test Album",
+            None,
+            "[]",
+        );
+        cleared.year = None;
+        cleared.cover_art_id = None;
+        cleared.folder_art_path = None;
+        db.commit_scan_changes(&[cleared], &seen, true).unwrap();
+
+        let album_after = db.get_album(&user.id, &album_id).unwrap().unwrap();
+        assert_eq!(album_after.year, None, "expected album year to clear to None");
+        assert_eq!(album_after.genre, None, "expected album genre to clear to None");
+        assert_eq!(
+            album_after.cover_art, None,
+            "expected album cover_art to clear to None"
+        );
+        let artist_after = db.get_artist(&user.id, &artist_id).unwrap().unwrap();
+        assert_eq!(
+            artist_after.cover_art, None,
+            "expected artist cover_art to clear to None"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp);

@@ -31,11 +31,12 @@ fn non_empty_env(name: &str) -> Option<String> {
 
 fn absolutize_path(raw: String) -> PathBuf {
     let path = PathBuf::from(raw);
-    if path.is_absolute() {
+    let abs = if path.is_absolute() {
         path
     } else {
         std::env::current_dir().map(|c| c.join(&path)).unwrap_or(path)
-    }
+    };
+    crate::metadata::normalize_lexical(&abs)
 }
 
 pub fn resolve_port_and_static_mode() -> (u16, bool) {
@@ -197,5 +198,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(res_short.is_err(), "expected Err for short .secret_key, got {res_short:?}");
         assert_eq!(after_short, "00112233");
+    }
+
+    #[test]
+    fn absolutize_path_normalizes_parent_and_cur_dir_components() {
+        let normalized_parent = absolutize_path("../music".to_string());
+        assert!(normalized_parent.is_absolute());
+        assert!(
+            !normalized_parent
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)),
+            "expected no '..' or '.' in {normalized_parent:?}"
+        );
+
+        let normalized_cur = absolutize_path("./sub/../music".to_string());
+        assert!(normalized_cur.is_absolute());
+        assert!(
+            !normalized_cur
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)),
+            "expected no '..' or '.' in {normalized_cur:?}"
+        );
     }
 }

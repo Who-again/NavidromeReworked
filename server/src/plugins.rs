@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, RwLock, Semaphore};
 use url::Url;
 
 use crate::db::{now_iso, Database};
@@ -158,6 +158,8 @@ struct LoadedExternalPlugin {
     error_count: u64,
 }
 
+const MAX_CONCURRENT_PLUGIN_HOOKS: usize = 8;
+
 #[derive(Clone)]
 pub struct PluginRegistry {
     db: Database,
@@ -165,6 +167,7 @@ pub struct PluginRegistry {
     http: reqwest::Client,
     builtin_ytdlp_enabled: Arc<RwLock<bool>>,
     external: Arc<RwLock<HashMap<String, LoadedExternalPlugin>>>,
+    hook_semaphore: Arc<Semaphore>,
 }
 
 impl PluginRegistry {
@@ -188,6 +191,7 @@ impl PluginRegistry {
             http,
             builtin_ytdlp_enabled: Arc::new(RwLock::new(ytdlp_enabled)),
             external: Arc::new(RwLock::new(HashMap::new())),
+            hook_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_HOOKS)),
         };
 
         registry.reload_sync();
@@ -404,6 +408,9 @@ impl PluginRegistry {
             let reg = self.clone();
             let ev = event.clone();
             tokio::spawn(async move {
+                let Ok(_permit) = reg.hook_semaphore.acquire().await else {
+                    return;
+                };
                 let res = reg.execute_hook(&hook, &plugin_dir, &ev).await;
                 let mut ext = reg.external.write().await;
                 if let Some(p) = ext.get_mut(&plugin_id) {
@@ -553,11 +560,116 @@ pub async fn toggle_plugin_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn rejects_parent_traversal_in_plugin_commands() {
         let dir = PathBuf::from("/tmp/plugins/demo");
         assert!(resolve_plugin_command(&dir, "../evil.sh").is_err());
         assert_eq!(resolve_plugin_command(&dir, "python3").unwrap(), "python3");
+    }
+
+    #[tokio::test]
+    async fn dispatch_event_caps_concurrent_hook_executions() {
+        let tmp = std::env::temp_dir().join(format!("nd-plugins-sem-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let event_bus = EventBus::new();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let in_flight_srv = in_flight.clone();
+        let max_in_flight_srv = max_in_flight.clone();
+        let completed_srv = completed.clone();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur_in_flight = in_flight_srv.clone();
+                let cur_max = max_in_flight_srv.clone();
+                let cur_done = completed_srv.clone();
+                tokio::spawn(async move {
+                    let prev = cur_in_flight.fetch_add(1, Ordering::SeqCst);
+                    let active = prev + 1;
+                    cur_max.fetch_max(active, Ordering::SeqCst);
+
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                    let _ = socket.shutdown().await;
+
+                    cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    cur_done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let plugin_dir = tmp.join("plugins").join("slow-hook");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::json!({
+                "id": "test.slow_hook",
+                "name": "Slow Hook",
+                "events": ["track.played"],
+                "enabled": true,
+                "hook": {
+                    "type": "webhook",
+                    "url": format!("http://{addr}/hook"),
+                    "timeoutMs": 5000
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = PluginRegistry::new(db, &tmp, &event_bus);
+        assert_eq!(registry.reload().await, 1);
+
+        let total_events = 20usize;
+        for i in 0..total_events {
+            registry
+                .dispatch_event(ServerEvent::TrackPlayed {
+                    song_id: format!("so-{i}"),
+                    user_id: "u-1".to_string(),
+                    username: "tester".to_string(),
+                    timestamp: now_iso(),
+                })
+                .await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while completed.load(Ordering::SeqCst) < total_events {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for webhook dispatches (completed={})",
+                completed.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let observed_max = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_max <= MAX_CONCURRENT_PLUGIN_HOOKS,
+            "expected max concurrent hook executions <= {MAX_CONCURRENT_PLUGIN_HOOKS}, got {observed_max}"
+        );
+        assert!(observed_max >= 1);
+        assert_eq!(
+            registry.hook_semaphore.available_permits(),
+            MAX_CONCURRENT_PLUGIN_HOOKS
+        );
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
