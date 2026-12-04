@@ -31,11 +31,12 @@ fn non_empty_env(name: &str) -> Option<String> {
 
 fn absolutize_path(raw: String) -> PathBuf {
     let path = PathBuf::from(raw);
-    if path.is_absolute() {
+    let abs = if path.is_absolute() {
         path
     } else {
         std::env::current_dir().map(|c| c.join(&path)).unwrap_or(path)
-    }
+    };
+    crate::metadata::normalize_lexical(&abs)
 }
 
 pub fn resolve_port_and_static_mode() -> (u16, bool) {
@@ -86,6 +87,10 @@ pub fn resolve_secret_key(data_dir: &PathBuf) -> Result<[u8; 32], String> {
                 return Ok(out);
             }
         }
+        return Err(format!(
+            "Invalid .secret_key in {}: expected 64 hex chars (32 bytes)",
+            key_path.display()
+        ));
     }
 
     let mut key = [0u8; 32];
@@ -168,5 +173,51 @@ impl AppConfig {
             music_folder_name: "Music".to_string(),
             internal_navidrome_url: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_secret_key_does_not_overwrite_corrupted_file() {
+        let tmp = std::env::temp_dir().join(format!("nd-config-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let key_path = tmp.join(".secret_key");
+
+        std::fs::write(&key_path, "corrupt-not-hex").unwrap();
+        let res = resolve_secret_key(&tmp);
+        let after = std::fs::read_to_string(&key_path).unwrap();
+        assert!(res.is_err(), "expected Err for corrupted .secret_key, got {res:?}");
+        assert_eq!(after, "corrupt-not-hex");
+
+        std::fs::write(&key_path, "00112233").unwrap();
+        let res_short = resolve_secret_key(&tmp);
+        let after_short = std::fs::read_to_string(&key_path).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(res_short.is_err(), "expected Err for short .secret_key, got {res_short:?}");
+        assert_eq!(after_short, "00112233");
+    }
+
+    #[test]
+    fn absolutize_path_normalizes_parent_and_cur_dir_components() {
+        let normalized_parent = absolutize_path("../music".to_string());
+        assert!(normalized_parent.is_absolute());
+        assert!(
+            !normalized_parent
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)),
+            "expected no '..' or '.' in {normalized_parent:?}"
+        );
+
+        let normalized_cur = absolutize_path("./sub/../music".to_string());
+        assert!(normalized_cur.is_absolute());
+        assert!(
+            !normalized_cur
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)),
+            "expected no '..' or '.' in {normalized_cur:?}"
+        );
     }
 }

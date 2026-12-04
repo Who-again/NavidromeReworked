@@ -21,6 +21,8 @@ npm run build
 
 All four commands must exit `0` with zero Clippy warnings.
 
+> **Windows Sandbox Note:** Two Rust unit tests (`remote_cache_is_bounded_to_512_entries` and `dispatch_event_caps_concurrent_hook_executions`) connect to localhost `127.0.0.1` mock servers, and `cargo test` / `cargo build --release` require MSVC `link.exe`. In restricted no-network/sandboxed terminals, keep `typecheck`, `vitest`, `clippy`, and `vite build` sandboxed, and run only `cargo test` / `cargo build --release` outside the sandbox (`BypassSandbox: true`).
+
 ## 2. Isolated Windows Release Server for `/browser` Stress Testing
 
 Never point test runs at `/music`, `D:\shs\navidrome\music`, or live `./data` volumes. Launch the release binary as a background daemon against a temporary directory under `$env:TEMP` with `API_PORT` unset so it serves `dist/client`:
@@ -63,8 +65,24 @@ Whenever `package.json` dependencies were edited manually, sync `package-lock.js
 
 ```powershell
 npm install --package-lock-only
-docker build -t whoagainguy/navidrome-reworked:rust .
-docker push whoagainguy/navidrome-reworked:rust
+```
+
+Before overwriting `:rust`, optionally tag the currently working image as a rollback target (`docker tag whoagainguy/navidrome-reworked:rust whoagainguy/navidrome-reworked:rust-prev`). Keep `"version"` in `package.json` and `server/Cargo.toml` in sync, then dual-tag the release with SemVer (`MAJOR.MINOR.PATCH`), floating minor/major tags, and the `:rust` channel tag (never use `docker push --all-tags`):
+
+```powershell
+$ver   = "1.1.0"
+$parts = $ver.Split(".")
+$tags  = @($ver, "$($parts[0]).$($parts[1])", $parts[0], "rust")
+$sha   = git rev-parse --short HEAD
+$repo  = "whoagainguy/navidrome-reworked"
+$tagArgs = $tags | ForEach-Object { "-t", "${repo}:$_" }
+
+docker build @tagArgs `
+  --label "org.opencontainers.image.version=$ver" `
+  --label "org.opencontainers.image.revision=$sha" `
+  .
+
+foreach ($t in $tags) { docker push "${repo}:$t" }
 ```
 
 Optional multi-arch build & push:

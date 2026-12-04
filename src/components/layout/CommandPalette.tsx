@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
-import { Disc3, DownloadCloud, Maximize2, Music2, RefreshCw, Search, User } from 'lucide-react';
+import { Disc3, Music2, User } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   CommandDialog,
   CommandEmpty,
@@ -10,6 +11,9 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command';
+import { getVisibleCommands } from '@/lib/modules/registry';
+import type { CommandDefinition } from '@/lib/modules/types';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useSearchQuery, useStartScanMutation } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
 import { formatDuration } from '@/lib/utils';
@@ -29,6 +33,25 @@ export function CommandPalette({
   const playTrack = usePlayerStore((s) => s.playTrack);
   const setFullscreenOpen = usePlayerStore((s) => s.setFullscreenOpen);
   const startScan = useStartScanMutation();
+  const { ctx } = useModuleContext();
+  const visibleCommands = useMemo(() => getVisibleCommands(ctx), [ctx]);
+
+  const filteredCommands = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return visibleCommands;
+    return visibleCommands.filter(
+      (cmd) =>
+        cmd.label.toLowerCase().includes(q) ||
+        (cmd.group ?? '').toLowerCase().includes(q),
+    );
+  }, [visibleCommands, query]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('');
+      setDebounced('');
+    }
+  }, [open]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 180);
@@ -51,8 +74,26 @@ export function CommandPalette({
     onOpenChange(false);
   };
 
+  const executeCommand = (cmd: CommandDefinition) => {
+    if (cmd.actionId === 'scanLibrary') {
+      runAndClose(() => startScan.mutate());
+      return;
+    }
+    if (cmd.actionId === 'openFullscreen') {
+      if (!usePlayerStore.getState().currentTrack) {
+        toast.info('Play a track first to open fullscreen player');
+        return;
+      }
+      runAndClose(() => setFullscreenOpen(true));
+      return;
+    }
+    if (cmd.to) {
+      runAndClose(() => navigate({ to: cmd.to, search: cmd.search as never }));
+    }
+  };
+
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange}>
+    <CommandDialog open={open} onOpenChange={onOpenChange} shouldFilter={false}>
       <CommandInput
         placeholder="Search songs, albums, artists, or jump to an action..."
         value={query}
@@ -66,7 +107,7 @@ export function CommandPalette({
             {results.song.slice(0, 6).map((song) => (
               <CommandItem
                 key={`song-${song.id}`}
-                value={`song ${song.title} ${song.artist ?? ''}`}
+                value={`song-${song.id}`}
                 onSelect={() => runAndClose(() => playTrack(song))}
               >
                 <Music2 className="h-3.5 w-3.5 text-muted-foreground" />
@@ -89,7 +130,7 @@ export function CommandPalette({
             {results.album.slice(0, 5).map((album) => (
               <CommandItem
                 key={`album-${album.id}`}
-                value={`album ${album.name} ${album.artist ?? ''}`}
+                value={`album-${album.id}`}
                 onSelect={() =>
                   runAndClose(() => navigate({ to: '/albums/$albumId', params: { albumId: album.id } }))
                 }
@@ -109,7 +150,7 @@ export function CommandPalette({
             {results.artist.slice(0, 5).map((artist) => (
               <CommandItem
                 key={`artist-${artist.id}`}
-                value={`artist ${artist.name}`}
+                value={`artist-${artist.id}`}
                 onSelect={() =>
                   runAndClose(() => navigate({ to: '/artists/$artistId', params: { artistId: artist.id } }))
                 }
@@ -121,25 +162,26 @@ export function CommandPalette({
           </CommandGroup>
         )}
 
-        <CommandSeparator />
-        <CommandGroup heading="Quick Actions">
-          <CommandItem onSelect={() => runAndClose(() => navigate({ to: '/importer' }))}>
-            <DownloadCloud className="h-3.5 w-3.5" />
-            <span className="text-xs">Open yt-dlp Importer</span>
-          </CommandItem>
-          <CommandItem onSelect={() => runAndClose(() => startScan.mutate())}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span className="text-xs">Scan Navidrome Library</span>
-          </CommandItem>
-          <CommandItem onSelect={() => runAndClose(() => setFullscreenOpen(true))}>
-            <Maximize2 className="h-3.5 w-3.5" />
-            <span className="text-xs">Open Fullscreen Player</span>
-          </CommandItem>
-          <CommandItem onSelect={() => runAndClose(() => navigate({ to: '/songs' }))}>
-            <Search className="h-3.5 w-3.5" />
-            <span className="text-xs">Browse All Songs</span>
-          </CommandItem>
-        </CommandGroup>
+        {filteredCommands.length > 0 && (
+          <>
+            <CommandSeparator />
+            <CommandGroup heading="Quick Actions">
+              {filteredCommands.map((cmd) => {
+                const Icon = cmd.icon;
+                return (
+                  <CommandItem
+                    key={cmd.id}
+                    value={`cmd-${cmd.id}`}
+                    onSelect={() => executeCommand(cmd)}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span className="text-xs">{cmd.label}</span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          </>
+        )}
       </CommandList>
     </CommandDialog>
   );

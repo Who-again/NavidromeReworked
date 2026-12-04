@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { useSearch } from '@tanstack/react-router';
+import { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearch } from '@tanstack/react-router';
 import { Search, Shuffle } from 'lucide-react';
 import { useGenresQuery, useSongsQuery } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
@@ -11,8 +11,22 @@ import { Skeleton } from '@/components/ui/skeleton';
 
 export function SongsView() {
   const search = useSearch({ strict: false }) as { genre?: string };
+  const navigate = useNavigate();
   const [genre, setGenre] = useState(search.genre ?? 'all');
   const [filter, setFilter] = useState('');
+
+  useEffect(() => {
+    setGenre(search.genre ?? 'all');
+  }, [search.genre]);
+
+  const handleGenreChange = (next: string) => {
+    setGenre(next);
+    void navigate({
+      to: '/songs',
+      search: next === 'all' ? {} : { genre: next },
+      replace: true,
+    });
+  };
 
   const { data: genres = [] } = useGenresQuery();
   const { data: songs = [], isLoading } = useSongsQuery(genre === 'all' ? undefined : genre);
@@ -58,7 +72,7 @@ export function SongsView() {
               className="text-xs"
             />
           </InputGroup>
-          <Select value={genre} onValueChange={setGenre}>
+          <Select value={genre} onValueChange={handleGenreChange}>
             <SelectTrigger className="h-8 w-44 text-xs">
               <SelectValue placeholder="All Genres" />
             </SelectTrigger>

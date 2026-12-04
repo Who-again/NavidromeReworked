@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/stores/authStore';
@@ -281,6 +282,12 @@ export function useSharesQuery() {
   });
 }
 
+function findStoredTrack(id: string): SubsonicSong | undefined {
+  const store = usePlayerStore.getState();
+  if (store.currentTrack?.id === id) return store.currentTrack;
+  return store.queue.find((t) => t.id === id) ?? store.originalQueue.find((t) => t.id === id);
+}
+
 export function useToggleStarMutation() {
   const { client } = useSubsonicClient();
   const qc = useQueryClient();
@@ -291,7 +298,7 @@ export function useToggleStarMutation() {
       artistId?: string;
       currentlyStarred: boolean;
     }) => {
-      const prevStarred = opts.id ? usePlayerStore.getState().currentTrack?.starred : undefined;
+      const prevStarred = opts.id ? findStoredTrack(opts.id)?.starred : undefined;
       if (opts.id) {
         usePlayerStore.getState().patchTrackMetadata(opts.id, {
           starred: opts.currentlyStarred ? undefined : new Date().toISOString(),
@@ -320,6 +327,10 @@ export function useToggleStarMutation() {
       qc.invalidateQueries({ queryKey: ['allAlbums'] });
       qc.invalidateQueries({ queryKey: ['songs'] });
       qc.invalidateQueries({ queryKey: ['playlist'] });
+      qc.invalidateQueries({ queryKey: ['artist'] });
+      qc.invalidateQueries({ queryKey: ['artists'] });
+      qc.invalidateQueries({ queryKey: ['topSongs'] });
+      qc.invalidateQueries({ queryKey: ['search3'] });
     },
     onError: (err: Error, vars, ctx) => {
       if (vars.id) {
@@ -335,12 +346,8 @@ export function useSetRatingMutation() {
   const qc = useQueryClient();
   return useMutation({
     onMutate: (vars: { id: string; rating: number }) => {
-      const store = usePlayerStore.getState();
-      const prevRating =
-        store.currentTrack?.id === vars.id
-          ? store.currentTrack.userRating
-          : store.queue.find((t) => t.id === vars.id)?.userRating;
-      store.patchTrackMetadata(vars.id, { userRating: vars.rating });
+      const prevRating = findStoredTrack(vars.id)?.userRating;
+      usePlayerStore.getState().patchTrackMetadata(vars.id, { userRating: vars.rating });
       return { prevRating };
     },
     mutationFn: ({ id, rating }: { id: string; rating: number }) => client!.setRating(id, rating),
@@ -349,6 +356,8 @@ export function useSetRatingMutation() {
       qc.invalidateQueries({ queryKey: ['album'] });
       qc.invalidateQueries({ queryKey: ['songs'] });
       qc.invalidateQueries({ queryKey: ['playlist'] });
+      qc.invalidateQueries({ queryKey: ['starred'] });
+      qc.invalidateQueries({ queryKey: ['topSongs'] });
     },
     onError: (err: Error, vars, ctx) => {
       usePlayerStore.getState().patchTrackMetadata(vars.id, { userRating: ctx?.prevRating });
@@ -391,12 +400,14 @@ export function useUpdatePlaylistMutation() {
 export function useReorderPlaylistMutation() {
   const { session, client } = useSubsonicClient();
   const qc = useQueryClient();
+  const reorderSeqRef = useRef(0);
   return useMutation({
     onMutate: async (vars: {
       playlistId: string;
       songIds: string[];
       optimisticEntries: SubsonicSong[];
     }) => {
+      const seq = ++reorderSeqRef.current;
       const key = ['playlist', session?.id, vars.playlistId] as const;
       await qc.cancelQueries({ queryKey: key });
       const previous = qc.getQueryData<SubsonicPlaylist | null>(key);
@@ -406,14 +417,15 @@ export function useReorderPlaylistMutation() {
           entry: vars.optimisticEntries,
         });
       }
-      return { previous, key };
+      return { previous, key, seq };
     },
     mutationFn: (vars: {
       playlistId: string;
       songIds: string[];
       optimisticEntries: SubsonicSong[];
     }) => client!.replacePlaylistTracks(vars.playlistId, vars.songIds),
-    onSuccess: (updated, vars) => {
+    onSuccess: (updated, vars, ctx) => {
+      if (ctx?.seq !== reorderSeqRef.current) return;
       if (updated) {
         qc.setQueryData(['playlist', session?.id, vars.playlistId], updated);
       } else {
@@ -422,6 +434,7 @@ export function useReorderPlaylistMutation() {
       qc.invalidateQueries({ queryKey: ['playlists'] });
     },
     onError: (err: Error, _vars, ctx) => {
+      if (ctx?.seq !== reorderSeqRef.current) return;
       if (ctx?.previous !== undefined) {
         qc.setQueryData(ctx.key, ctx.previous);
       }
@@ -431,13 +444,14 @@ export function useReorderPlaylistMutation() {
 }
 
 export function useDeletePlaylistMutation() {
-  const { client } = useSubsonicClient();
+  const { session, client } = useSubsonicClient();
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => client!.deletePlaylist(id),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       toast.success('Playlist deleted');
       qc.invalidateQueries({ queryKey: ['playlists'] });
+      qc.removeQueries({ queryKey: ['playlist', session?.id, id] });
     },
     onError: (err: Error) => toast.error(err.message),
   });

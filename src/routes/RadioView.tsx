@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { ExternalLink, Play, Plus, Radio, Trash2 } from 'lucide-react';
+import { ExternalLink, Pause, Play, Plus, Radio, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { safeExternalUrl } from '@/lib/utils';
 import { useRadioMutations, useRadioStationsQuery } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
 import { Button } from '@/components/ui/button';
@@ -18,7 +20,10 @@ import { Input } from '@/components/ui/input';
 export function RadioView() {
   const { data: stations = [], isLoading } = useRadioStationsQuery();
   const { create, remove } = useRadioMutations();
-  const { radioStation, playRadio } = usePlayerStore();
+  const radioStation = usePlayerStore((s) => s.radioStation);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const playRadio = usePlayerStore((s) => s.playRadio);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
 
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
@@ -28,15 +33,19 @@ export function RadioView() {
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !streamUrl.trim()) return;
-    await create.mutateAsync({
-      name: name.trim(),
-      streamUrl: streamUrl.trim(),
-      homepageUrl: homepageUrl.trim() || undefined,
-    });
-    setName('');
-    setStreamUrl('');
-    setHomepageUrl('');
-    setOpen(false);
+    try {
+      await create.mutateAsync({
+        name: name.trim(),
+        streamUrl: streamUrl.trim(),
+        homepageUrl: homepageUrl.trim() || undefined,
+      });
+      setName('');
+      setStreamUrl('');
+      setHomepageUrl('');
+      setOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to add radio station');
+    }
   };
 
   return (
@@ -72,6 +81,8 @@ export function RadioView() {
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {stations.map((st) => {
             const active = radioStation?.id === st.id;
+            const activePlaying = active && isPlaying;
+            const safeHomepage = safeExternalUrl(st.homePageUrl);
             return (
               <Card key={st.id} className={active ? 'border-zinc-500' : undefined}>
                 <CardHeader className="pb-3">
@@ -86,18 +97,23 @@ export function RadioView() {
                       size="icon"
                       variant={active ? 'default' : 'secondary'}
                       className="h-8 w-8 shrink-0 rounded-full"
-                      onClick={() => playRadio(st)}
+                      aria-label={activePlaying ? `Pause ${st.name}` : `Play ${st.name}`}
+                      onClick={() => (active ? togglePlay() : playRadio(st))}
                     >
-                      <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                      {activePlaying ? (
+                        <Pause className="h-3.5 w-3.5 fill-current" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                      )}
                     </Button>
                   </div>
                 </CardHeader>
                 <CardContent className="flex items-center justify-between pt-0">
-                  {st.homePageUrl ? (
+                  {safeHomepage ? (
                     <a
-                      href={st.homePageUrl}
+                      href={safeHomepage}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-zinc-100"
                     >
                       Website <ExternalLink className="h-3 w-3" />
@@ -109,6 +125,8 @@ export function RadioView() {
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-zinc-500 hover:text-danger"
+                    aria-label={`Delete ${st.name}`}
+                    disabled={remove.isPending}
                     onClick={() => remove.mutate(st.id)}
                   >
                     <Trash2 className="h-3.5 w-3.5" />

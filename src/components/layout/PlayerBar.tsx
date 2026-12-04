@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import {
   AudioLines,
@@ -40,36 +40,34 @@ import { SoundwaveCanvas } from './SoundwaveCanvas';
 const AUTO_HIDE_DELAY_MS = 4000;
 
 export function PlayerBar() {
-  const {
-    currentTrack,
-    radioStation,
-    isPlaying,
-    isBuffering,
-    currentTime,
-    duration,
-    volume,
-    muted,
-    shuffle,
-    repeat,
-    streamQuality,
-    replayGainMode,
-    rightPanelTab,
-    playerPinned,
-    playerPeekNonce,
-    togglePlay,
-    next,
-    previous,
-    seek,
-    setVolume,
-    toggleMute,
-    toggleShuffle,
-    cycleRepeat,
-    setStreamQuality,
-    setReplayGainMode,
-    toggleRightPanelTab,
-    setFullscreenOpen,
-    togglePlayerPinned,
-  } = usePlayerStore();
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const radioStation = usePlayerStore((s) => s.radioStation);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const isBuffering = usePlayerStore((s) => s.isBuffering);
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const duration = usePlayerStore((s) => s.duration);
+  const volume = usePlayerStore((s) => s.volume);
+  const muted = usePlayerStore((s) => s.muted);
+  const shuffle = usePlayerStore((s) => s.shuffle);
+  const repeat = usePlayerStore((s) => s.repeat);
+  const streamQuality = usePlayerStore((s) => s.streamQuality);
+  const replayGainMode = usePlayerStore((s) => s.replayGainMode);
+  const rightPanelTab = usePlayerStore((s) => s.rightPanelTab);
+  const playerPinned = usePlayerStore((s) => s.playerPinned);
+  const playerPeekNonce = usePlayerStore((s) => s.playerPeekNonce);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const next = usePlayerStore((s) => s.next);
+  const previous = usePlayerStore((s) => s.previous);
+  const seek = usePlayerStore((s) => s.seek);
+  const setVolume = usePlayerStore((s) => s.setVolume);
+  const toggleMute = usePlayerStore((s) => s.toggleMute);
+  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
+  const setStreamQuality = usePlayerStore((s) => s.setStreamQuality);
+  const setReplayGainMode = usePlayerStore((s) => s.setReplayGainMode);
+  const toggleRightPanelTab = usePlayerStore((s) => s.toggleRightPanelTab);
+  const setFullscreenOpen = usePlayerStore((s) => s.setFullscreenOpen);
+  const togglePlayerPinned = usePlayerStore((s) => s.togglePlayerPinned);
 
   const toggleStar = useToggleStarMutation();
   const setRating = useSetRatingMutation();
@@ -78,6 +76,14 @@ export function PlayerBar() {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [visible, setVisible] = useState(true);
   const hideTimerRef = useRef<number | null>(null);
+  const footerRef = useRef<HTMLElement>(null);
+  const lastNonZeroVolumeRef = useRef(volume > 0 ? volume : 0.5);
+
+  useEffect(() => {
+    if (volume > 0) {
+      lastNonZeroVolumeRef.current = volume;
+    }
+  }, [volume]);
 
   const clearHideTimer = () => {
     if (hideTimerRef.current !== null) {
@@ -102,10 +108,35 @@ export function PlayerBar() {
 
   const revealNow = () => {
     setVisible(true);
-    clearHideTimer();
+    scheduleHide();
   };
 
   const isShown = visible || playerPinned || hovered || popoverOpen;
+
+  useLayoutEffect(() => {
+    const el = footerRef.current;
+    if (!el) return;
+    if (!isShown) {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && el.contains(active)) {
+        active.blur();
+      }
+      el.setAttribute('aria-hidden', 'true');
+      el.inert = true;
+    } else {
+      el.removeAttribute('aria-hidden');
+      el.inert = false;
+      el.removeAttribute('inert');
+    }
+  }, [isShown]);
+
+  const handleToggleMute = () => {
+    if (volume === 0) {
+      setVolume(lastNonZeroVolumeRef.current || 0.5);
+    } else {
+      toggleMute();
+    }
+  };
   const activePreset = STREAM_QUALITY_PRESETS.find((p) => p.id === streamQuality) ?? STREAM_QUALITY_PRESETS[0];
 
   const miniLabel = currentTrack
@@ -127,6 +158,8 @@ export function PlayerBar() {
           type="button"
           onClick={revealNow}
           onMouseEnter={revealNow}
+          tabIndex={isShown ? -1 : 0}
+          aria-hidden={isShown}
           aria-label="Show media player"
           className={cn(
             'pointer-events-auto mb-0.5 flex items-center gap-2 rounded-full border border-border/90 bg-popover/95 px-3.5 py-1.5 text-xs text-foreground shadow-[var(--nr-pill-shadow)] backdrop-blur-xl transition-all duration-300 ease-out hover:border-ring hover:bg-accent cursor-pointer',
@@ -146,6 +179,7 @@ export function PlayerBar() {
         </button>
 
         <footer
+          ref={footerRef}
           data-testid="floating-player"
           data-visible={isShown ? 'true' : 'false'}
           onMouseEnter={() => {
@@ -451,7 +485,7 @@ export function PlayerBar() {
                 <Button
                   variant="ghost"
                   size="icon-xs"
-                  onClick={toggleMute}
+                  onClick={handleToggleMute}
                   title="Mute (M)"
                   aria-label="Toggle mute"
                 >

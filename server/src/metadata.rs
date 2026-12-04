@@ -92,7 +92,7 @@ fn noise_patterns() -> &'static [Regex] {
 
 fn windows_reserved_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)").unwrap())
 }
 
 fn multi_space_re() -> &'static Regex {
@@ -128,8 +128,8 @@ fn is_youtube_host(host: &str) -> bool {
 }
 
 pub fn quote_shlex_arg(value: &str) -> String {
-    let re = OnceLock::<Regex>::new();
-    let nl_re = re.get_or_init(|| Regex::new(r"[\r\n]+").unwrap());
+    static NL_RE: OnceLock<Regex> = OnceLock::new();
+    let nl_re = NL_RE.get_or_init(|| Regex::new(r"[\r\n]+").unwrap());
     let normalized = nl_re.replace_all(value, " ");
     let trimmed = normalized.trim();
     let escaped = trimmed.replace('\'', r#"'"'"'"#);
@@ -186,12 +186,11 @@ pub fn classify_youtube_url(raw_url: &str) -> YouTubeUrlInfo {
     let list_id = query_list_id;
     let is_auto_mix = list_id
         .as_deref()
-        .map(|l| l.len() >= 2 && l[..2].eq_ignore_ascii_case("RD"))
-        .unwrap_or(false);
-    let is_album_playlist = list_id
-        .as_deref()
-        .map(|l| l.len() >= 8 && l[..8].eq_ignore_ascii_case("OLAK5uy_"))
-        .unwrap_or(false);
+        .is_some_and(|l| l.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("RD")));
+    let is_album_playlist = list_id.as_deref().is_some_and(|l| {
+        l.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("OLAK5uy_"))
+    });
 
     YouTubeUrlInfo {
         is_youtube: true,
@@ -316,15 +315,19 @@ pub fn sanitize_path_segment(segment: &str, fallback: &str) -> String {
     };
 
     let truncated: String = safe.chars().take(120).collect();
-    let final_str = truncated.trim();
-    if final_str.is_empty() {
+    let final_str = truncated
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_str.is_empty() || final_str == "." || final_str == ".." {
         fallback.to_string()
+    } else if windows_reserved_re().is_match(final_str) {
+        format!("_{final_str}")
     } else {
         final_str.to_string()
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -513,6 +516,30 @@ mod tests {
     }
 
     #[test]
+    fn sanitizes_windows_reserved_names_with_dot_extensions() {
+        assert_eq!(sanitize_path_segment("CON.1", "Track"), "_CON.1");
+        assert_eq!(sanitize_path_segment("NUL.Remix", "Track"), "_NUL.Remix");
+        assert_eq!(sanitize_path_segment("AUX.Vol2", "Track"), "_AUX.Vol2");
+        assert_eq!(sanitize_path_segment("LPT1.foo", "Track"), "_LPT1.foo");
+        assert_eq!(sanitize_path_segment("CONAN", "Track"), "CONAN");
+    }
+
+    #[test]
+    fn truncates_long_segment_without_trailing_dot_or_whitespace() {
+        let raw = format!("{}.rest", "a".repeat(119));
+        let sanitized = sanitize_path_segment(&raw, "Track");
+        assert!(!sanitized.ends_with('.'), "unexpected trailing dot: {sanitized}");
+        assert!(!sanitized.ends_with(char::is_whitespace));
+        assert_eq!(sanitized, "a".repeat(119));
+
+        let raw_space_dot = format!("{} .rest", "b".repeat(118));
+        let sanitized2 = sanitize_path_segment(&raw_space_dot, "Track");
+        assert!(!sanitized2.ends_with('.'));
+        assert!(!sanitized2.ends_with(char::is_whitespace));
+        assert_eq!(sanitized2, "b".repeat(118));
+    }
+
+    #[test]
     fn keeps_output_directory_inside_library_root() {
         let root = std::env::temp_dir().join("music-test-root");
         let out = resolve_output_directory(&root, true, "../Evil", "Album: 1", None).unwrap();
@@ -551,6 +578,21 @@ mod tests {
         assert!(album.has_playlist);
         assert!(!album.is_auto_mix);
         assert!(album.is_album_playlist);
+    }
+
+    #[test]
+    fn classifies_multibyte_list_param_without_panic() {
+        let info1 = classify_youtube_url("https://www.youtube.com/watch?v=abc&list=%E2%9C%93");
+        assert!(info1.is_youtube);
+        assert!(info1.has_playlist);
+        assert!(!info1.is_auto_mix);
+        assert!(!info1.is_album_playlist);
+
+        let info2 = classify_youtube_url("https://www.youtube.com/watch?v=abc&list=1234567%C3%A9");
+        assert!(info2.is_youtube);
+        assert!(info2.has_playlist);
+        assert!(!info2.is_auto_mix);
+        assert!(!info2.is_album_playlist);
     }
 
     #[test]

@@ -1,4 +1,16 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
+import * as React from 'react';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ColorPicker,
+  ColorPickerChannelInputs,
+  ColorPickerControl,
+  ColorPickerEyeDropperTrigger,
+  ColorPickerSlider,
+} from '../src/components/ui/color-picker';
+import { buildGradientImages, Gradient } from '../src/components/ui/gradient';
 import {
   contrastRatio,
   hexToHsl,
@@ -12,6 +24,7 @@ import {
 } from '../src/lib/theme/colorMath';
 import { THEME_PRESETS } from '../src/lib/theme/presets';
 import {
+  applyThemeToDocument,
   DEFAULT_APPEARANCE,
   deriveShadeScale,
   resolveTheme,
@@ -165,5 +178,207 @@ describe('themeEngine adaptive shade scale & overrides', () => {
       expect(contrastRatio(tokens.warning, tokens.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(tokens.success, tokens.background)).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  it('keeps mid-tone base colors #707070 and #6b7280 dark-polarity with readable contrast while keeping #d0d0d0 and #f6f1e9 light-polarity', () => {
+    for (const hex of ['#707070', '#6b7280']) {
+      const resolved = resolveTheme({
+        ...DEFAULT_APPEARANCE,
+        presetId: null,
+        baseColor: hex,
+      });
+      expect(resolved.mode).toBe('dark');
+      expect(contrastRatio(resolved.tokens.foreground, resolved.tokens.background)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(resolved.tokens.cardForeground, resolved.tokens.card)).toBeGreaterThanOrEqual(6.5);
+      expect(contrastRatio(resolved.tokens.mutedForeground, resolved.tokens.card)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    for (const hex of ['#d0d0d0', '#f6f1e9']) {
+      expect(deriveShadeScale(hex).mode).toBe('light');
+    }
+  });
+});
+
+describe('applyThemeToDocument CSS cascade & custom CSS precedence', () => {
+  beforeEach(() => {
+    document.head.innerHTML = '';
+    document.documentElement.removeAttribute('style');
+    document.documentElement.className = '';
+  });
+
+  afterEach(() => {
+    document.head.innerHTML = '';
+    document.documentElement.removeAttribute('style');
+    document.documentElement.className = '';
+  });
+
+  it('places #nr-theme-vars before #nr-custom-css, removes inline var styles, and lets custom CSS :root override --nr-brand', () => {
+    // Seed a pre-existing inline property and custom CSS tag to ensure ordering & cleanup work
+    document.documentElement.style.setProperty('--nr-brand', '#112233');
+    const preExistingCustom = document.createElement('style');
+    preExistingCustom.id = 'nr-custom-css';
+    document.head.appendChild(preExistingCustom);
+
+    const resolved = resolveTheme(DEFAULT_APPEARANCE);
+    applyThemeToDocument(resolved, {
+      enabled: true,
+      css: ':root { --nr-brand: #ff00ff; }',
+    });
+
+    expect(document.documentElement.style.getPropertyValue('--nr-brand')).toBe('');
+
+    const themeVarsEl = document.getElementById('nr-theme-vars');
+    const customCssEl = document.getElementById('nr-custom-css');
+    expect(themeVarsEl).not.toBeNull();
+    expect(customCssEl).not.toBeNull();
+    expect(
+      Boolean(themeVarsEl!.compareDocumentPosition(customCssEl!) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue('--nr-brand').trim(),
+    ).toBe('#ff00ff');
+  });
+});
+
+describe('ColorPicker & Gradient UI regression fixes', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    delete (window as { EyeDropper?: unknown }).EyeDropper;
+  });
+
+  it('disables ColorPickerEyeDropperTrigger natively and skips EyeDropper when disabled', () => {
+    const openMock = vi.fn().mockResolvedValue({ sRGBHex: '#123456' });
+    (window as { EyeDropper?: unknown }).EyeDropper = class {
+      open = openMock;
+    };
+
+    act(() => {
+      root.render(
+        React.createElement(
+          ColorPicker,
+          { value: '#09090b', onValueChange: vi.fn(), disabled: true, children: null },
+          React.createElement(
+            ColorPickerControl,
+            null,
+            React.createElement(ColorPickerEyeDropperTrigger, null),
+          ),
+        ),
+      );
+    });
+
+    const btn = container.querySelector('button[aria-label="Pick color from screen"]') as HTMLButtonElement | null;
+    expect(btn).not.toBeNull();
+    expect(btn!.disabled).toBe(true);
+
+    act(() => {
+      btn!.click();
+    });
+    expect(openMock).not.toHaveBeenCalled();
+  });
+
+  it('preserves HSL H input on achromatic #d0d0d0, stops slider right-edge drag at 359, and ignores right-click', () => {
+    function ControlledPicker() {
+      const [hex, setHex] = React.useState('#d0d0d0');
+      return React.createElement(
+        ColorPicker,
+        { value: hex, onValueChange: setHex, defaultFormat: 'hsl', children: null },
+        React.createElement(ColorPickerSlider, { channel: 'hue' }),
+        React.createElement(ColorPickerChannelInputs, { fieldId: 't13' }),
+      );
+    }
+
+    act(() => {
+      root.render(React.createElement(ControlledPicker));
+    });
+
+    const hueInput = container.querySelector('#t13-hsl-h') as HTMLInputElement | null;
+    expect(hueInput).not.toBeNull();
+
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+      valueSetter.call(hueInput, '120');
+      hueInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(hueInput!.value).toBe('120');
+
+    const slider = container.querySelector('[role="slider"]') as HTMLDivElement | null;
+    expect(slider).not.toBeNull();
+    slider!.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 200,
+        bottom: 12,
+        width: 200,
+        height: 12,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    slider!.setPointerCapture = vi.fn();
+    slider!.hasPointerCapture = vi.fn().mockReturnValue(true);
+
+    const PointerEventCtor = typeof PointerEvent !== 'undefined' ? PointerEvent : MouseEvent;
+
+    act(() => {
+      slider!.dispatchEvent(
+        new PointerEventCtor('pointerdown', {
+          bubbles: true,
+          button: 0,
+          clientX: 200,
+          pointerId: 1,
+        } as PointerEventInit),
+      );
+    });
+    expect(slider!.getAttribute('aria-valuenow')).toBe('359');
+
+    act(() => {
+      slider!.dispatchEvent(
+        new PointerEventCtor('pointerdown', {
+          bubbles: true,
+          button: 2,
+          clientX: 100,
+          pointerId: 2,
+        } as PointerEventInit),
+      );
+    });
+    expect(slider!.getAttribute('aria-valuenow')).toBe('359');
+  });
+
+  it('builds Gradient styles using color-mix without invalid hex-alpha concatenation', () => {
+    const customColors = ['#fff', 'oklch(0.7 0.2 140)', 'rgb(10, 20, 30)'];
+    for (const type of ['radial', 'linear', 'conic'] as const) {
+      const { baseImage, glowImage } = buildGradientImages({
+        stops: customColors,
+        type,
+        origin: 'top-right',
+        scale: 1,
+        angle: 135,
+      });
+      const combined = `${baseImage} ${glowImage}`;
+      expect(combined).toContain('color-mix(in srgb,');
+      expect(combined).not.toMatch(/#fff[0-9a-f]{2}\b/i);
+      expect(combined).not.toMatch(/\)[0-9a-f]{2}\b/i);
+    }
+
+    act(() => {
+      root.render(React.createElement(Gradient, { colors: customColors }));
+    });
+    const el = container.querySelector('[data-slot="gradient"]') as HTMLDivElement | null;
+    expect(el).not.toBeNull();
   });
 });

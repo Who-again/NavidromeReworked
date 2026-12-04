@@ -15,6 +15,8 @@ import {
   usePlaylistsQuery,
   useUpdatePlaylistMutation,
 } from '@/lib/subsonic/queries';
+import { useCurrentUserQuery } from '@/lib/api/queries';
+import { useAuthStore } from '@/stores/authStore';
 
 export function AddToPlaylistDialog({
   open,
@@ -28,21 +30,43 @@ export function AddToPlaylistDialog({
   titleLabel?: string;
 }) {
   const { data: playlists = [] } = usePlaylistsQuery();
+  const { data: currentUserData } = useCurrentUserQuery();
+  const activeSession = useAuthStore((s) => s.getActiveSession());
   const updatePlaylist = useUpdatePlaylistMutation();
   const createPlaylist = useCreatePlaylistMutation();
   const [newName, setNewName] = useState('');
 
+  const isAdmin = Boolean(currentUserData?.user?.isAdmin);
+  const editablePlaylists = playlists.filter((pl) =>
+    Boolean(
+      isAdmin ||
+        !pl.owner ||
+        !activeSession?.username ||
+        pl.owner.toLowerCase() === activeSession.username.toLowerCase(),
+    ),
+  );
+  const isPending = updatePlaylist.isPending || createPlaylist.isPending;
+
   const handleAdd = async (playlistId: string) => {
-    await updatePlaylist.mutateAsync({ playlistId, songIdToAdd: songIds });
-    onOpenChange(false);
+    if (isPending) return;
+    try {
+      await updatePlaylist.mutateAsync({ playlistId, songIdToAdd: songIds });
+      onOpenChange(false);
+    } catch {
+      // Error toast is handled by useUpdatePlaylistMutation; keep dialog open
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
-    await createPlaylist.mutateAsync({ name: newName.trim(), songIds });
-    setNewName('');
-    onOpenChange(false);
+    if (!newName.trim() || isPending) return;
+    try {
+      await createPlaylist.mutateAsync({ name: newName.trim(), songIds });
+      setNewName('');
+      onOpenChange(false);
+    } catch {
+      // Error toast is handled by useCreatePlaylistMutation; keep dialog open
+    }
   };
 
   return (
@@ -59,9 +83,10 @@ export function AddToPlaylistDialog({
           <Input
             placeholder="New playlist name..."
             value={newName}
+            disabled={isPending}
             onChange={(e) => setNewName(e.target.value)}
           />
-          <Button type="submit" size="sm" disabled={!newName.trim() || createPlaylist.isPending}>
+          <Button type="submit" size="sm" disabled={!newName.trim() || isPending}>
             <Plus className="h-3.5 w-3.5" />
             Create
           </Button>
@@ -69,12 +94,13 @@ export function AddToPlaylistDialog({
 
         <ScrollArea className="max-h-60 pr-2">
           <div className="space-y-1">
-            {playlists.map((pl) => (
+            {editablePlaylists.map((pl) => (
               <button
                 key={pl.id}
                 type="button"
+                disabled={isPending}
                 onClick={() => handleAdd(pl.id)}
-                className="flex w-full items-center justify-between rounded-md border border-transparent px-3 py-2 text-left text-xs hover:border-border hover:bg-accent cursor-pointer"
+                className="flex w-full items-center justify-between rounded-md border border-transparent px-3 py-2 text-left text-xs hover:border-border hover:bg-accent cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <span className="flex items-center gap-2 font-medium text-zinc-100 truncate">
                   <ListPlus className="h-3.5 w-3.5 text-muted-foreground" />

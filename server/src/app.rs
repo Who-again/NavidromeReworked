@@ -6,7 +6,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
@@ -16,9 +16,11 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{
-    api_auth_middleware, auth_setup_handler, auth_status_handler, create_user_handler,
-    delete_user_handler, list_users_handler, require_admin_middleware, update_user_handler,
-    AuthService,
+    api_auth_middleware, auth_register_handler, auth_setup_handler, auth_status_handler,
+    create_invite_handler, create_user_handler, delete_invite_handler, delete_user_handler,
+    get_admin_settings_handler, get_me_handler, list_invites_handler, list_users_handler,
+    require_admin_middleware, update_admin_settings_handler, update_me_handler,
+    update_user_handler, AuthService, AuthenticatedUser,
 };
 use crate::config::AppConfig;
 use crate::db::Database;
@@ -28,8 +30,8 @@ use crate::plugins::{
 use crate::scanner::LibraryScanner;
 use crate::subsonic::{rest_router, SubsonicState};
 use crate::ytdlp::{
-    inspect_url, search_youtube, EnqueueDownloadInput, InspectMode, JobEvent, YtdlpJobManager,
-    YtdlpSystemStatus,
+    inspect_url, search_youtube, validate_safe_remote_url, EnqueueDownloadInput, InspectMode,
+    JobEvent, YtdlpJobManager, YtdlpSystemStatus,
 };
 
 #[derive(Clone)]
@@ -85,8 +87,16 @@ async fn require_ytdlp_enabled(
     next.run(req).await
 }
 
-async fn status_handler(State(state): State<AppState>) -> Json<YtdlpSystemStatus> {
-    Json(state.jobs.system_status().await)
+async fn status_handler(
+    State(state): State<AppState>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+) -> Json<YtdlpSystemStatus> {
+    let mut status = state.jobs.system_status().await;
+    if !authed.is_admin {
+        status.music_library_path = String::new();
+        status.internal_navidrome_url = None;
+    }
+    Json(status)
 }
 
 async fn search_handler(
@@ -111,24 +121,40 @@ async fn inspect_handler(
     if body.url.trim().is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "Invalid URL");
     }
+    if let Err(err) = validate_safe_remote_url(&body.url).await {
+        return api_error(StatusCode::BAD_REQUEST, err);
+    }
     match inspect_url(state.jobs.ytdlp_bin(), &body.url, body.mode).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
-async fn list_jobs_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let jobs = state.jobs.list_jobs().await;
+async fn list_jobs_handler(
+    State(state): State<AppState>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+) -> Json<serde_json::Value> {
+    let jobs = state
+        .jobs
+        .list_jobs_for_user(&authed.id, authed.is_admin)
+        .await;
     Json(json!({ "jobs": jobs }))
 }
 
-async fn clear_jobs_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let cleared = state.jobs.clear_finished().await;
+async fn clear_jobs_handler(
+    State(state): State<AppState>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+) -> Json<serde_json::Value> {
+    let cleared = state
+        .jobs
+        .clear_finished_for_user(&authed.id, authed.is_admin)
+        .await;
     Json(json!({ "cleared": cleared }))
 }
 
 async fn download_handler(
     State(state): State<AppState>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
     Json(body): Json<EnqueueDownloadInput>,
 ) -> Response {
     if body.url.trim().is_empty()
@@ -142,7 +168,7 @@ async fn download_handler(
         return api_error(StatusCode::BAD_REQUEST, "Invalid download payload");
     }
 
-    match state.jobs.enqueue(body).await {
+    match state.jobs.enqueue(body, authed.id).await {
         Ok(job) => (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response(),
         Err(err) => api_error(StatusCode::BAD_REQUEST, err),
     }
@@ -150,37 +176,68 @@ async fn download_handler(
 
 async fn cancel_job_handler(
     State(state): State<AppState>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if state.jobs.cancel(&id).await {
+    if state
+        .jobs
+        .cancel_for_user(&id, &authed.id, authed.is_admin)
+        .await
+    {
         Json(json!({ "ok": true })).into_response()
     } else {
         api_error(StatusCode::NOT_FOUND, "Job not found")
     }
 }
 
-async fn events_handler(State(state): State<AppState>) -> Response {
-    let initial_jobs = state.jobs.list_jobs().await;
+async fn events_handler(
+    State(state): State<AppState>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+) -> Response {
+    let rx = state.jobs.subscribe();
+    let initial_jobs = state
+        .jobs
+        .list_jobs_for_user(&authed.id, authed.is_admin)
+        .await;
     let initial_data = json!({ "jobs": initial_jobs }).to_string();
     let initial_event =
         Ok::<Event, Infallible>(Event::default().event("snapshot").data(initial_data));
 
-    let rx = state.jobs.subscribe();
-    let live_stream = BroadcastStream::new(rx).filter_map(|msg| async move {
-        match msg {
-            Ok(JobEvent::Job(job)) => {
-                let data = serde_json::to_string(&job).ok()?;
-                Some(Ok::<Event, Infallible>(
-                    Event::default().event("job").data(data),
-                ))
+    let user_id = authed.id;
+    let is_admin = authed.is_admin;
+    let jobs_mgr = state.jobs.clone();
+    let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
+        let user_id = user_id.clone();
+        let jobs_mgr = jobs_mgr.clone();
+        async move {
+            match msg {
+                Ok(JobEvent::Job(job)) => {
+                    if !is_admin && job.owner_id != user_id {
+                        return None;
+                    }
+                    let data = serde_json::to_string(&job).ok()?;
+                    Some(Ok::<Event, Infallible>(
+                        Event::default().event("job").data(data),
+                    ))
+                }
+                Ok(JobEvent::Snapshot(jobs)) => {
+                    let filtered: Vec<_> = jobs
+                        .into_iter()
+                        .filter(|j| is_admin || j.owner_id == user_id)
+                        .collect();
+                    let data = json!({ "jobs": filtered }).to_string();
+                    Some(Ok::<Event, Infallible>(
+                        Event::default().event("snapshot").data(data),
+                    ))
+                }
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
+                    let fresh_jobs = jobs_mgr.list_jobs_for_user(&user_id, is_admin).await;
+                    let data = json!({ "jobs": fresh_jobs }).to_string();
+                    Some(Ok::<Event, Infallible>(
+                        Event::default().event("snapshot").data(data),
+                    ))
+                }
             }
-            Ok(JobEvent::Snapshot(jobs)) => {
-                let data = json!({ "jobs": jobs }).to_string();
-                Some(Ok::<Event, Infallible>(
-                    Event::default().event("snapshot").data(data),
-                ))
-            }
-            Err(_) => None,
         }
     });
 
@@ -278,12 +335,21 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         ))
         .with_state(plugins);
 
-    let admin_users = Router::new()
+    let admin_routes = Router::new()
         .route("/users", get(list_users_handler).post(create_user_handler))
         .route(
             "/users/{id}",
             put(update_user_handler).delete(delete_user_handler),
         )
+        .route(
+            "/settings",
+            get(get_admin_settings_handler).put(update_admin_settings_handler),
+        )
+        .route(
+            "/invites",
+            get(list_invites_handler).post(create_invite_handler),
+        )
+        .route("/invites/{id}", delete(delete_invite_handler))
         .layer(middleware::from_fn(require_admin_middleware))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -294,24 +360,135 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
     let public_auth = Router::new()
         .route("/api/auth/status", get(auth_status_handler))
         .route("/api/auth/setup", post(auth_setup_handler))
+        .route("/api/auth/register", post(auth_register_handler))
         .with_state(auth.clone());
+
+    let protected_auth = Router::new()
+        .route("/api/auth/me", get(get_me_handler).put(update_me_handler))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            api_auth_middleware,
+        ))
+        .with_state(auth);
 
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
         .with_state(state.clone())
         .merge(public_auth)
+        .merge(protected_auth)
         .nest("/api/ytdlp", protected_ytdlp)
         .nest("/api/plugins", protected_plugins)
-        .nest("/api/admin", admin_users)
+        .nest("/api/admin", admin_routes)
+        .route(
+            "/api/{*rest}",
+            any(|| async { api_error(StatusCode::NOT_FOUND, "API route not found") }),
+        )
         .merge(rest_router(subsonic_state))
         .layer(CorsLayer::permissive());
 
     if config.serve_static && config.static_dir.exists() {
         let index_html = config.static_dir.join("index.html");
-        let serve_spa =
-            ServeDir::new(&config.static_dir).not_found_service(ServeFile::new(index_html));
+        let serve_spa = ServeDir::new(&config.static_dir).fallback(ServeFile::new(index_html));
         app = app.fallback_service(serve_spa);
     }
 
     Ok((app, state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ytdlp::{DownloadJob, JobStatus};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn events_handler_emits_resync_snapshot_when_broadcast_lags() {
+        let tmp = std::env::temp_dir().join(format!("nd-sse-lag-{}", Uuid::new_v4()));
+        let config = AppConfig {
+            port: 0,
+            serve_static: false,
+            static_dir: tmp.join("static"),
+            music_library_path: tmp.join("music"),
+            data_dir: tmp.join("data"),
+            secret_key: [7u8; 32],
+            admin_user: Some("admin".to_string()),
+            admin_pass: Some("adminpass".to_string()),
+            scan_on_boot: false,
+            scan_interval_secs: 0,
+            ytdlp_path: "yt-dlp".to_string(),
+            ffmpeg_path: "ffmpeg".to_string(),
+            public_url: None,
+            music_folder_name: "Music".to_string(),
+            internal_navidrome_url: None,
+        };
+        let (_router, state) = build_app(config).unwrap();
+
+        let authed = AuthenticatedUser {
+            id: "u-alice".to_string(),
+            username: "alice".to_string(),
+            email: None,
+            is_admin: false,
+        };
+
+        let response = events_handler(State(state.clone()), axum::Extension(authed)).await;
+        let mut body_stream = response.into_body().into_data_stream();
+
+        // First chunk should be the initial empty snapshot
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("initial sse chunk timeout")
+            .expect("initial sse chunk missing")
+            .expect("initial sse chunk error");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(first_text.contains("event: snapshot"));
+        assert!(first_text.contains("\"jobs\":[]"));
+
+        // Insert a job for Alice and a job for Bob, then overflow the 256-slot broadcast buffer
+        let make_job = |id: &str, owner: &str| DownloadJob {
+            id: id.to_string(),
+            owner_id: owner.to_string(),
+            url: "https://music.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            title: id.to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+            status: JobStatus::Downloading,
+            stage: "Downloading".to_string(),
+            percent: 50.0,
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        let alice_job = make_job("alice-job-1", "u-alice");
+        let bob_job = make_job("bob-job-1", "u-bob");
+        state.jobs.insert_test_job(alice_job.clone()).await;
+        state.jobs.insert_test_job(bob_job).await;
+
+        for _ in 0..300 {
+            state.jobs.emit_test_job(&alice_job);
+        }
+
+        // Next SSE chunk after lag MUST be a resync snapshot containing Alice's job (and NOT Bob's)
+        let resync_chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("expected resync snapshot after broadcast lag, timed out")
+            .expect("resync sse chunk missing")
+            .expect("resync sse chunk error");
+        let resync_text = String::from_utf8_lossy(&resync_chunk);
+        assert!(
+            resync_text.contains("event: snapshot"),
+            "expected resync snapshot event, got: {resync_text}"
+        );
+        assert!(resync_text.contains("alice-job-1"));
+        assert!(!resync_text.contains("bob-job-1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

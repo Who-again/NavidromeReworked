@@ -1,3 +1,4 @@
+import { resolveApiUrl } from '@/lib/api/client';
 import { getSubsonicAuthHeaders } from '@/stores/authStore';
 
 export type YtdlpAudioFormat = 'opus' | 'mp3' | 'm4a' | 'flac' | 'best';
@@ -72,7 +73,7 @@ export interface YtdlpSystemStatus {
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -147,69 +148,107 @@ export function subscribeYtdlpEvents(handlers: {
 }): () => void {
   let stopped = false;
   let activeController: AbortController | null = null;
+  let backoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let backoffResolve: (() => void) | null = null;
   let backoffMs = 2000;
+
+  const waitBackoff = () => {
+    if (stopped) return Promise.resolve();
+    const delay = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 30_000);
+    return new Promise<void>((resolve) => {
+      backoffResolve = resolve;
+      backoffTimer = setTimeout(() => {
+        backoffTimer = null;
+        backoffResolve = null;
+        resolve();
+      }, delay);
+    });
+  };
 
   const connect = async () => {
     while (!stopped) {
       activeController = new AbortController();
+      let shouldBreak = false;
       try {
-        const res = await fetch('/api/ytdlp/events', {
+        const res = await fetch(resolveApiUrl('/api/ytdlp/events'), {
           headers: getSubsonicAuthHeaders(),
           signal: activeController.signal,
         });
 
+        if (stopped) break;
+
         if (res.status === 401) {
           handlers.onConnectionChange?.(false);
-          break;
-        }
-
-        if (!res.ok || !res.body) {
+          shouldBreak = true;
+        } else if (!res.ok || !res.body) {
           throw new Error(`SSE HTTP ${res.status}`);
-        }
+        } else {
+          handlers.onConnectionChange?.(true);
 
-        backoffMs = 2000;
-        handlers.onConnectionChange?.(true);
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let receivedData = false;
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+          try {
+            while (!stopped) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0 && !receivedData) {
+                receivedData = true;
+                backoffMs = 2000;
+              }
+              buffer += decoder.decode(value, { stream: true });
 
-        while (!stopped) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+              const blocks = buffer.split(/\r?\n\r?\n/);
+              buffer = blocks.pop() ?? '';
 
-          const blocks = buffer.split(/\r?\n\r?\n/);
-          buffer = blocks.pop() ?? '';
-
-          for (const block of blocks) {
-            if (!block.trim() || block.startsWith(':')) continue;
-            let eventType = 'message';
-            const dataLines: string[] = [];
-            for (const line of block.split(/\r?\n/)) {
-              if (line.startsWith('event:')) {
-                eventType = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trim());
+              for (const block of blocks) {
+                if (!block.trim()) continue;
+                let eventType = 'message';
+                const dataLines: string[] = [];
+                for (const line of block.split(/\r?\n/)) {
+                  if (!line || line.startsWith(':')) continue;
+                  if (line.startsWith('event:')) {
+                    eventType = line.slice(6).trim();
+                  } else if (line.startsWith('data:')) {
+                    dataLines.push(line.slice(5).trim());
+                  }
+                }
+                if (dataLines.length === 0) continue;
+                const jsonText = dataLines.join('\n');
+                try {
+                  if (eventType === 'snapshot') {
+                    const parsed = JSON.parse(jsonText) as { jobs: YtdlpDownloadJob[] };
+                    handlers.onSnapshot(parsed.jobs);
+                  } else if (eventType === 'job') {
+                    const parsed = JSON.parse(jsonText) as YtdlpDownloadJob;
+                    handlers.onJobUpdate(parsed);
+                  }
+                } catch {
+                  // Ignore malformed SSE payload so one bad event does not break the stream
+                }
               }
             }
-            if (dataLines.length === 0) continue;
-            const jsonText = dataLines.join('\n');
-            if (eventType === 'snapshot') {
-              const parsed = JSON.parse(jsonText) as { jobs: YtdlpDownloadJob[] };
-              handlers.onSnapshot(parsed.jobs);
-            } else if (eventType === 'job') {
-              const parsed = JSON.parse(jsonText) as YtdlpDownloadJob;
-              handlers.onJobUpdate(parsed);
+          } finally {
+            if (stopped) {
+              await reader.cancel?.().catch(() => undefined);
+            }
+            try {
+              reader.releaseLock?.();
+            } catch {
+              // Ignore if lock was already released
             }
           }
         }
       } catch {
-        handlers.onConnectionChange?.(false);
-        if (stopped) break;
-        await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(backoffMs * 2, 30_000);
+        // Disconnect and backoff handled below
       }
+
+      if (shouldBreak || stopped) break;
+      handlers.onConnectionChange?.(false);
+      await waitBackoff();
     }
   };
 
@@ -218,5 +257,14 @@ export function subscribeYtdlpEvents(handlers: {
   return () => {
     stopped = true;
     activeController?.abort();
+    if (backoffTimer !== null) {
+      clearTimeout(backoffTimer);
+      backoffTimer = null;
+    }
+    if (backoffResolve) {
+      const resolve = backoffResolve;
+      backoffResolve = null;
+      resolve();
+    }
   };
 }

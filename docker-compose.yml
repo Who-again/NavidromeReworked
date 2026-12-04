@@ -2,6 +2,7 @@ services:
   navidrome-reworked:
     build: .
     container_name: navidrome-reworked
+    init: true
     restart: unless-stopped
     ports:
       - "3000:3000"
@@ -10,15 +11,9 @@ services:
       DATA_DIR: /data
       MUSIC_LIBRARY_PATH: /music
       SCAN_ON_BOOT: "true"
-      # Initial admin account created automatically if users DB is empty
-      ADMIN_USER: ${ADMIN_USER:-admin}
-      ADMIN_PASS: ${ADMIN_PASS:-changeme123}
-      # Optional stable secret key for Subsonic token password encryption
-      SECRET_KEY: ${SECRET_KEY:-}
-      # Optional public external URL (e.g. https://music.yourdomain.com)
-      PUBLIC_URL: ${PUBLIC_URL:-}
-      YTDLP_PATH: yt-dlp
-      FFMPEG_PATH: ffmpeg
+      # On first launch, open the web UI to create your initial admin account.
+      # See .env.example for optional overrides (ADMIN_USER/ADMIN_PASS, SECRET_KEY, PUBLIC_URL).
+    # Container runs as non-root appuser; ensure host ./data and ./music bind mounts are writable by its UID/GID (or set user:).
     volumes:
       - ./data:/data
       - ./music:/music

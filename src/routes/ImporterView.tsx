@@ -60,6 +60,7 @@ const DEFAULT_PRESETS: YtdlpPresetOptions = {
 };
 
 interface EditableCandidate extends YtdlpSearchCandidate {
+  clientKey: string;
   customSubfolder?: string;
 }
 
@@ -132,16 +133,45 @@ const CHECKBOX_OPTIONS: {
   },
 ];
 
+const VALID_AUDIO_FORMATS: readonly YtdlpAudioFormat[] = ['opus', 'mp3', 'm4a', 'flac', 'best'];
+
+export function parseSavedPresets(raw: string | null): YtdlpPresetOptions {
+  if (!raw) return DEFAULT_PRESETS;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return DEFAULT_PRESETS;
+    }
+    const record = parsed as Record<string, unknown>;
+    const next: YtdlpPresetOptions = { ...DEFAULT_PRESETS };
+    if (
+      typeof record.audioFormat === 'string' &&
+      (VALID_AUDIO_FORMATS as readonly string[]).includes(record.audioFormat)
+    ) {
+      next.audioFormat = record.audioFormat as YtdlpAudioFormat;
+    }
+    for (const { key } of CHECKBOX_OPTIONS) {
+      if (typeof record[key] === 'boolean') {
+        next[key] = record[key];
+      }
+    }
+    return next;
+  } catch {
+    return DEFAULT_PRESETS;
+  }
+}
+
 export function ImporterView() {
   const startScan = useStartScanMutation();
+  const startScanRef = useRef(startScan);
+  startScanRef.current = startScan;
   const [status, setStatus] = useState<YtdlpSystemStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
 
   const [presets, setPresets] = useState<YtdlpPresetOptions>(() => {
     try {
-      const saved = localStorage.getItem(PRESET_STORAGE_KEY);
-      return saved ? { ...DEFAULT_PRESETS, ...JSON.parse(saved) } : DEFAULT_PRESETS;
+      return parseSavedPresets(localStorage.getItem(PRESET_STORAGE_KEY));
     } catch {
       return DEFAULT_PRESETS;
     }
@@ -155,12 +185,29 @@ export function ImporterView() {
   const [batchArtist, setBatchArtist] = useState('');
   const [batchAlbum, setBatchAlbum] = useState('');
   const [jobs, setJobs] = useState<YtdlpDownloadJob[]>([]);
+  const [importingKeys, setImportingKeys] = useState<Set<string>>(() => new Set());
+  const [importingAll, setImportingAll] = useState(false);
+  const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
+  const importingKeysRef = useRef<Set<string>>(new Set());
+  const importingAllRef = useRef(false);
+  const retryingIdsRef = useRef<Set<string>>(new Set());
+  const importAllGenRef = useRef(0);
   const scannedJobIdsRef = useRef<Set<string>>(new Set());
   const scanDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(presets));
+    try {
+      localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(presets));
+    } catch {
+      // Ignore storage quota or private-mode security errors
+    }
   }, [presets]);
+
+  useEffect(() => {
+    return () => {
+      importAllGenRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     fetchYtdlpStatus()
@@ -193,7 +240,7 @@ export function ImporterView() {
           scanDebounceRef.current = setTimeout(() => {
             scanDebounceRef.current = null;
             toast.success('Imports finished — triggering Navidrome scan');
-            startScan.mutate();
+            startScanRef.current.mutate();
           }, 2500);
         } else if (updated.status === 'failed') {
           toast.error(`Failed "${updated.title}": ${updated.error ?? 'Unknown error'}`);
@@ -207,12 +254,19 @@ export function ImporterView() {
     };
   }, []);
 
+  const cancelPendingImportAll = () => {
+    importAllGenRef.current += 1;
+    importingAllRef.current = false;
+    setImportingAll(false);
+  };
+
   const runInspect = async (url: string, mode: YtdlpInspectMode = 'auto') => {
+    cancelPendingImportAll();
     setSearching(true);
     setPlaylistTitle(null);
     try {
       const res = await inspectYtdlpUrl(url, mode);
-      setCandidates(res.items);
+      setCandidates(res.items.map((item, index) => ({ ...item, clientKey: `${item.id}-${index}` })));
       setPlaylistTitle(res.playlistTitle ?? null);
       setInspectMeta({
         url,
@@ -247,12 +301,13 @@ export function ImporterView() {
       return;
     }
 
+    cancelPendingImportAll();
     setSearching(true);
     setPlaylistTitle(null);
     setInspectMeta(null);
     try {
       const res = await searchYtdlp(raw, 10);
-      setCandidates(res.items);
+      setCandidates(res.items.map((item, index) => ({ ...item, clientKey: `${item.id}-${index}` })));
       if (res.items.length > 1) {
         setBatchArtist(res.items[0]?.artist ?? '');
         setBatchAlbum(res.items[0]?.album ?? '');
@@ -265,8 +320,8 @@ export function ImporterView() {
     }
   };
 
-  const updateCandidate = (id: string, patch: Partial<EditableCandidate>) => {
-    setCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  const updateCandidate = (clientKey: string, patch: Partial<EditableCandidate>) => {
+    setCandidates((prev) => prev.map((c) => (c.clientKey === clientKey ? { ...c, ...patch } : c)));
   };
 
   const handleApplyBatchTags = () => {
@@ -284,6 +339,9 @@ export function ImporterView() {
   };
 
   const handleImportOne = async (item: EditableCandidate, quiet = false) => {
+    if (importingKeysRef.current.has(item.clientKey)) return false;
+    importingKeysRef.current.add(item.clientKey);
+    setImportingKeys(new Set(importingKeysRef.current));
     try {
       await enqueueYtdlpDownload({
         url: item.url,
@@ -300,22 +358,43 @@ export function ImporterView() {
     } catch (err) {
       if (!quiet) toast.error(err instanceof Error ? err.message : 'Failed to queue download');
       return false;
+    } finally {
+      importingKeysRef.current.delete(item.clientKey);
+      setImportingKeys(new Set(importingKeysRef.current));
     }
   };
 
   const handleImportAll = async () => {
+    if (importingAllRef.current) return;
+    const gen = importAllGenRef.current;
+    const items = candidates.slice();
+    importingAllRef.current = true;
+    setImportingAll(true);
     let queued = 0;
-    for (const item of candidates) {
-      if (await handleImportOne(item, true)) queued++;
-    }
-    if (queued > 0) {
-      toast.success(`Queued ${queued} ${queued === 1 ? 'track' : 'tracks'} for import`);
-    } else {
-      toast.error('Failed to queue tracks');
+    try {
+      for (const item of items) {
+        if (importAllGenRef.current !== gen) return;
+        if (await handleImportOne(item, true)) queued++;
+        if (importAllGenRef.current !== gen) return;
+      }
+      if (importAllGenRef.current !== gen) return;
+      if (queued > 0) {
+        toast.success(`Queued ${queued} ${queued === 1 ? 'track' : 'tracks'} for import`);
+      } else {
+        toast.error('Failed to queue tracks');
+      }
+    } finally {
+      if (importAllGenRef.current === gen) {
+        importingAllRef.current = false;
+        setImportingAll(false);
+      }
     }
   };
 
   const handleRetryJob = async (job: YtdlpDownloadJob) => {
+    if (retryingIdsRef.current.has(job.id)) return;
+    retryingIdsRef.current.add(job.id);
+    setRetryingIds(new Set(retryingIdsRef.current));
     try {
       await enqueueYtdlpDownload({
         url: job.url,
@@ -330,6 +409,17 @@ export function ImporterView() {
       toast.success(`Re-queued "${job.title}"`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Retry failed');
+    } finally {
+      retryingIdsRef.current.delete(job.id);
+      setRetryingIds(new Set(retryingIdsRef.current));
+    }
+  };
+
+  const handleCancelOrDismissJob = async (job: YtdlpDownloadJob) => {
+    try {
+      await cancelYtdlpJob(job.id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update job');
     }
   };
 
@@ -385,7 +475,12 @@ export function ImporterView() {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/40 px-3.5 py-2 text-xs">
           <span className="flex items-center gap-2 text-muted-foreground">
             <FolderOpen className="size-3.5" />
-            Destination: <code className="font-mono text-foreground">{status.musicLibraryPath}</code>
+            Destination:{' '}
+            {status.musicLibraryPath ? (
+              <code className="font-mono text-foreground">{status.musicLibraryPath}</code>
+            ) : (
+              <span className="text-foreground">Managed by server</span>
+            )}
           </span>
           <Badge variant={status.musicLibraryWritable ? 'success' : 'destructive'} className="text-[10px]">
             {status.musicLibraryWritable ? 'Writable' : 'Read-Only / Missing'}
@@ -480,7 +575,13 @@ export function ImporterView() {
                   </Badge>
                 </div>
                 {candidates.length > 1 && (
-                  <Button size="sm" variant="outline" className="shrink-0" onClick={handleImportAll}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0"
+                    disabled={importingAll}
+                    onClick={handleImportAll}
+                  >
                     <Download className="h-3.5 w-3.5" /> Import All ({candidates.length})
                   </Button>
                 )}
@@ -525,7 +626,7 @@ export function ImporterView() {
 
               <div className="space-y-3">
                 {candidates.map((item) => (
-                  <Card key={item.id} className="bg-card/60">
+                  <Card key={item.clientKey} className="bg-card/60">
                     <CardContent className="p-4">
                       <div className="flex flex-col gap-4 sm:flex-row">
                         <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-md border border-border bg-zinc-900">
@@ -549,45 +650,50 @@ export function ImporterView() {
                             <p className="truncate text-[11px] text-muted-foreground" title={item.rawTitle}>
                               Source: {item.rawTitle}
                             </p>
-                            <Button size="sm" className="h-7 shrink-0" onClick={() => handleImportOne(item)}>
+                            <Button
+                              size="sm"
+                              className="h-7 shrink-0"
+                              disabled={importingAll || importingKeys.has(item.clientKey)}
+                              onClick={() => handleImportOne(item)}
+                            >
                               <Download className="h-3 w-3" /> Import
                             </Button>
                           </div>
 
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                             <div className="space-y-1">
-                              <Label htmlFor={`artist-${item.id}`} className="text-[10px] text-muted-foreground">
+                              <Label htmlFor={`artist-${item.clientKey}`} className="text-[10px] text-muted-foreground">
                                 Artist
                               </Label>
                               <Input
-                                id={`artist-${item.id}`}
+                                id={`artist-${item.clientKey}`}
                                 name="artist"
                                 value={item.artist}
-                                onChange={(e) => updateCandidate(item.id, { artist: e.target.value })}
+                                onChange={(e) => updateCandidate(item.clientKey, { artist: e.target.value })}
                                 className="h-7 text-xs"
                               />
                             </div>
                             <div className="space-y-1">
-                              <Label htmlFor={`album-${item.id}`} className="text-[10px] text-muted-foreground">
+                              <Label htmlFor={`album-${item.clientKey}`} className="text-[10px] text-muted-foreground">
                                 Album
                               </Label>
                               <Input
-                                id={`album-${item.id}`}
+                                id={`album-${item.clientKey}`}
                                 name="album"
                                 value={item.album}
-                                onChange={(e) => updateCandidate(item.id, { album: e.target.value })}
+                                onChange={(e) => updateCandidate(item.clientKey, { album: e.target.value })}
                                 className="h-7 text-xs"
                               />
                             </div>
                             <div className="space-y-1">
-                              <Label htmlFor={`title-${item.id}`} className="text-[10px] text-muted-foreground">
+                              <Label htmlFor={`title-${item.clientKey}`} className="text-[10px] text-muted-foreground">
                                 Title
                               </Label>
                               <Input
-                                id={`title-${item.id}`}
+                                id={`title-${item.clientKey}`}
                                 name="title"
                                 value={item.title}
-                                onChange={(e) => updateCandidate(item.id, { title: e.target.value })}
+                                onChange={(e) => updateCandidate(item.clientKey, { title: e.target.value })}
                                 className="h-7 text-xs"
                               />
                             </div>
@@ -632,7 +738,12 @@ export function ImporterView() {
                   </EmptyHeader>
                 </Empty>
               ) : (
-                jobs.map((job) => (
+                jobs.map((job) => {
+                  const isActive =
+                    job.status === 'queued' ||
+                    job.status === 'downloading' ||
+                    job.status === 'processing';
+                  return (
                   <div key={job.id} className="space-y-2 rounded-md border border-border bg-background/60 p-3">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 space-y-1">
@@ -657,8 +768,9 @@ export function ImporterView() {
                         {(job.status === 'failed' || job.status === 'cancelled') && (
                           <button
                             type="button"
+                            disabled={retryingIds.has(job.id)}
                             onClick={() => handleRetryJob(job)}
-                            className="p-0.5 text-muted-foreground hover:text-brand cursor-pointer"
+                            className="p-0.5 text-muted-foreground hover:text-brand cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             title="Retry with current options"
                             aria-label={`Retry ${job.title}`}
                           >
@@ -674,10 +786,10 @@ export function ImporterView() {
                         )}
                         <button
                           type="button"
-                          onClick={() => cancelYtdlpJob(job.id)}
+                          onClick={() => handleCancelOrDismissJob(job)}
                           className="p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
-                          title={job.status === 'downloading' ? 'Cancel job' : 'Dismiss'}
-                          aria-label={job.status === 'downloading' ? `Cancel ${job.title}` : `Dismiss ${job.title}`}
+                          title={isActive ? 'Cancel job' : 'Dismiss'}
+                          aria-label={isActive ? `Cancel ${job.title}` : `Dismiss ${job.title}`}
                         >
                           <X className="size-3.5" />
                         </button>
@@ -707,7 +819,8 @@ export function ImporterView() {
                       {job.error && <p className="text-[11px] font-medium text-danger">{job.error}</p>}
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </CardContent>
           </Card>
@@ -752,7 +865,7 @@ export function ImporterView() {
                       key={opt.key}
                       className={cn(
                         'flex items-start gap-3 rounded-md border border-transparent p-1.5 transition-colors',
-                        isSquareCrop && 'ml-5 border-l border-zinc-800/80 pl-3',
+                        isSquareCrop && 'border-l border-zinc-800/80 pl-3', //fixed margin for square crop option
                         isDisabled
                           ? 'opacity-45 cursor-not-allowed'
                           : 'hover:border-border hover:bg-zinc-950/60 cursor-pointer',

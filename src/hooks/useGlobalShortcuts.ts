@@ -1,39 +1,117 @@
 import { useEffect } from 'react';
 import { usePlayerStore } from '@/stores/playerStore';
 
-export function isEditableTarget(target: EventTarget | null): boolean {
+type TargetLike = {
+  tagName?: string;
+  isContentEditable?: boolean;
+  closest?: (selector: string) => unknown;
+  getAttribute?: (name: string) => string | null;
+};
+
+const INTERACTIVE_SPACE_ROLES = new Set([
+  'button',
+  'switch',
+  'checkbox',
+  'tab',
+  'menuitem',
+  'option',
+  'radio',
+]);
+
+const INTERACTIVE_SPACE_SELECTOR =
+  'button, a, summary, [role="button"], [role="switch"], [role="checkbox"], [role="tab"], [role="menuitem"], [role="option"], [role="radio"]';
+
+const ARROW_NAV_SELECTOR =
+  '[role="tablist"], [role="tab"], [role="menu"], [role="menuitem"], [role="listbox"], [role="option"], [role="radiogroup"], [role="radio"]';
+
+const TOGGLE_KEYS = new Set(['m', 'M', 's', 'S', 'r', 'R', 'q', 'Q', 'l', 'L', 'f', 'F', 'p', 'P']);
+
+function hasTextOrOverlayBlock(target: EventTarget | null, allowShortcutsDialog: boolean): boolean {
   if (!target || typeof target !== 'object') return false;
-  const el = target as {
-    tagName?: string;
-    isContentEditable?: boolean;
-    closest?: (selector: string) => unknown;
-    getAttribute?: (name: string) => string | null;
-  };
+  const el = target as TargetLike;
 
   const tag = el.tagName?.toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (el.isContentEditable) return true;
   if (typeof el.getAttribute === 'function' && el.getAttribute('role') === 'slider') return true;
   if (typeof el.closest === 'function') {
-    if (el.closest('[contenteditable="true"]') || el.closest('[cmdk-root]') || el.closest('[role="dialog"]')) {
+    if (
+      el.closest('[contenteditable="true"]') ||
+      el.closest('[cmdk-root]') ||
+      el.closest('[role="alertdialog"]')
+    ) {
       return true;
     }
+    const dialog = el.closest('[role="dialog"]');
+    if (dialog) {
+      if (!allowShortcutsDialog) return true;
+      const shortcutsDialog = el.closest('[data-shortcuts-dialog="true"]');
+      if (!shortcutsDialog) return true;
+      // Block if another dialog is nested inside ShortcutsDialog
+      if (
+        dialog !== shortcutsDialog &&
+        typeof (shortcutsDialog as { contains?: (other: unknown) => boolean }).contains === 'function' &&
+        (shortcutsDialog as { contains: (other: unknown) => boolean }).contains(dialog)
+      ) {
+        return true;
+      }
+    }
   }
+  return false;
+}
+
+export function isEditableTarget(target: EventTarget | null): boolean {
+  return hasTextOrOverlayBlock(target, false);
+}
+
+export function shouldIgnoreShortcut(e: KeyboardEvent): boolean {
+  if (e.metaKey || e.ctrlKey || e.altKey) return true;
+
+  if (e.key === '?') {
+    if (e.repeat) return true;
+    return hasTextOrOverlayBlock(e.target, true);
+  }
+
+  if (isEditableTarget(e.target)) return true;
+
+  const el = (e.target && typeof e.target === 'object' ? e.target : null) as TargetLike | null;
+
+  if (e.code === 'Space') {
+    if (e.repeat) return true;
+    if (el) {
+      const tag = el.tagName?.toUpperCase();
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return true;
+      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+      if (role && INTERACTIVE_SPACE_ROLES.has(role)) return true;
+      if (typeof el.closest === 'function' && el.closest(INTERACTIVE_SPACE_SELECTOR)) return true;
+    }
+    return false;
+  }
+
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    if (el && typeof el.closest === 'function' && el.closest(ARROW_NAV_SELECTOR)) {
+      return true;
+    }
+    return false;
+  }
+
+  if (TOGGLE_KEYS.has(e.key) && e.repeat) {
+    return true;
+  }
+
   return false;
 }
 
 export function useGlobalShortcuts({ onToggleShortcuts }: { onToggleShortcuts: () => void }) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (shouldIgnoreShortcut(e)) return;
 
-      if (e.key === '?' && !isEditableTarget(e.target)) {
+      if (e.key === '?') {
         e.preventDefault();
         onToggleShortcuts();
         return;
       }
-
-      if (isEditableTarget(e.target)) return;
 
       const store = usePlayerStore.getState();
 

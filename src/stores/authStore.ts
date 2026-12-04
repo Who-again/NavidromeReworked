@@ -1,7 +1,24 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { queryClient } from '@/lib/queryClient';
 import { createSubsonicToken, normalizeServerUrl, type ServerSession } from '@/lib/subsonic/auth';
 import { SubsonicClient } from '@/lib/subsonic/client';
+
+const sessionResetListeners = new Set<() => void>();
+
+export function registerSessionResetListener(listener: () => void): () => void {
+  sessionResetListeners.add(listener);
+  return () => {
+    sessionResetListeners.delete(listener);
+  };
+}
+
+function clearSessionSideEffects() {
+  for (const listener of sessionResetListeners) {
+    listener();
+  }
+  queryClient.clear();
+}
 
 const clientCache = new WeakMap<ServerSession, SubsonicClient>();
 
@@ -21,6 +38,7 @@ interface AuthState {
   getActiveSession: () => ServerSession | null;
   getClient: () => SubsonicClient | null;
   login: (input: { name?: string; serverUrl: string; username: string; password: string }) => Promise<ServerSession>;
+  refreshActiveSessionPassword: (newPassword: string) => void;
   switchSession: (id: string) => void;
   removeSession: (id: string) => void;
   setMusicFolderId: (musicFolderId?: string) => void;
@@ -45,12 +63,19 @@ export const useAuthStore = create<AuthState>()(
 
       login: async ({ name, serverUrl, username, password }) => {
         const cleanUrl = normalizeServerUrl(serverUrl);
+        const trimmedUser = username.trim();
+        let fallbackHost = cleanUrl || 'Local Server';
+        try {
+          fallbackHost = new URL(cleanUrl).host || fallbackHost;
+        } catch {
+          // Relative paths like "/" or "/api" do not parse with new URL() without a base.
+        }
         const { salt, token } = createSubsonicToken(password);
         const candidate: ServerSession = {
-          id: `${cleanUrl}::${username}`,
-          name: name?.trim() || new URL(cleanUrl).host,
+          id: `${cleanUrl}::${trimmedUser}`,
+          name: name?.trim() || fallbackHost,
           serverUrl: cleanUrl,
-          username: username.trim(),
+          username: trimmedUser,
           salt,
           token,
         };
@@ -69,11 +94,26 @@ export const useAuthStore = create<AuthState>()(
         return candidate;
       },
 
+      refreshActiveSessionPassword: (newPassword) => {
+        const { salt, token } = createSubsonicToken(newPassword);
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === state.activeSessionId ? { ...s, salt, token } : s,
+          ),
+        }));
+      },
+
       switchSession: (id) => {
+        const { sessions, activeSessionId } = get();
+        if (!sessions.some((s) => s.id === id) || activeSessionId === id) return;
+        clearSessionSideEffects();
         set({ activeSessionId: id });
       },
 
       removeSession: (id) => {
+        if (get().activeSessionId === id) {
+          clearSessionSideEffects();
+        }
         set((state) => {
           const remaining = state.sessions.filter((s) => s.id !== id);
           return {
@@ -93,6 +133,7 @@ export const useAuthStore = create<AuthState>()(
       },
 
       logout: () => {
+        clearSessionSideEffects();
         set({ activeSessionId: null });
       },
     }),

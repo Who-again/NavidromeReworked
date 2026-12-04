@@ -13,7 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { cn } from '@/lib/utils';
+import { cn, copyTextToClipboard } from '@/lib/utils';
 import { QUICK_ACCENT_SWATCHES, QUICK_BASE_SWATCHES, THEME_PRESETS } from '@/lib/theme/presets';
 import {
   MANUAL_COLOR_TOKENS,
@@ -156,10 +156,10 @@ export function AppearanceSettingsSection() {
   };
 
   const handleCopyJson = async () => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(exportSettings(), null, 2));
+    const payload = JSON.stringify(exportSettings(), null, 2);
+    if (await copyTextToClipboard(payload)) {
       toast.success('Theme JSON copied to clipboard');
-    } catch {
+    } else {
       toast.error('Clipboard access denied');
     }
   };
@@ -708,7 +708,7 @@ export function AppearanceSettingsSection() {
             disabled={!appearance.customCssEnabled}
             spellCheck={false}
             rows={6}
-            placeholder={`:root {\n  /* Example: customize border radius or variables */\n  --radius-lg: 0.75rem;\n}`}
+            placeholder={`:root {\n  /* Example: customize border radius or variables */\n  --radius: 0.75rem;\n}`}
             aria-label="Custom CSS editor"
             className="bg-background/70 font-mono text-xs"
           />

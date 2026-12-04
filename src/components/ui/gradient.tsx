@@ -40,6 +40,58 @@ const SECONDARY_ORIGIN: Record<GradientOrigin, string> = {
 const GRAIN_DATA_URI =
   "url(\"data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\")";
 
+/** Applies percentage alpha to any valid CSS color token via `color-mix`. */
+export function withAlpha(color: string, pct: number): string {
+  return `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+}
+
+/** Builds multi-layer CSS gradient background strings for the given color stops and geometry. */
+export function buildGradientImages({
+  stops,
+  type,
+  origin,
+  scale,
+  angle,
+}: {
+  stops: string[];
+  type: GradientType;
+  origin: GradientOrigin;
+  scale: number;
+  angle: number;
+}): { baseImage: string; glowImage: string } {
+  const primaryPos = ORIGIN_POSITION[origin];
+  const secondaryPos = SECONDARY_ORIGIN[origin];
+  const primaryExtent = `${Math.round(92 * scale)}% ${Math.round(88 * scale)}%`;
+  const secondaryExtent = `${Math.round(78 * scale)}% ${Math.round(74 * scale)}%`;
+
+  const c0 = stops[0];
+  const c1 = stops[1] ?? c0;
+  const c2 = stops[2] ?? c1;
+  const c3 = stops[stops.length - 1] ?? c2;
+
+  if (type === 'conic') {
+    return {
+      baseImage: `conic-gradient(from ${angle}deg at ${primaryPos}, ${c0} 0deg, ${c2} 115deg, ${c3} 210deg, ${c1} 305deg, ${c0} 360deg)`,
+      glowImage: `radial-gradient(ellipse ${secondaryExtent} at ${secondaryPos}, ${withAlpha(c2, 60)} 0%, ${withAlpha(c1, 27)} 45%, transparent 78%)`,
+    };
+  }
+
+  if (type === 'linear') {
+    return {
+      baseImage: `linear-gradient(${angle}deg, ${c0} 0%, ${c1} 38%, ${c2} 72%, ${c3} 100%)`,
+      glowImage: `radial-gradient(ellipse ${primaryExtent} at ${primaryPos}, ${withAlpha(c3, 53)} 0%, ${withAlpha(c2, 20)} 48%, transparent 76%)`,
+    };
+  }
+
+  return {
+    baseImage: [
+      `radial-gradient(ellipse ${primaryExtent} at ${primaryPos}, ${c3} 0%, ${withAlpha(c2, 80)} 36%, ${withAlpha(c1, 60)} 66%, ${c0} 100%)`,
+      `linear-gradient(${angle}deg, ${c0} 0%, ${c1} 52%, ${c0} 100%)`,
+    ].join(', '),
+    glowImage: `radial-gradient(ellipse ${secondaryExtent} at ${secondaryPos}, ${withAlpha(c2, 67)} 0%, ${withAlpha(c1, 33)} 46%, transparent 78%)`,
+  };
+}
+
 /**
  * Pure GPU-composited ShadCN-style multi-stop gradient surface.
  * Uses CSS gradients rather than WebGL canvas so container resize transitions never flash or lose color.
@@ -71,39 +123,10 @@ export function Gradient({
     ];
   }, [colors, resolvedTheme]);
 
-  const primaryPos = ORIGIN_POSITION[origin];
-  const secondaryPos = SECONDARY_ORIGIN[origin];
-  const primaryExtent = `${Math.round(92 * scale)}% ${Math.round(88 * scale)}%`;
-  const secondaryExtent = `${Math.round(78 * scale)}% ${Math.round(74 * scale)}%`;
-
-  const { baseImage, glowImage } = useMemo(() => {
-    const c0 = stops[0];
-    const c1 = stops[1] ?? c0;
-    const c2 = stops[2] ?? c1;
-    const c3 = stops[stops.length - 1] ?? c2;
-
-    if (type === 'conic') {
-      return {
-        baseImage: `conic-gradient(from ${angle}deg at ${primaryPos}, ${c0} 0deg, ${c2} 115deg, ${c3} 210deg, ${c1} 305deg, ${c0} 360deg)`,
-        glowImage: `radial-gradient(ellipse ${secondaryExtent} at ${secondaryPos}, ${c2}99 0%, ${c1}44 45%, transparent 78%)`,
-      };
-    }
-
-    if (type === 'linear') {
-      return {
-        baseImage: `linear-gradient(${angle}deg, ${c0} 0%, ${c1} 38%, ${c2} 72%, ${c3} 100%)`,
-        glowImage: `radial-gradient(ellipse ${primaryExtent} at ${primaryPos}, ${c3}88 0%, ${c2}33 48%, transparent 76%)`,
-      };
-    }
-
-    return {
-      baseImage: [
-        `radial-gradient(ellipse ${primaryExtent} at ${primaryPos}, ${c3} 0%, ${c2}cc 36%, ${c1}99 66%, ${c0} 100%)`,
-        `linear-gradient(${angle}deg, ${c0} 0%, ${c1} 52%, ${c0} 100%)`,
-      ].join(', '),
-      glowImage: `radial-gradient(ellipse ${secondaryExtent} at ${secondaryPos}, ${c2}aa 0%, ${c1}55 46%, transparent 78%)`,
-    };
-  }, [angle, primaryExtent, primaryPos, secondaryExtent, secondaryPos, stops, type]);
+  const { baseImage, glowImage } = useMemo(
+    () => buildGradientImages({ stops, type, origin, scale, angle }),
+    [angle, origin, scale, stops, type],
+  );
 
   const baseStyle: CSSProperties = {
     backgroundColor: stops[0],

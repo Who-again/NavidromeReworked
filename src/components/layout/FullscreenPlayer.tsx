@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Mic2, Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward } from 'lucide-react';
 import { cn, formatAudioSpecs, formatDuration } from '@/lib/utils';
+import type { SubsonicSong } from '@/lib/subsonic/types';
 import { useLyricsQuery } from '@/lib/subsonic/queries';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
@@ -11,37 +12,103 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Slider } from '@/components/ui/slider';
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => el.tabIndex >= 0 && !el.closest('[aria-hidden="true"], [inert]'),
+  );
+}
+
 export function FullscreenPlayer() {
-  const {
-    currentTrack,
-    isPlaying,
-    currentTime,
-    duration,
-    shuffle,
-    repeat,
-    fullscreenOpen,
-    setFullscreenOpen,
-    togglePlay,
-    next,
-    previous,
-    seek,
-    toggleShuffle,
-    cycleRepeat,
-  } = usePlayerStore();
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const fullscreenOpen = usePlayerStore((s) => s.fullscreenOpen);
+  const setFullscreenOpen = usePlayerStore((s) => s.setFullscreenOpen);
+
+  if (!fullscreenOpen || !currentTrack) return null;
+
+  return (
+    <FullscreenPlayerContent
+      currentTrack={currentTrack}
+      setFullscreenOpen={setFullscreenOpen}
+    />
+  );
+}
+
+function FullscreenPlayerContent({
+  currentTrack,
+  setFullscreenOpen,
+}: {
+  currentTrack: SubsonicSong;
+  setFullscreenOpen: (open: boolean) => void;
+}) {
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const duration = usePlayerStore((s) => s.duration);
+  const shuffle = usePlayerStore((s) => s.shuffle);
+  const repeat = usePlayerStore((s) => s.repeat);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const next = usePlayerStore((s) => s.next);
+  const previous = usePlayerStore((s) => s.previous);
+  const seek = usePlayerStore((s) => s.seek);
+  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
 
   const client = useAuthStore((s) => s.getClient());
-  const { data: lyrics } = useLyricsQuery(currentTrack?.id, currentTrack?.artist, currentTrack?.title);
+  const { data: lyrics } = useLyricsQuery(currentTrack.id, currentTrack.artist, currentTrack.title);
   const activeLineRef = useRef<HTMLButtonElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const exitButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    exitButtonRef.current?.focus();
+
+    return () => {
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && fullscreenOpen) {
+      if (e.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"]:not([data-fullscreen-player]), [role="alertdialog"]')) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
         setFullscreenOpen(false);
+        return;
+      }
+
+      if (e.key === 'Tab' && containerRef.current) {
+        const focusables = getFocusableElements(containerRef.current);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          containerRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !containerRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !containerRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreenOpen, setFullscreenOpen]);
+  }, [setFullscreenOpen]);
 
   const currentMs = currentTime * 1000;
   let activeLyricIndex = -1;
@@ -55,17 +122,23 @@ export function FullscreenPlayer() {
   }
 
   useEffect(() => {
-    if (fullscreenOpen && activeLineRef.current) {
+    if (activeLineRef.current) {
       activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeLyricIndex, fullscreenOpen]);
-
-  if (!fullscreenOpen || !currentTrack) return null;
+  }, [activeLyricIndex]);
 
   const bgArt = client?.getCoverArtUrl(currentTrack.coverArt ?? currentTrack.albumId, 600);
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-background text-foreground">
+    <div
+      ref={containerRef}
+      data-fullscreen-player="true"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Fullscreen player"
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex flex-col bg-background text-foreground outline-none"
+    >
       {bgArt && (
         <div
           className="pointer-events-none absolute inset-0 scale-110 bg-cover bg-center opacity-15 blur-3xl"
@@ -83,7 +156,7 @@ export function FullscreenPlayer() {
             <span className="text-xs text-muted-foreground">{currentTrack.album}</span>
           )}
         </div>
-        <Button variant="outline" size="sm" onClick={() => setFullscreenOpen(false)}>
+        <Button ref={exitButtonRef} variant="outline" size="sm" onClick={() => setFullscreenOpen(false)}>
           <Minimize2 className="size-3.5" /> Exit Fullscreen
         </Button>
       </div>

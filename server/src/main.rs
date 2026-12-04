@@ -1,19 +1,13 @@
 use std::time::Duration;
 
-use navidrome_reworked_server::{build_app, AppConfig};
+use navidrome_reworked_server::{build_app, AppConfig, AppState};
 use tokio::net::TcpListener;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    let _ = dotenvy::dotenv();
+async fn bind_listener(addr: &str) -> Result<TcpListener, std::io::Error> {
+    TcpListener::bind(addr).await
+}
 
-    let config = AppConfig::from_env().expect("Failed to load server configuration");
-    let port = config.port;
-    let scan_on_boot = config.scan_on_boot;
-    let scan_interval_secs = config.scan_interval_secs;
-
-    let (app, state) = build_app(config).expect("Failed to initialize NavidromeReworked server");
-
+fn start_background_tasks(state: &AppState, scan_on_boot: bool, scan_interval_secs: u64) {
     if scan_on_boot {
         let boot_scanner = state.scanner.clone();
         tokio::spawn(async move {
@@ -32,18 +26,133 @@ async fn main() {
             }
         });
     }
+}
+
+async fn bind_and_start_background_tasks(
+    addr: &str,
+    state: &AppState,
+    scan_on_boot: bool,
+    scan_interval_secs: u64,
+) -> Result<TcpListener, std::io::Error> {
+    let listener = bind_listener(addr).await?;
+    start_background_tasks(state, scan_on_boot, scan_interval_secs);
+    Ok(listener)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(_) => {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = dotenvy::dotenv();
+
+    let config =
+        AppConfig::from_env().map_err(|e| format!("Failed to load server configuration: {e}"))?;
+    let port = config.port;
+    let scan_on_boot = config.scan_on_boot;
+    let scan_interval_secs = config.scan_interval_secs;
+
+    let (app, state) =
+        build_app(config).map_err(|e| format!("Failed to initialize NavidromeReworked server: {e}"))?;
 
     let addr = format!("0.0.0.0:{port}");
-    let listener = TcpListener::bind(&addr)
+    let listener = bind_and_start_background_tasks(&addr, &state, scan_on_boot, scan_interval_secs)
         .await
-        .unwrap_or_else(|e| panic!("Failed to bind {addr}: {e}"));
+        .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
 
     println!("NavidromeReworked all-in-one Rust music server listening on http://{addr}");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .expect("server exited with error");
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_failure_does_not_spawn_background_scans() {
+        let tmp = std::env::temp_dir().join(format!("nd-main-test-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let music_dir = tmp.join("music");
+        let config = AppConfig::for_test(data_dir, music_dir).unwrap();
+        let (_app, state) = build_app(config).unwrap();
+
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+
+        let res = bind_and_start_background_tasks(&occupied_addr, &state, true, 1).await;
+        assert!(res.is_err(), "expected bind to fail on already-bound address");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let status = state.scanner.status().await;
+        assert!(!status.scanning, "scanner should not start when bind fails");
+        assert_eq!(status.count, 0, "scan count should remain 0 when bind fails");
+        assert!(
+            status.last_scan.is_none(),
+            "last_scan should remain None when bind fails"
+        );
+
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bind_success_spawns_boot_scan() {
+        let tmp = std::env::temp_dir().join(format!("nd-main-ok-test-{}", uuid::Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let music_dir = tmp.join("music");
+        let config = AppConfig::for_test(data_dir, music_dir).unwrap();
+        let (_app, state) = build_app(config).unwrap();
+
+        let listener = bind_and_start_background_tasks("127.0.0.1:0", &state, true, 0)
+            .await
+            .expect("expected ephemeral bind to succeed");
+
+        let mut completed = false;
+        for _ in 0..40 {
+            let status = state.scanner.status().await;
+            if status.last_scan.is_some() && !status.scanning {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "boot scan should run after bind succeeds");
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_constructs_and_waits() {
+        let res = tokio::time::timeout(Duration::from_millis(10), shutdown_signal()).await;
+        assert!(res.is_err(), "shutdown_signal should remain pending until a signal arrives");
+    }
 }

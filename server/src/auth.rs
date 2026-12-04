@@ -16,9 +16,11 @@ use serde_json::json;
 use tokio::sync::RwLock;
 use url::Url;
 
-use crate::db::Database;
+use crate::db::{Database, InitialSetupError, RegisterError};
 
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(60 * 5);
+const MAX_REMOTE_CACHE_ENTRIES: usize = 512;
+pub const SETTING_ALLOW_PUBLIC_SIGNUP: &str = "allow_public_signup";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,9 +78,6 @@ impl AuthService {
         admin_user: Option<&str>,
         admin_pass: Option<&str>,
     ) -> Result<bool, String> {
-        if self.db.user_count()? > 0 {
-            return Ok(false);
-        }
         let (Some(user), Some(pass)) = (admin_user, admin_pass) else {
             return Ok(false);
         };
@@ -86,9 +85,15 @@ impl AuthService {
         if user.is_empty() || pass.is_empty() {
             return Ok(false);
         }
+        if self.db.user_count()? > 0 {
+            return Ok(false);
+        }
         let enc = self.encrypt_password(pass)?;
-        self.db.create_user(user, &enc, None, true)?;
-        Ok(true)
+        match self.db.create_initial_admin_if_empty(user, &enc, None) {
+            Ok(_) => Ok(true),
+            Err(InitialSetupError::AlreadyInitialized) => Ok(false),
+            Err(InitialSetupError::BadRequest(msg) | InitialSetupError::Internal(msg)) => Err(msg),
+        }
     }
 
     pub fn verify_credentials(
@@ -202,15 +207,23 @@ impl AuthService {
 
         {
             let mut cache = self.remote_cache.write().await;
-            if cache.len() > 256 {
-                let cutoff = Instant::now();
-                cache.retain(|_, v| v.expires_at > cutoff);
+            let cutoff = Instant::now();
+            cache.retain(|_, v| v.expires_at > cutoff);
+            while cache.len() >= MAX_REMOTE_CACHE_ENTRIES {
+                let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest_key);
             }
             cache.insert(
                 cache_key,
                 RemoteCacheEntry {
                     ok,
-                    expires_at: Instant::now() + REMOTE_CACHE_TTL,
+                    expires_at: cutoff + REMOTE_CACHE_TTL,
                 },
             );
         }
@@ -292,7 +305,10 @@ fn constant_time_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
 
 pub fn normalize_base(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("/rest") {
+    if trimmed.len() >= 5
+        && trimmed.is_char_boundary(trimmed.len() - 5)
+        && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("/rest")
+    {
         trimmed[..trimmed.len() - 5].to_string()
     } else {
         trimmed.to_string()
@@ -362,7 +378,7 @@ pub async fn api_auth_middleware(
                                 id: format!("remote:{uname}"),
                                 username: uname,
                                 email: None,
-                                is_admin: true,
+                                is_admin: false,
                             });
                             return next.run(req).await;
                         }
@@ -393,10 +409,43 @@ pub async fn require_admin_middleware(req: Request, next: Next) -> Response {
 // ==================== Public Auth Bootstrap & Admin User Routes ====================
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetupBody {
     pub username: String,
     pub password: String,
     pub email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterBody {
+    pub username: String,
+    pub password: String,
+    pub email: Option<String>,
+    pub invite_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMeBody {
+    pub email: Option<String>,
+    pub current_password: Option<String>,
+    pub new_password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSettingsBody {
+    pub allow_public_signup: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInviteBody {
+    pub label: Option<String>,
+    pub max_uses: Option<i64>,
+    pub expires_in_hours: Option<i64>,
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -418,22 +467,62 @@ pub struct UpdateUserBody {
 }
 
 pub async fn auth_status_handler(State(auth): State<AuthService>) -> Response {
-    match auth.db.user_count() {
-        Ok(count) => Json(json!({ "initialized": count > 0, "userCount": count })).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    let count = match auth.db.user_count() {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let allow_public_signup = auth
+        .db
+        .get_setting_bool(SETTING_ALLOW_PUBLIC_SIGNUP, false)
+        .unwrap_or(false);
+    let has_active_invites = auth.db.has_active_invite_codes().unwrap_or(false);
+
+    Json(json!({
+        "initialized": count > 0,
+        "userCount": count,
+        "allowPublicSignup": allow_public_signup,
+        "hasActiveInvites": has_active_invites,
+    }))
+    .into_response()
 }
 
 pub async fn auth_setup_handler(
     State(auth): State<AuthService>,
     Json(body): Json<SetupBody>,
 ) -> Response {
-    let Ok(count) = auth.db.user_count() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to check user state");
-    };
-    if count > 0 {
-        return json_error(StatusCode::CONFLICT, "Server is already initialized");
+    if body.username.trim().is_empty() || body.password.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Username and password are required");
     }
+
+    let enc = match auth.encrypt_password(&body.password) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let clean_email = body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match auth
+        .db
+        .create_initial_admin_if_empty(&body.username, &enc, clean_email)
+    {
+        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Err(InitialSetupError::AlreadyInitialized) => {
+            json_error(StatusCode::CONFLICT, "Server is already initialized")
+        }
+        Err(InitialSetupError::BadRequest(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(InitialSetupError::Internal(msg)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    }
+}
+
+pub async fn auth_register_handler(
+    State(auth): State<AuthService>,
+    Json(body): Json<RegisterBody>,
+) -> Response {
     if body.username.trim().is_empty() || body.password.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Username and password are required");
     }
@@ -443,12 +532,171 @@ pub async fn auth_setup_handler(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
+    match auth.db.register_user_with_optional_invite(
+        &body.username,
+        &enc,
+        body.email.as_deref(),
+        body.invite_code.as_deref(),
+    ) {
+        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Err(RegisterError::BadRequest(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(RegisterError::Forbidden(msg)) => json_error(StatusCode::FORBIDDEN, msg),
+        Err(RegisterError::Conflict(msg)) => json_error(StatusCode::CONFLICT, msg),
+        Err(RegisterError::Internal(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+pub async fn get_me_handler(
+    State(auth): State<AuthService>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+) -> Response {
+    if authed.id.starts_with("remote:") {
+        return Json(json!({
+            "user": {
+                "id": authed.id,
+                "username": authed.username,
+                "email": authed.email,
+                "isAdmin": authed.is_admin,
+                "isRemote": true,
+            }
+        }))
+        .into_response();
+    }
+
+    match auth.db.find_user_by_id(&authed.id) {
+        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn update_me_handler(
+    State(auth): State<AuthService>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+    Json(body): Json<UpdateMeBody>,
+) -> Response {
+    if authed.id.starts_with("remote:") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Remote accounts cannot be modified on this server",
+        );
+    }
+
+    let existing = match auth.db.find_user_by_id(&authed.id) {
+        Ok(Some(u)) => u,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let next_pw = if let Some(ref new_pw) = body.new_password {
+        if new_pw.trim().is_empty() {
+            return json_error(StatusCode::BAD_REQUEST, "New password cannot be empty");
+        }
+        let current_plain = match auth.decrypt_password(&existing.password_enc) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let supplied = body.current_password.as_deref().unwrap_or("");
+        if !constant_time_eq(supplied.as_bytes(), current_plain.as_bytes()) {
+            return json_error(StatusCode::BAD_REQUEST, "Current password is incorrect");
+        }
+        match auth.encrypt_password(new_pw) {
+            Ok(enc) => Some(enc),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    } else {
+        None
+    };
+
+    let next_email = body.email.as_deref().map(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t) }
+    });
+
     match auth
         .db
-        .create_user(&body.username, &enc, body.email.as_deref(), true)
+        .update_user(&authed.id, next_pw.as_deref(), next_email, None)
     {
-        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "User not found"),
         Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn get_admin_settings_handler(State(auth): State<AuthService>) -> Response {
+    match auth.db.get_setting_bool(SETTING_ALLOW_PUBLIC_SIGNUP, false) {
+        Ok(allow_public_signup) => {
+            Json(json!({ "allowPublicSignup": allow_public_signup })).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn update_admin_settings_handler(
+    State(auth): State<AuthService>,
+    Json(body): Json<AdminSettingsBody>,
+) -> Response {
+    if let Err(e) = auth
+        .db
+        .set_setting_bool(SETTING_ALLOW_PUBLIC_SIGNUP, body.allow_public_signup)
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(json!({ "allowPublicSignup": body.allow_public_signup })).into_response()
+}
+
+pub async fn list_invites_handler(State(auth): State<AuthService>) -> Response {
+    match auth.db.list_invite_codes() {
+        Ok(invites) => Json(json!({ "invites": invites })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn create_invite_handler(
+    State(auth): State<AuthService>,
+    axum::Extension(authed): axum::Extension<AuthenticatedUser>,
+    Json(body): Json<CreateInviteBody>,
+) -> Response {
+    const MAX_INVITE_EXPIRES_HOURS: i64 = 87_600;
+    let expires_at = match body.expires_in_hours {
+        Some(hours) if (1..=MAX_INVITE_EXPIRES_HOURS).contains(&hours) => {
+            let Some(dur) = chrono::Duration::try_hours(hours) else {
+                return json_error(StatusCode::BAD_REQUEST, "expiresInHours is out of range");
+            };
+            let Some(dt) = chrono::Utc::now().checked_add_signed(dur) else {
+                return json_error(StatusCode::BAD_REQUEST, "expiresInHours is out of range");
+            };
+            Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        }
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "expiresInHours must be between 1 and 87600",
+            )
+        }
+        None => None,
+    };
+
+    match auth.db.create_invite_code(
+        &authed.id,
+        body.label.as_deref(),
+        body.max_uses,
+        expires_at.as_deref(),
+        body.code.as_deref(),
+    ) {
+        Ok(invite) => (StatusCode::CREATED, Json(json!({ "invite": invite }))).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn delete_invite_handler(
+    State(auth): State<AuthService>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match auth.db.delete_invite_code(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "Invite code not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -531,6 +779,14 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_multibyte_base_urls_without_panic() {
+        assert_eq!(normalize_base("http://a/éé"), "http://a/éé");
+        assert_eq!(normalize_base("http://a/ééé"), "http://a/ééé");
+        assert_eq!(normalize_base("http://a/éé/rest"), "http://a/éé");
+        assert_eq!(normalize_base("http://a/éé/REST/"), "http://a/éé");
+    }
+
+    #[test]
     fn aes_gcm_encrypt_decrypt_roundtrip() {
         let key = [0x42u8; 32];
         let enc = encrypt_secret(&key, "s3cr3t-p@ss!").unwrap();
@@ -579,6 +835,166 @@ mod tests {
             .unwrap();
         assert_eq!(ok2.id, ok.id);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_invite_handler_bounds_expires_in_hours_and_uses_z_format() {
+        let tmp = std::env::temp_dir().join(format!("nd-invite-test-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let auth = AuthService::new(db, [0x7au8; 32], None);
+        auth.bootstrap_admin_if_empty(Some("admin"), Some("hunter2"))
+            .unwrap();
+        let admin_rec = auth.db.find_user_by_username("admin").unwrap().unwrap();
+        let authed = AuthenticatedUser {
+            id: admin_rec.id,
+            username: admin_rec.username,
+            email: admin_rec.email,
+            is_admin: true,
+        };
+
+        let res_max = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed.clone()),
+            Json(CreateInviteBody {
+                label: Some("overflow".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(i64::MAX),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_max.status(), StatusCode::BAD_REQUEST);
+
+        let res_over = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed.clone()),
+            Json(CreateInviteBody {
+                label: Some("too-long".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(100_000),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_over.status(), StatusCode::BAD_REQUEST);
+
+        let res_zero = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed.clone()),
+            Json(CreateInviteBody {
+                label: Some("zero".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(0),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_zero.status(), StatusCode::BAD_REQUEST);
+
+        let res_ok = create_invite_handler(
+            State(auth.clone()),
+            axum::Extension(authed),
+            Json(CreateInviteBody {
+                label: Some("valid".to_string()),
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+                code: None,
+            }),
+        )
+        .await;
+        assert_eq!(res_ok.status(), StatusCode::CREATED);
+
+        let invites = auth.db.list_invite_codes().unwrap();
+        assert_eq!(invites.len(), 1);
+        let expires_at = invites[0].expires_at.as_deref().unwrap();
+        assert!(
+            expires_at.ends_with('Z'),
+            "expected Z suffix in expires_at, got {expires_at}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn remote_cache_is_bounded_to_512_entries() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let mock_app = axum::Router::new().route(
+            "/rest/ping.view",
+            get(|| async { Json(json!({ "subsonic-response": { "status": "ok" } })) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("nd-remote-cache-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let mock_url = format!("http://{addr}");
+        let auth = AuthService::new(db, [0x7au8; 32], Some(mock_url));
+
+        for i in 0..520 {
+            let ok = auth
+                .verify_remote_fallback(None, &format!("user-{i}"), "tok", "salt")
+                .await
+                .unwrap();
+            assert!(ok);
+        }
+
+        let len = auth.remote_cache.read().await.len();
+        assert!(
+            len <= 512,
+            "expected remote_cache to be bounded <= 512 entries, got {len}"
+        );
+
+        // Verify expired entries are pruned first and earliest-expiring entry is evicted when full
+        {
+            let mut cache = auth.remote_cache.write().await;
+            cache.clear();
+            let now = Instant::now();
+            cache.insert(
+                "expired".to_string(),
+                RemoteCacheEntry {
+                    ok: true,
+                    expires_at: now - Duration::from_secs(1),
+                },
+            );
+            for i in 0..511 {
+                cache.insert(
+                    format!("live-{i}"),
+                    RemoteCacheEntry {
+                        ok: true,
+                        expires_at: now + Duration::from_secs(100 + i as u64),
+                    },
+                );
+            }
+            // Now len is 512 (1 expired + 511 live). Calling verify_remote_fallback prunes "expired" -> 511 < 512, keeps all live-*!
+        }
+        assert!(auth
+            .verify_remote_fallback(None, "fresh-user", "tok", "salt")
+            .await
+            .unwrap());
+        {
+            let cache = auth.remote_cache.read().await;
+            assert_eq!(cache.len(), 512);
+            assert!(!cache.contains_key("expired"));
+            assert!(cache.contains_key("live-0"));
+        }
+
+        // Next insert with all 512 live evicts live-0 (earliest expiring)
+        assert!(auth
+            .verify_remote_fallback(None, "evictor-user", "tok", "salt")
+            .await
+            .unwrap());
+        {
+            let cache = auth.remote_cache.read().await;
+            assert_eq!(cache.len(), 512);
+            assert!(!cache.contains_key("live-0"));
+            assert!(cache.contains_key("live-1"));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

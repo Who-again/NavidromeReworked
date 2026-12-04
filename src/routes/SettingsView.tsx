@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearch } from '@tanstack/react-router';
 import { RotateCcw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
-import { filterSettingsSections, SETTINGS_SECTIONS } from '@/lib/settings/registry';
+import { getVisibleSettingsSections } from '@/lib/modules/registry';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useSettingsStore } from '@/stores/settingsStore';
 import {
   AlertDialog,
@@ -19,12 +21,27 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 
 export function SettingsView() {
+  const routeSearch = useSearch({ strict: false }) as { section?: string };
+  const navigate = useNavigate();
+  const { ctx } = useModuleContext();
   const [search, setSearch] = useState('');
-  const [activeId, setActiveId] = useState<string>(SETTINGS_SECTIONS[0].id);
+  const [activeId, setActiveId] = useState<string>(routeSearch.section ?? 'appearance');
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const resetAllSettings = useSettingsStore((s) => s.resetAllSettings);
 
-  const filteredSections = useMemo(() => filterSettingsSections(search), [search]);
+  useEffect(() => {
+    setActiveId(routeSearch.section ?? 'appearance');
+  }, [routeSearch.section]);
+
+  const selectSection = (id: string) => {
+    setActiveId(id);
+    void navigate({ to: '/settings', search: { section: id }, replace: true });
+  };
+
+  const filteredSections = useMemo(
+    () => getVisibleSettingsSections(ctx, search),
+    [ctx, search],
+  );
 
   const activeSection =
     filteredSections.find((s) => s.id === activeId) ?? filteredSections[0] ?? null;
@@ -117,7 +134,7 @@ export function SettingsView() {
                   key={section.id}
                   type="button"
                   data-testid={`settings-tab-${section.id}`}
-                  onClick={() => setActiveId(section.id)}
+                  onClick={() => selectSection(section.id)}
                   className={cn(
                     'relative flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer',
                     isActive

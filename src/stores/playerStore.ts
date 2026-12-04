@@ -1,11 +1,16 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { InternetRadioStation, SubsonicSong } from '@/lib/subsonic/types';
-import { playerEngine, type StreamQualityId } from '@/lib/audio/playerEngine';
+import { playerEngine, STREAM_QUALITY_PRESETS, type StreamQualityId } from '@/lib/audio/playerEngine';
 import type { ReplayGainMode } from '@/lib/audio/replayGain';
+import { registerSessionResetListener } from '@/stores/authStore';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 export type RightPanelTab = 'queue' | 'lyrics' | 'details' | null;
+
+const VALID_REPEAT_MODES = new Set<RepeatMode>(['off', 'all', 'one']);
+const VALID_REPLAY_GAIN_MODES = new Set<ReplayGainMode>(['off', 'track', 'album']);
+const VALID_RIGHT_PANEL_TABS = new Set<Exclude<RightPanelTab, null>>(['queue', 'lyrics', 'details']);
 
 interface PlayerState {
   queue: SubsonicSong[];
@@ -31,6 +36,7 @@ interface PlayerState {
 
   playTracks: (tracks: SubsonicSong[], startIndex?: number) => void;
   playTrack: (track: SubsonicSong) => void;
+  jumpToQueueIndex: (index: number) => void;
   playNext: (tracks: SubsonicSong | SubsonicSong[]) => void;
   addToQueue: (tracks: SubsonicSong | SubsonicSong[]) => void;
   removeFromQueue: (index: number) => void;
@@ -65,6 +71,46 @@ function shuffleArray<T>(items: T[]): T[] {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+function removeOccurrenceFromOriginal(
+  originalQueue: SubsonicSong[],
+  queue: SubsonicSong[],
+  removeIndex: number,
+  currentIndex: number,
+  currentTrack: SubsonicSong | null,
+): SubsonicSong[] {
+  const removed = queue[removeIndex];
+  if (!removed) return originalQueue;
+
+  const matchingIndices: number[] = [];
+  for (let i = 0; i < originalQueue.length; i++) {
+    if (originalQueue[i].id === removed.id) {
+      matchingIndices.push(i);
+    }
+  }
+  if (matchingIndices.length === 0) return originalQueue;
+
+  let targetOrigIdx = matchingIndices[0];
+  if (matchingIndices.length > 1) {
+    let occurrence = 0;
+    for (let i = 0; i < removeIndex; i++) {
+      if (queue[i].id === removed.id) occurrence++;
+    }
+    if (occurrence < matchingIndices.length) {
+      targetOrigIdx = matchingIndices[occurrence];
+    }
+    if (
+      removeIndex !== currentIndex &&
+      currentTrack &&
+      originalQueue[targetOrigIdx] === currentTrack
+    ) {
+      const alt = matchingIndices.find((idx) => originalQueue[idx] !== currentTrack);
+      if (alt !== undefined) targetOrigIdx = alt;
+    }
+  }
+
+  return originalQueue.filter((_, i) => i !== targetOrigIdx);
 }
 
 export const usePlayerStore = create<PlayerState>()(
@@ -121,17 +167,46 @@ export const usePlayerStore = create<PlayerState>()(
         get().playTracks([track], 0);
       },
 
+      jumpToQueueIndex: (index) => {
+        const { queue } = get();
+        if (index < 0 || index >= queue.length) return;
+        const track = queue[index];
+        set((state) => ({
+          currentIndex: index,
+          currentTrack: track,
+          radioStation: null,
+          currentTime: 0,
+          duration: track.duration ?? 0,
+          playerPeekNonce: state.playerPeekNonce + 1,
+        }));
+        playerEngine.playSong(track, true);
+      },
+
       playNext: (tracks) => {
         const items = Array.isArray(tracks) ? tracks : [tracks];
         if (items.length === 0) return;
-        const { queue, currentIndex } = get();
+        const { queue, originalQueue, currentIndex, shuffle } = get();
         if (queue.length === 0 || currentIndex < 0) {
           get().playTracks(items, 0);
           return;
         }
         const updated = queue.slice();
         updated.splice(currentIndex + 1, 0, ...items);
-        set({ queue: updated, originalQueue: updated });
+
+        let nextOriginal: SubsonicSong[];
+        if (!shuffle) {
+          nextOriginal = updated;
+        } else {
+          const current = queue[currentIndex];
+          nextOriginal = originalQueue.slice();
+          const origIdx = current ? nextOriginal.findIndex((t) => t.id === current.id) : -1;
+          if (origIdx >= 0) {
+            nextOriginal.splice(origIdx + 1, 0, ...items);
+          } else {
+            nextOriginal.push(...items);
+          }
+        }
+        set({ queue: updated, originalQueue: nextOriginal });
       },
 
       addToQueue: (tracks) => {
@@ -146,25 +221,55 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       removeFromQueue: (index) => {
-        const { queue, currentIndex } = get();
+        const { queue, originalQueue, currentIndex, currentTrack, isPlaying, shuffle } = get();
         if (index < 0 || index >= queue.length) return;
         const updated = queue.filter((_, i) => i !== index);
         if (updated.length === 0) {
-          playerEngine.pause();
-          set({ queue: [], originalQueue: [], currentIndex: -1, currentTrack: null, isPlaying: false });
+          get().clearQueue();
           return;
         }
-        let nextIndex = currentIndex;
-        if (index < currentIndex) nextIndex = currentIndex - 1;
-        else if (index === currentIndex) {
-          nextIndex = Math.min(currentIndex, updated.length - 1);
-          playerEngine.playSong(updated[nextIndex], true);
+
+        const nextOriginal = shuffle
+          ? removeOccurrenceFromOriginal(originalQueue, queue, index, currentIndex, currentTrack)
+          : updated;
+
+        if (currentIndex < 0) {
+          set({
+            queue: updated,
+            originalQueue: nextOriginal,
+            currentIndex: -1,
+            currentTrack: null,
+          });
+          return;
         }
-        set({ queue: updated, currentIndex: nextIndex, currentTrack: updated[nextIndex] });
+
+        if (index === currentIndex) {
+          const nextIndex = Math.min(currentIndex, updated.length - 1);
+          const nextTrack = updated[nextIndex];
+          set({
+            queue: updated,
+            originalQueue: nextOriginal,
+            currentIndex: nextIndex,
+            currentTrack: nextTrack,
+            radioStation: null,
+            currentTime: 0,
+            duration: nextTrack.duration ?? 0,
+          });
+          playerEngine.playSong(nextTrack, isPlaying);
+          return;
+        }
+
+        const nextIndex = index < currentIndex ? currentIndex - 1 : currentIndex;
+        set({
+          queue: updated,
+          originalQueue: nextOriginal,
+          currentIndex: nextIndex,
+          currentTrack: updated[nextIndex] ?? null,
+        });
       },
 
       moveQueueItem: (from, to) => {
-        const { queue, currentIndex } = get();
+        const { queue, originalQueue, currentIndex, shuffle } = get();
         if (from === to || from < 0 || to < 0 || from >= queue.length || to >= queue.length) return;
         const updated = queue.slice();
         const [moved] = updated.splice(from, 1);
@@ -175,11 +280,15 @@ export const usePlayerStore = create<PlayerState>()(
         else if (from < currentIndex && to >= currentIndex) nextIndex = currentIndex - 1;
         else if (from > currentIndex && to <= currentIndex) nextIndex = currentIndex + 1;
 
-        set({ queue: updated, currentIndex: nextIndex });
+        set({
+          queue: updated,
+          originalQueue: shuffle ? originalQueue : updated,
+          currentIndex: nextIndex,
+        });
       },
 
       clearQueue: () => {
-        playerEngine.pause();
+        playerEngine.stop();
         set({
           queue: [],
           originalQueue: [],
@@ -259,7 +368,7 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       setVolume: (volume) => {
-        const clamped = Math.max(0, Math.min(1, volume));
+        const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.85;
         set({ volume: clamped, muted: clamped === 0 });
         playerEngine.setVolume(clamped, clamped === 0);
       },
@@ -271,19 +380,23 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       toggleShuffle: () => {
-        const { shuffle, queue, originalQueue, currentTrack } = get();
+        const { shuffle, queue, originalQueue, currentIndex, currentTrack } = get();
         const nextShuffle = !shuffle;
         if (queue.length <= 1) {
           set({ shuffle: nextShuffle });
           return;
         }
         if (nextShuffle) {
-          const rest = currentTrack ? queue.filter((t) => t.id !== currentTrack.id) : queue;
-          const shuffled = currentTrack ? [currentTrack, ...shuffleArray(rest)] : shuffleArray(rest);
-          set({ shuffle: true, queue: shuffled, currentIndex: 0 });
+          if (currentIndex >= 0 && currentTrack && currentIndex < queue.length) {
+            const playing = queue[currentIndex];
+            const rest = queue.filter((_, idx) => idx !== currentIndex);
+            set({ shuffle: true, queue: [playing, ...shuffleArray(rest)], currentIndex: 0 });
+          } else {
+            set({ shuffle: true, queue: shuffleArray(queue), currentIndex: -1 });
+          }
         } else {
           const restored = originalQueue.length > 0 ? originalQueue : queue;
-          const idx = currentTrack ? Math.max(0, restored.findIndex((t) => t.id === currentTrack.id)) : 0;
+          const idx = currentTrack ? restored.findIndex((t) => t.id === currentTrack.id) : -1;
           set({ shuffle: false, queue: restored, currentIndex: idx });
         }
       },
@@ -305,8 +418,9 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       setReplayGainPreAmp: (db) => {
-        set({ replayGainPreAmp: db });
-        playerEngine.setReplayGain(get().replayGainMode, db);
+        const clamped = Number.isFinite(db) ? Math.max(-15, Math.min(15, db)) : 0;
+        set({ replayGainPreAmp: clamped });
+        playerEngine.setReplayGain(get().replayGainMode, clamped);
       },
 
       resetPlaybackSettings: () => {
@@ -358,6 +472,72 @@ export const usePlayerStore = create<PlayerState>()(
         rightPanelTab: state.rightPanelTab,
         playerPinned: state.playerPinned,
       }),
+      merge: (persistedState, currentState) => {
+        const raw = (persistedState && typeof persistedState === 'object'
+          ? persistedState
+          : {}) as Partial<PlayerState>;
+
+        const volume =
+          raw.volume === undefined
+            ? currentState.volume
+            : typeof raw.volume === 'number' && Number.isFinite(raw.volume)
+              ? Math.max(0, Math.min(1, raw.volume))
+              : 0.85;
+
+        const replayGainPreAmp =
+          raw.replayGainPreAmp === undefined
+            ? currentState.replayGainPreAmp
+            : typeof raw.replayGainPreAmp === 'number' && Number.isFinite(raw.replayGainPreAmp)
+              ? Math.max(-15, Math.min(15, raw.replayGainPreAmp))
+              : 0;
+
+        const repeat =
+          raw.repeat === undefined
+            ? currentState.repeat
+            : typeof raw.repeat === 'string' && VALID_REPEAT_MODES.has(raw.repeat as RepeatMode)
+              ? (raw.repeat as RepeatMode)
+              : 'off';
+
+        const streamQuality =
+          raw.streamQuality === undefined
+            ? currentState.streamQuality
+            : typeof raw.streamQuality === 'string' &&
+                STREAM_QUALITY_PRESETS.some((q) => q.id === raw.streamQuality)
+              ? (raw.streamQuality as StreamQualityId)
+              : 'raw';
+
+        const replayGainMode =
+          raw.replayGainMode === undefined
+            ? currentState.replayGainMode
+            : typeof raw.replayGainMode === 'string' &&
+                VALID_REPLAY_GAIN_MODES.has(raw.replayGainMode as ReplayGainMode)
+              ? (raw.replayGainMode as ReplayGainMode)
+              : 'track';
+
+        const muted = typeof raw.muted === 'boolean' ? raw.muted : currentState.muted;
+        const playerPinned =
+          typeof raw.playerPinned === 'boolean' ? raw.playerPinned : currentState.playerPinned;
+        const rightPanelTab =
+          raw.rightPanelTab === undefined
+            ? currentState.rightPanelTab
+            : raw.rightPanelTab === null ||
+                (typeof raw.rightPanelTab === 'string' &&
+                  VALID_RIGHT_PANEL_TABS.has(raw.rightPanelTab as Exclude<RightPanelTab, null>))
+              ? (raw.rightPanelTab as RightPanelTab)
+              : 'queue';
+
+        return {
+          ...currentState,
+          volume,
+          muted,
+          repeat,
+          streamQuality,
+          replayGainMode,
+          replayGainPreAmp,
+          rightPanelTab,
+          playerPinned,
+        };
+      },
     },
   ),
 );
@@ -374,6 +554,7 @@ playerEngine.bindCallbacks({
   },
   onEnded: () => {
     const state = usePlayerStore.getState();
+    if (state.radioStation) return;
     if (state.repeat === 'one' && state.currentTrack) {
       playerEngine.playSong(state.currentTrack, true);
     } else {
@@ -383,8 +564,8 @@ playerEngine.bindCallbacks({
   onNextTrack: () => usePlayerStore.getState().next(),
   onPrevTrack: () => usePlayerStore.getState().previous(),
   getNextTrack: () => {
-    const { queue, currentIndex, repeat } = usePlayerStore.getState();
-    if (queue.length === 0) return null;
+    const { queue, currentIndex, repeat, radioStation } = usePlayerStore.getState();
+    if (radioStation || queue.length === 0 || repeat === 'one') return null;
     if (currentIndex + 1 < queue.length) return queue[currentIndex + 1];
     if (repeat === 'all') return queue[0];
     return null;
@@ -395,3 +576,7 @@ const initial = usePlayerStore.getState();
 playerEngine.setVolume(initial.volume, initial.muted);
 playerEngine.setReplayGain(initial.replayGainMode, initial.replayGainPreAmp);
 playerEngine.setStreamQuality(initial.streamQuality);
+
+registerSessionResetListener(() => {
+  usePlayerStore.getState().clearQueue();
+});

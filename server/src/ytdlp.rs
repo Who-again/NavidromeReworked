@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::db::now_iso;
@@ -75,6 +76,8 @@ pub enum JobStatus {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadJob {
     pub id: String,
+    #[serde(skip)]
+    pub owner_id: String,
     pub url: String,
     pub artist: String,
     pub album: String,
@@ -149,12 +152,97 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0 // 0.0.0.0/8 (this network / unspecified)
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let seg = ip.segments();
+    if seg[0..6] == [0, 0, 0, 0, 0, 0] {
+        // Unspecified (::), loopback (::1), and deprecated IPv4-compatible (::a.b.c.d)
+        let v4 = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        return ip.is_loopback() || ip.is_unspecified() || is_forbidden_ipv4(v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+}
+
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
 pub fn assert_safe_remote_url(raw_url: &str) -> Result<String, String> {
     let parsed = Url::parse(raw_url.trim()).map_err(|_| "Invalid URL".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http:// and https:// URLs are allowed".to_string());
     }
+    match parsed.host() {
+        None => return Err("URL must include a valid host".to_string()),
+        Some(Host::Ipv4(ip)) => {
+            if is_forbidden_ipv4(ip) {
+                return Err("Access to private or loopback IP addresses is not allowed".to_string());
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            if is_forbidden_ipv6(ip) {
+                return Err("Access to private or loopback IPv6 addresses is not allowed".to_string());
+            }
+        }
+        Some(Host::Domain(domain)) => {
+            let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty()
+                || clean == "localhost"
+                || clean.ends_with(".localhost")
+                || clean.ends_with(".local")
+                || clean.ends_with(".internal")
+            {
+                return Err("Access to local or internal hosts is not allowed".to_string());
+            }
+        }
+    }
     Ok(parsed.to_string())
+}
+
+pub async fn validate_safe_remote_url(raw_url: &str) -> Result<String, String> {
+    let safe = assert_safe_remote_url(raw_url)?;
+    let parsed = Url::parse(&safe).map_err(|_| "Invalid URL".to_string())?;
+    if let Some(Host::Domain(domain)) = parsed.host() {
+        let clean = domain.trim_end_matches('.');
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = tokio::net::lookup_host((clean, port)).await {
+            for addr in addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err("URL resolves to a restricted network address".to_string());
+                }
+            }
+        }
+    }
+    Ok(safe)
 }
 
 fn build_hidden_command(bin: &str) -> Command {
@@ -331,7 +419,7 @@ pub async fn inspect_url(
     raw_url: &str,
     mode: InspectMode,
 ) -> Result<InspectResult, String> {
-    let safe_url = assert_safe_remote_url(raw_url)?;
+    let safe_url = validate_safe_remote_url(raw_url).await?;
     let info = classify_youtube_url(&safe_url);
     let effective_mode = match mode {
         InspectMode::Single => "single",
@@ -410,14 +498,35 @@ pub async fn inspect_url(
     })
 }
 
+fn is_ytdlp_lang_sidecar(name: &str, stem: &str) -> bool {
+    let prefix = format!("{stem}.");
+    let Some(rest) = name
+        .get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(&prefix))
+        .and_then(|_| name.get(prefix.len()..))
+    else {
+        return false;
+    };
+    let Some(lang_tag) = rest.len().checked_sub(4).and_then(|end| {
+        rest.get(..end)
+            .filter(|_| rest.get(end..).is_some_and(|s| s.eq_ignore_ascii_case(".lrc")))
+    }) else {
+        return false;
+    };
+    !lang_tag.is_empty()
+        && lang_tag.len() <= 16
+        && lang_tag.as_bytes()[0].is_ascii_alphabetic()
+        && lang_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Normalizes yt-dlp language-tagged `.lrc` sidecars (e.g. `Track.en-orig.lrc`, `Track.en.lrc`)
 /// into a single `Track.lrc` file matching Navidrome's sidecar convention.
 pub async fn normalize_synced_lyrics_file(audio_file_path: &Path) -> Option<PathBuf> {
     let dir = audio_file_path.parent()?;
     let stem = audio_file_path.file_stem()?.to_string_lossy().into_owned();
     let exact_name = format!("{stem}.lrc");
-    let exact_lower = exact_name.to_ascii_lowercase();
-    let prefix_lower = format!("{stem}.").to_ascii_lowercase();
 
     let mut entries = tokio::fs::read_dir(dir).await.ok()?;
     let mut candidates = Vec::new();
@@ -425,10 +534,9 @@ pub async fn normalize_synced_lyrics_file(audio_file_path: &Path) -> Option<Path
 
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
-        if lower == exact_lower {
+        if name.eq_ignore_ascii_case(&exact_name) {
             has_exact = true;
-        } else if lower.starts_with(&prefix_lower) && lower.ends_with(".lrc") {
+        } else if is_ytdlp_lang_sidecar(&name, &stem) {
             candidates.push(name);
         }
     }
@@ -465,6 +573,93 @@ pub async fn normalize_synced_lyrics_file(audio_file_path: &Path) -> Option<Path
     }
 
     Some(target_path)
+}
+
+pub const MAX_FINISHED_JOBS: usize = 100;
+
+pub fn escape_ytdlp_template_literal(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+fn is_finished_status(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+    )
+}
+
+fn evict_excess_finished_jobs(map: &mut HashMap<String, DownloadJob>, max_finished: usize) {
+    let mut finished: Vec<(u64, u64, String)> = map
+        .iter()
+        .filter(|(_, job)| is_finished_status(job.status))
+        .map(|(id, job)| (job.updated_at, job.created_at, id.clone()))
+        .collect();
+    if finished.len() <= max_finished {
+        return;
+    }
+    finished.sort_unstable();
+    let excess = finished.len() - max_finished;
+    for (_, _, id) in finished.into_iter().take(excess) {
+        map.remove(&id);
+    }
+}
+
+async fn finalize_staged_download(
+    staged_audio_path: &Path,
+    target_dir: &Path,
+    write_synced_lyrics: bool,
+) -> Result<PathBuf, String> {
+    let staged_lrc = if write_synced_lyrics {
+        normalize_synced_lyrics_file(staged_audio_path).await
+    } else {
+        None
+    };
+
+    let file_name = staged_audio_path
+        .file_name()
+        .ok_or_else(|| "Downloaded file path has no filename".to_string())?;
+    let stem = staged_audio_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Track".to_string());
+    let ext = staged_audio_path
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned());
+
+    let mut dest_audio = target_dir.join(file_name);
+    if tokio::fs::try_exists(&dest_audio).await.unwrap_or(false) {
+        let mut chosen = None;
+        for n in 1..=10_000u32 {
+            let candidate_name = match ext.as_deref() {
+                Some(e) => format!("{stem} ({n}).{e}"),
+                None => format!("{stem} ({n})"),
+            };
+            let candidate = target_dir.join(candidate_name);
+            if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        dest_audio = chosen.unwrap_or_else(|| {
+            let suffix = Uuid::new_v4();
+            let fallback_name = match ext.as_deref() {
+                Some(e) => format!("{stem} ({suffix}).{e}"),
+                None => format!("{stem} ({suffix})"),
+            };
+            target_dir.join(fallback_name)
+        });
+    }
+
+    tokio::fs::rename(staged_audio_path, &dest_audio)
+        .await
+        .map_err(|e| format!("Failed to move downloaded track into library: {e}"))?;
+
+    if let Some(lrc_src) = staged_lrc {
+        let dest_lrc = dest_audio.with_extension("lrc");
+        let _ = tokio::fs::rename(&lrc_src, &dest_lrc).await;
+    }
+
+    Ok(dest_audio)
 }
 
 #[derive(Debug, Deserialize)]
@@ -543,6 +738,17 @@ impl YtdlpJobManager {
         list
     }
 
+    pub async fn list_jobs_for_user(&self, user_id: &str, is_admin: bool) -> Vec<DownloadJob> {
+        let map = self.jobs.read().await;
+        let mut list: Vec<DownloadJob> = map
+            .values()
+            .filter(|j| is_admin || j.owner_id == user_id)
+            .cloned()
+            .collect();
+        list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        list
+    }
+
     fn emit_job(&self, job: &DownloadJob) {
         let _ = self.events_tx.send(JobEvent::Job(Box::new(job.clone())));
     }
@@ -552,8 +758,12 @@ impl YtdlpJobManager {
         let _ = self.events_tx.send(JobEvent::Snapshot(list));
     }
 
-    pub async fn enqueue(&self, input: EnqueueDownloadInput) -> Result<DownloadJob, String> {
-        let safe_url = assert_safe_remote_url(&input.url)?;
+    pub async fn enqueue(
+        &self,
+        input: EnqueueDownloadInput,
+        owner_id: String,
+    ) -> Result<DownloadJob, String> {
+        let safe_url = validate_safe_remote_url(&input.url).await?;
         let now = now_ms();
         let artist = input.artist.trim();
         let album = input.album.trim();
@@ -561,6 +771,7 @@ impl YtdlpJobManager {
 
         let job = DownloadJob {
             id: Uuid::new_v4().to_string(),
+            owner_id,
             url: safe_url,
             artist: if artist.is_empty() { "Unknown Artist" } else { artist }.to_string(),
             album: if album.is_empty() { "Singles" } else { album }.to_string(),
@@ -585,6 +796,7 @@ impl YtdlpJobManager {
 
         {
             let mut map = self.jobs.write().await;
+            evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
             map.insert(job.id.clone(), job.clone());
         }
         self.emit_job(&job);
@@ -598,11 +810,7 @@ impl YtdlpJobManager {
         Ok(job)
     }
 
-    pub async fn cancel(&self, job_id: &str) -> bool {
-        if let Some(tx) = self.cancel_senders.lock().await.remove(job_id) {
-            let _ = tx.send(());
-        }
-
+    pub async fn cancel_for_user(&self, job_id: &str, user_id: &str, is_admin: bool) -> bool {
         let mut deleted_finished = false;
         let mut updated_active: Option<DownloadJob> = None;
 
@@ -611,18 +819,26 @@ impl YtdlpJobManager {
             let Some(job) = map.get_mut(job_id) else {
                 return false;
             };
+            if !is_admin && job.owner_id != user_id {
+                return false;
+            }
             match job.status {
                 JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing => {
                     job.status = JobStatus::Cancelled;
                     job.stage = "Cancelled".to_string();
                     job.updated_at = now_ms();
                     updated_active = Some(job.clone());
+                    evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
                 }
                 JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled => {
                     map.remove(job_id);
                     deleted_finished = true;
                 }
             }
+        }
+
+        if let Some(tx) = self.cancel_senders.lock().await.remove(job_id) {
+            let _ = tx.send(());
         }
 
         if let Some(job) = updated_active {
@@ -633,7 +849,7 @@ impl YtdlpJobManager {
         true
     }
 
-    pub async fn clear_finished(&self) -> usize {
+    pub async fn clear_finished_for_user(&self, user_id: &str, is_admin: bool) -> usize {
         let mut cleared = 0usize;
         {
             let mut map = self.jobs.write().await;
@@ -642,7 +858,8 @@ impl YtdlpJobManager {
                     job.status,
                     JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
                 );
-                if is_finished {
+                let visible_owner = is_admin || job.owner_id == user_id;
+                if is_finished && visible_owner {
                     cleared += 1;
                     false
                 } else {
@@ -665,7 +882,7 @@ impl YtdlpJobManager {
             .unwrap_or(true)
     }
 
-    async fn update_job<F>(&self, job_id: &str, f: F)
+    pub async fn update_job<F>(&self, job_id: &str, f: F)
     where
         F: FnOnce(&mut DownloadJob),
     {
@@ -674,7 +891,11 @@ impl YtdlpJobManager {
             if let Some(job) = map.get_mut(job_id) {
                 f(job);
                 job.updated_at = now_ms();
-                Some(job.clone())
+                let cloned = job.clone();
+                if is_finished_status(cloned.status) {
+                    evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
+                }
+                Some(cloned)
             } else {
                 None
             }
@@ -682,6 +903,130 @@ impl YtdlpJobManager {
         if let Some(job) = maybe_updated {
             self.emit_job(&job);
         }
+    }
+
+    pub(crate) async fn update_job_if_active<F>(&self, job_id: &str, f: F) -> bool
+    where
+        F: FnOnce(&mut DownloadJob),
+    {
+        let maybe_updated = {
+            let mut map = self.jobs.write().await;
+            if let Some(job) = map.get_mut(job_id) {
+                if is_finished_status(job.status) {
+                    return false;
+                }
+                f(job);
+                job.updated_at = now_ms();
+                let cloned = job.clone();
+                if is_finished_status(cloned.status) {
+                    evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
+                }
+                Some(cloned)
+            } else {
+                None
+            }
+        };
+        if let Some(job) = maybe_updated {
+            self.emit_job(&job);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn apply_stdout_line(
+        &self,
+        job_id: &str,
+        trimmed: &str,
+        found_path: &mut Option<String>,
+    ) {
+        if let Some(rest) = trimmed.strip_prefix("PROGRESS|") {
+            let mut parts = rest.split('|');
+            let pct_raw = parts.next().unwrap_or("0");
+            let speed_raw = parts.next();
+            let eta_raw = parts.next();
+            let pct = pct_raw
+                .replace('%', "")
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 99.0));
+
+            let speed = speed_raw
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "NA")
+                .map(str::to_string);
+            let eta = eta_raw
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "NA")
+                .map(str::to_string);
+
+            self.update_job_if_active(job_id, |j| {
+                if j.status == JobStatus::Cancelled {
+                    return;
+                }
+                if let Some(p) = pct {
+                    j.percent = p;
+                }
+                j.speed = speed;
+                j.eta = eta;
+                j.stage = "Downloading audio".to_string();
+            })
+            .await;
+        } else if let Some(rest) = trimmed.strip_prefix("FINAL_PATH|") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                *found_path = Some(p.to_string());
+            }
+        } else if trimmed.contains("[ExtractAudio]") || trimmed.contains("[ffmpeg]") {
+            self.update_job_if_active(job_id, |j| {
+                if j.status == JobStatus::Cancelled {
+                    return;
+                }
+                j.status = JobStatus::Processing;
+                j.stage = "Converting audio".to_string();
+                j.percent = 95.0;
+            })
+            .await;
+        } else if trimmed.contains("[EmbedThumbnail]") {
+            self.update_job_if_active(job_id, |j| {
+                if j.status == JobStatus::Cancelled {
+                    return;
+                }
+                j.status = JobStatus::Processing;
+                j.stage = "Embedding cover art".to_string();
+                j.percent = 97.0;
+            })
+            .await;
+        } else if trimmed.contains("[Metadata]") {
+            self.update_job_if_active(job_id, |j| {
+                if j.status == JobStatus::Cancelled {
+                    return;
+                }
+                j.status = JobStatus::Processing;
+                j.stage = "Writing metadata".to_string();
+                j.percent = 98.0;
+            })
+            .await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn evict_finished_if_needed(&self) {
+        let mut map = self.jobs.write().await;
+        evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_job(&self, job: DownloadJob) {
+        self.jobs.write().await.insert(job.id.clone(), job.clone());
+        self.emit_job(&job);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_test_job(&self, job: &DownloadJob) {
+        self.emit_job(job);
     }
 
     async fn run_job_task(self, job_id: String) {
@@ -697,6 +1042,16 @@ impl YtdlpJobManager {
             return;
         };
 
+        if let Err(e) = validate_safe_remote_url(&job_snapshot.url).await {
+            self.update_job_if_active(&job_id, |j| {
+                j.status = JobStatus::Failed;
+                j.stage = "Failed".to_string();
+                j.error = Some(e);
+            })
+            .await;
+            return;
+        }
+
         let target_dir = match resolve_output_directory(
             &self.music_library_path,
             job_snapshot.options.organize_by_artist_album,
@@ -706,7 +1061,7 @@ impl YtdlpJobManager {
         ) {
             Ok(dir) => dir,
             Err(e) => {
-                self.update_job(&job_id, |j| {
+                self.update_job_if_active(&job_id, |j| {
                     j.status = JobStatus::Failed;
                     j.stage = "Failed".to_string();
                     j.error = Some(e);
@@ -717,7 +1072,7 @@ impl YtdlpJobManager {
         };
 
         if let Err(e) = tokio::fs::create_dir_all(&target_dir).await {
-            self.update_job(&job_id, |j| {
+            self.update_job_if_active(&job_id, |j| {
                 j.status = JobStatus::Failed;
                 j.stage = "Failed".to_string();
                 j.error = Some(format!("Unable to create output directory: {e}"));
@@ -726,9 +1081,22 @@ impl YtdlpJobManager {
             return;
         }
 
+        let staging_dir = target_dir.join(format!(".nr-tmp-{job_id}"));
+        if let Err(e) = tokio::fs::create_dir_all(&staging_dir).await {
+            self.update_job_if_active(&job_id, |j| {
+                j.status = JobStatus::Failed;
+                j.stage = "Failed".to_string();
+                j.error = Some(format!("Unable to create staging directory: {e}"));
+            })
+            .await;
+            return;
+        }
+
         let safe_title = sanitize_path_segment(&job_snapshot.title, "Track");
-        let output_template = target_dir
-            .join(format!("{safe_title}.%(ext)s"))
+        let escaped_staging = escape_ytdlp_template_literal(&staging_dir.to_string_lossy());
+        let escaped_title = escape_ytdlp_template_literal(&safe_title);
+        let output_template = PathBuf::from(&escaped_staging)
+            .join(format!("{escaped_title}.%(ext)s"))
             .to_string_lossy()
             .into_owned();
 
@@ -748,13 +1116,35 @@ impl YtdlpJobManager {
             Some(&metadata),
         );
 
-        self.update_job(&job_id, |j| {
-            j.status = JobStatus::Downloading;
-            j.stage = "Starting download".to_string();
-        })
-        .await;
+        if !self
+            .update_job_if_active(&job_id, |j| {
+                j.status = JobStatus::Downloading;
+                j.stage = "Starting download".to_string();
+            })
+            .await
+        {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return;
+        }
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        self.cancel_senders
+            .lock()
+            .await
+            .insert(job_id.clone(), cancel_tx);
+
+        if self.is_cancelled(&job_id).await {
+            self.cancel_senders.lock().await.remove(&job_id);
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return;
+        }
 
         let mut cmd = build_hidden_command(&self.ytdlp_bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -763,7 +1153,9 @@ impl YtdlpJobManager {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.update_job(&job_id, |j| {
+                self.cancel_senders.lock().await.remove(&job_id);
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                self.update_job_if_active(&job_id, |j| {
                     j.status = JobStatus::Failed;
                     j.stage = "Failed".to_string();
                     j.error = Some(format!("Failed to start yt-dlp: {e}"));
@@ -773,12 +1165,7 @@ impl YtdlpJobManager {
             }
         };
 
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        self.cancel_senders
-            .lock()
-            .await
-            .insert(job_id.clone(), cancel_tx);
-
+        let child_pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -809,69 +1196,9 @@ impl YtdlpJobManager {
                 if trimmed.is_empty() {
                     continue;
                 }
-
-                if let Some(rest) = trimmed.strip_prefix("PROGRESS|") {
-                    let mut parts = rest.split('|');
-                    let pct_raw = parts.next().unwrap_or("0");
-                    let speed_raw = parts.next();
-                    let eta_raw = parts.next();
-                    let pct = pct_raw
-                        .replace('%', "")
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .map(|v| v.clamp(0.0, 99.0));
-
-                    let speed = speed_raw
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "NA")
-                        .map(str::to_string);
-                    let eta = eta_raw
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "NA")
-                        .map(str::to_string);
-
-                    manager_for_lines
-                        .update_job(&job_id_lines, |j| {
-                            if let Some(p) = pct {
-                                j.percent = p;
-                            }
-                            j.speed = speed;
-                            j.eta = eta;
-                            j.stage = "Downloading audio".to_string();
-                        })
-                        .await;
-                } else if let Some(rest) = trimmed.strip_prefix("FINAL_PATH|") {
-                    let p = rest.trim();
-                    if !p.is_empty() {
-                        found_path = Some(p.to_string());
-                    }
-                } else if trimmed.contains("[ExtractAudio]") || trimmed.contains("[ffmpeg]") {
-                    manager_for_lines
-                        .update_job(&job_id_lines, |j| {
-                            j.status = JobStatus::Processing;
-                            j.stage = "Converting audio".to_string();
-                            j.percent = 95.0;
-                        })
-                        .await;
-                } else if trimmed.contains("[EmbedThumbnail]") {
-                    manager_for_lines
-                        .update_job(&job_id_lines, |j| {
-                            j.status = JobStatus::Processing;
-                            j.stage = "Embedding cover art".to_string();
-                            j.percent = 97.0;
-                        })
-                        .await;
-                } else if trimmed.contains("[Metadata]") {
-                    manager_for_lines
-                        .update_job(&job_id_lines, |j| {
-                            j.status = JobStatus::Processing;
-                            j.stage = "Writing metadata".to_string();
-                            j.percent = 98.0;
-                        })
-                        .await;
-                }
+                manager_for_lines
+                    .apply_stdout_line(&job_id_lines, trimmed, &mut found_path)
+                    .await;
             }
             found_path
         };
@@ -883,20 +1210,35 @@ impl YtdlpJobManager {
             }
             _ = &mut cancel_rx => {
                 cancelled_mid_run = true;
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    let _ = tokio::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{pid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                }
                 let _ = child.start_kill();
             }
         }
 
+        let _ = child_pid;
         let exit_status = child.wait().await;
         self.cancel_senders.lock().await.remove(&job_id);
-        let stderr_lines = stderr_handle.await.unwrap_or_default();
 
         if cancelled_mid_run || self.is_cancelled(&job_id).await {
+            stderr_handle.abort();
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             return;
         }
 
+        let stderr_lines = stderr_handle.await.unwrap_or_default();
+
         let code = exit_status.ok().and_then(|s| s.code()).unwrap_or(1);
         if code != 0 {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             let mut seen = HashSet::new();
             let deduped: Vec<String> = stderr_lines
                 .into_iter()
@@ -908,7 +1250,7 @@ impl YtdlpJobManager {
                 let start = deduped.len().saturating_sub(3);
                 deduped[start..].join(" ")
             };
-            self.update_job(&job_id, |j| {
+            self.update_job_if_active(&job_id, |j| {
                 j.status = JobStatus::Failed;
                 j.stage = "Failed".to_string();
                 j.error = Some(err_msg);
@@ -917,12 +1259,39 @@ impl YtdlpJobManager {
             return;
         }
 
-        if let (Some(ref final_path), true) = (&detected_path, job_snapshot.options.write_synced_lyrics) {
-            normalize_synced_lyrics_file(Path::new(final_path)).await;
-        }
+        let final_output_path = match detected_path {
+            Some(ref staged_str) => {
+                match finalize_staged_download(
+                    Path::new(staged_str),
+                    &target_dir,
+                    job_snapshot.options.write_synced_lyrics,
+                )
+                .await
+                {
+                    Ok(final_path) => {
+                        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                        Some(final_path.to_string_lossy().into_owned())
+                    }
+                    Err(err_msg) => {
+                        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                        self.update_job_if_active(&job_id, |j| {
+                            j.status = JobStatus::Failed;
+                            j.stage = "Failed".to_string();
+                            j.error = Some(err_msg);
+                        })
+                        .await;
+                        return;
+                    }
+                }
+            }
+            None => {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                None
+            }
+        };
 
         if let (Some(ref final_path), true, Some(ref scanner)) = (
-            &detected_path,
+            &final_output_path,
             job_snapshot.options.auto_scan,
             &self.scanner,
         ) {
@@ -940,13 +1309,13 @@ impl YtdlpJobManager {
             }
         }
 
-        self.update_job(&job_id, |j| {
+        self.update_job_if_active(&job_id, |j| {
             j.status = JobStatus::Completed;
             j.stage = "Imported to library".to_string();
             j.percent = 100.0;
             j.speed = None;
             j.eta = None;
-            j.output_path = detected_path;
+            j.output_path = final_output_path;
         })
         .await;
     }
@@ -975,8 +1344,365 @@ mod tests {
             tokio::fs::read_to_string(tmp.join("PAPARAZZI.lrc")).await.unwrap(),
             "[00:01.00]en"
         );
+        assert!(tmp.join("PAPARAZZI.lrc").exists());
         assert!(!tmp.join("PAPARAZZI.en-orig.lrc").exists());
         assert!(!tmp.join("PAPARAZZI.en.lrc").exists());
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn lrc_normalization_does_not_steal_sibling_tracks_with_dot_prefix() {
+        let tmp = std::env::temp_dir().join(format!("nd-rust-lrc-iso-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&tmp).await.unwrap();
+
+        let mr_audio = tmp.join("Mr.opus");
+        let pt_audio = tmp.join("Pt.opus");
+        tokio::fs::write(&mr_audio, b"").await.unwrap();
+        tokio::fs::write(&pt_audio, b"").await.unwrap();
+
+        tokio::fs::write(tmp.join("Mr. Brightside.lrc"), b"[00:01.00]brightside")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.join("Pt.1.lrc"), b"[00:01.00]part1")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.join("Mr.en-orig.lrc"), b"[00:01.00]mr-orig")
+            .await
+            .unwrap();
+
+        let res_mr = normalize_synced_lyrics_file(&mr_audio).await;
+        assert_eq!(res_mr, Some(tmp.join("Mr.lrc")));
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.join("Mr.lrc")).await.unwrap(),
+            "[00:01.00]mr-orig"
+        );
+        assert!(tmp.join("Mr. Brightside.lrc").exists());
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.join("Mr. Brightside.lrc")).await.unwrap(),
+            "[00:01.00]brightside"
+        );
+
+        let res_pt = normalize_synced_lyrics_file(&pt_audio).await;
+        assert_eq!(res_pt, None);
+        assert!(tmp.join("Pt.1.lrc").exists());
+        assert!(!tmp.join("Pt.lrc").exists());
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn assert_safe_remote_url_blocks_ssrf_targets() {
+        let blocked = [
+            "http://127.0.0.1:4533",
+            "http://localhost:8080",
+            "http://sub.localhost/test",
+            "http://localhost./test",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://192.0.2.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+            "http://224.0.0.1/",
+            "http://[::1]:8080/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[2001:db8::1]/",
+            "http://[ff02::1]/",
+            "http://foo.local/",
+            "http://bar.internal/",
+            "ftp://example.com/file.mp3",
+            "file:///etc/passwd",
+        ];
+        for raw in blocked {
+            assert!(
+                assert_safe_remote_url(raw).is_err(),
+                "expected SSRF block for {raw}"
+            );
+        }
+
+        assert!(assert_safe_remote_url("https://music.youtube.com/watch?v=123").is_ok());
+    }
+
+    #[tokio::test]
+    async fn validate_safe_remote_url_blocks_ssrf_and_allows_public_url() {
+        let blocked = [
+            "http://127.0.0.1:4533",
+            "http://localhost:8080",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://foo.local/",
+            "http://bar.internal/",
+        ];
+        for raw in blocked {
+            assert!(
+                validate_safe_remote_url(raw).await.is_err(),
+                "expected validate_safe_remote_url to block {raw}"
+            );
+        }
+
+        assert!(validate_safe_remote_url("https://music.youtube.com/watch?v=123")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ytdlp_job_manager_enforces_per_user_isolation() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-mgr-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "nonexistent-ytdlp-test".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        );
+
+        let make_input = |title: &str| EnqueueDownloadInput {
+            url: "https://music.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            title: title.to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+        };
+
+        let job_admin = mgr
+            .enqueue(make_input("Admin Song"), "u-admin".to_string())
+            .await
+            .unwrap();
+        let job_alice = mgr
+            .enqueue(make_input("Alice Song"), "u-alice".to_string())
+            .await
+            .unwrap();
+
+        // Allow spawned tasks to settle into Failed (missing binary) or Queued
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(mgr.list_jobs_for_user("u-alice", false).await.len(), 1);
+        assert_eq!(mgr.list_jobs_for_user("u-alice", false).await[0].id, job_alice.id);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 2);
+
+        // Non-admin cannot cancel admin's job
+        assert!(!mgr.cancel_for_user(&job_admin.id, "u-alice", false).await);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 2);
+
+        // Mark both finished so clear_finished_for_user can be tested deterministically
+        mgr.update_job(&job_admin.id, |j| j.status = JobStatus::Completed)
+            .await;
+        mgr.update_job(&job_alice.id, |j| j.status = JobStatus::Completed)
+            .await;
+
+        // Alice clearing finished only clears Alice's job
+        let cleared_alice = mgr.clear_finished_for_user("u-alice", false).await;
+        assert_eq!(cleared_alice, 1);
+        assert_eq!(mgr.list_jobs_for_user("u-alice", false).await.len(), 0);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 1);
+
+        // Admin can cancel/clear remaining admin job
+        assert!(mgr.cancel_for_user(&job_admin.id, "u-admin", true).await);
+        assert_eq!(mgr.list_jobs_for_user("u-admin", true).await.len(), 0);
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn escapes_ytdlp_template_literals() {
+        assert_eq!(
+            escape_ytdlp_template_literal("100% (Live) %(a)s"),
+            "100%% (Live) %%(a)s"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_job_is_not_overwritten_by_stdout_or_update() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-cancel-guard-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "nonexistent-ytdlp-test".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        );
+
+        let job = DownloadJob {
+            id: "job-cancelled-1".to_string(),
+            owner_id: "u1".to_string(),
+            url: "https://music.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            title: "Song".to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+            status: JobStatus::Cancelled,
+            stage: "Cancelled".to_string(),
+            percent: 42.0,
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        mgr.insert_test_job(job).await;
+
+        let mut found_path = None;
+        mgr.apply_stdout_line("job-cancelled-1", "PROGRESS|55.0%|1.2MiB/s|00:05", &mut found_path)
+            .await;
+        mgr.apply_stdout_line("job-cancelled-1", "[ExtractAudio] Destination: x.opus", &mut found_path)
+            .await;
+        mgr.apply_stdout_line("job-cancelled-1", "[EmbedThumbnail] Adding thumbnail", &mut found_path)
+            .await;
+        mgr.apply_stdout_line("job-cancelled-1", "[Metadata] Adding metadata", &mut found_path)
+            .await;
+        let updated = mgr
+            .update_job_if_active("job-cancelled-1", |j| {
+                j.status = JobStatus::Processing;
+            })
+            .await;
+        assert!(!updated);
+
+        let jobs = mgr.list_jobs().await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, JobStatus::Cancelled);
+        assert_eq!(jobs[0].stage, "Cancelled");
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn finished_job_cap_evicts_oldest_finished_jobs_while_keeping_active() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-cap-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "nonexistent-ytdlp-test".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        );
+
+        let make_job = |id: &str, status: JobStatus, ts: u64| DownloadJob {
+            id: id.to_string(),
+            owner_id: "u1".to_string(),
+            url: "https://music.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            title: id.to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+            status,
+            stage: "Done".to_string(),
+            percent: 100.0,
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            created_at: ts,
+            updated_at: ts,
+        };
+
+        // Insert 2 active jobs with very old timestamps
+        mgr.insert_test_job(make_job("active-1", JobStatus::Downloading, 1))
+            .await;
+        mgr.insert_test_job(make_job("active-2", JobStatus::Queued, 2))
+            .await;
+
+        // Insert MAX_FINISHED_JOBS + 5 finished jobs with increasing timestamps
+        for i in 0..(MAX_FINISHED_JOBS + 5) {
+            let id = format!("fin-{i:03}");
+            let status = match i % 3 {
+                0 => JobStatus::Completed,
+                1 => JobStatus::Failed,
+                _ => JobStatus::Cancelled,
+            };
+            mgr.insert_test_job(make_job(&id, status, 100 + i as u64))
+                .await;
+        }
+        // Trigger cap via update_job_if_active / insert_or_evict
+        mgr.evict_finished_if_needed().await;
+
+        let jobs = mgr.list_jobs().await;
+        let ids: HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
+        assert_eq!(jobs.len(), MAX_FINISHED_JOBS + 2);
+        assert!(ids.contains("active-1"));
+        assert!(ids.contains("active-2"));
+        for i in 0..5 {
+            assert!(!ids.contains(&format!("fin-{i:03}")), "oldest finished job fin-{i:03} should be evicted");
+        }
+        for i in 5..(MAX_FINISHED_JOBS + 5) {
+            assert!(ids.contains(&format!("fin-{i:03}")), "newer finished job fin-{i:03} should remain");
+        }
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_staged_download_normalizes_lrc_and_avoids_collisions() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-stage-{}", Uuid::new_v4()));
+        let target_dir = tmp.join("Artist").join("Album");
+        let staging_dir = target_dir.join(".nr-tmp-job1");
+        tokio::fs::create_dir_all(&staging_dir).await.unwrap();
+
+        // Pre-existing Track.opus in target_dir causes collision
+        tokio::fs::write(target_dir.join("Track.opus"), b"existing")
+            .await
+            .unwrap();
+
+        let staged_audio = staging_dir.join("Track.opus");
+        tokio::fs::write(&staged_audio, b"new-audio").await.unwrap();
+        tokio::fs::write(staging_dir.join("Track.en-orig.lrc"), b"[00:01.00]hello")
+            .await
+            .unwrap();
+
+        let dest = finalize_staged_download(&staged_audio, &target_dir, true)
+            .await
+            .unwrap();
+
+        assert_eq!(dest, target_dir.join("Track (1).opus"));
+        assert_eq!(
+            tokio::fs::read(&dest).await.unwrap(),
+            b"new-audio"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(target_dir.join("Track (1).lrc"))
+                .await
+                .unwrap(),
+            "[00:01.00]hello"
+        );
+        assert_eq!(
+            tokio::fs::read(target_dir.join("Track.opus"))
+                .await
+                .unwrap(),
+            b"existing"
+        );
+        assert!(!staged_audio.exists());
+        assert!(!staging_dir.join("Track.en-orig.lrc").exists());
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

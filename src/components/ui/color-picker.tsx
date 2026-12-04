@@ -9,6 +9,7 @@ import {
   hsvToHex,
   normalizeHex,
   rgbToHex,
+  type HslColor,
   type HsvColor,
 } from '@/lib/theme/colorMath';
 import { InputGroup, InputGroupAddon } from '@/components/ui/input-group';
@@ -263,7 +264,7 @@ export function ColorPickerArea({
   className?: string;
   children?: React.ReactNode;
 }) {
-  const { hsv, setFromHsv } = useColorPickerContext();
+  const { hsv, disabled, setFromHsv } = useColorPickerContext();
   const areaRef = React.useRef<HTMLDivElement>(null);
 
   const updateFromPoint = (clientX: number, clientY: number) => {
@@ -289,12 +290,14 @@ export function ColorPickerArea({
       aria-label="Saturation and brightness picker"
       tabIndex={0}
       onPointerDown={(e) => {
-        e.currentTarget.setPointerCapture(e.pointerId);
+        if (disabled || e.button !== 0) return;
+        e.currentTarget.setPointerCapture?.(e.pointerId);
         updateFromPoint(e.clientX, e.clientY);
       }}
       onPointerMove={(e) => {
+        if (disabled) return;
         if (e.buttons === 1 || e.pointerType === 'touch') {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
             updateFromPoint(e.clientX, e.clientY);
           }
         }
@@ -359,7 +362,7 @@ export function ColorPickerSlider({
   channel?: 'hue';
   className?: string;
 }) {
-  const { hsv, setFromHsv } = useColorPickerContext();
+  const { hsv, disabled, setFromHsv } = useColorPickerContext();
   const trackRef = React.useRef<HTMLDivElement>(null);
 
   const updateFromClientX = (clientX: number) => {
@@ -369,7 +372,7 @@ export function ColorPickerSlider({
     if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     if (channel === 'hue') {
-      setFromHsv({ ...hsv, h: ratio * 360 });
+      setFromHsv({ ...hsv, h: Math.min(359, Math.round(ratio * 359)) });
     }
   };
 
@@ -386,11 +389,13 @@ export function ColorPickerSlider({
       aria-valuemax={360}
       aria-valuenow={hsv.h}
       onPointerDown={(e) => {
-        e.currentTarget.setPointerCapture(e.pointerId);
+        if (disabled || e.button !== 0) return;
+        e.currentTarget.setPointerCapture?.(e.pointerId);
         updateFromClientX(e.clientX);
       }}
       onPointerMove={(e) => {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        if (disabled) return;
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
           updateFromClientX(e.clientX);
         }
       }}
@@ -426,7 +431,7 @@ export function ColorPickerSlider({
 }
 
 export function ColorPickerEyeDropperTrigger({ className }: { className?: string }) {
-  const { setFromHex } = useColorPickerContext();
+  const { disabled, setFromHex } = useColorPickerContext();
   const eyeDropperCtor =
     typeof window !== 'undefined'
       ? (window as unknown as { EyeDropper?: EyeDropperConstructor }).EyeDropper
@@ -435,6 +440,7 @@ export function ColorPickerEyeDropperTrigger({ className }: { className?: string
   if (!eyeDropperCtor) return null;
 
   const handleSample = async () => {
+    if (disabled) return;
     try {
       const picker = new eyeDropperCtor();
       const result = await picker.open();
@@ -449,11 +455,12 @@ export function ColorPickerEyeDropperTrigger({ className }: { className?: string
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={handleSample}
       title="Pick color from screen"
       aria-label="Pick color from screen"
       className={cn(
-        'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-secondary/70 text-foreground transition-colors hover:bg-accent cursor-pointer',
+        'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-secondary/70 text-foreground transition-colors hover:bg-accent cursor-pointer disabled:pointer-events-none disabled:opacity-50',
         className,
       )}
     >
@@ -493,9 +500,24 @@ export function ColorPickerFormatSelect({ className }: { className?: string }) {
 }
 
 export function ColorPickerChannelInputs({ fieldId }: { fieldId: string }) {
-  const { hex, format, setFromHex } = useColorPickerContext();
+  const { hex, format, disabled, setFromHex } = useColorPickerContext();
   const [r, g, b] = hexToRgb(hex);
-  const hsl = hexToHsl(hex);
+  const [hslDraft, setHslDraft] = React.useState<HslColor>(() => hexToHsl(hex));
+
+  React.useEffect(() => {
+    setHslDraft((prev) => {
+      if (hslToHex(prev.h, prev.s, prev.l) === hex) {
+        return prev;
+      }
+      const incoming = hexToHsl(hex);
+      const isAchromatic = incoming.s === 0 || incoming.l === 0 || incoming.l === 100;
+      return {
+        h: isAchromatic ? prev.h : incoming.h,
+        s: incoming.l === 0 || incoming.l === 100 ? prev.s : incoming.s,
+        l: incoming.l,
+      };
+    });
+  }, [hex]);
 
   if (format === 'hex') {
     return (
@@ -535,8 +557,9 @@ export function ColorPickerChannelInputs({ fieldId }: { fieldId: string }) {
               min={0}
               max={255}
               value={val}
+              disabled={disabled}
               onChange={(e) => onCh(Number(e.target.value))}
-              className="w-full bg-transparent font-mono text-[11px] tabular-nums text-foreground outline-none"
+              className="w-full bg-transparent font-mono text-[11px] tabular-nums text-foreground outline-none disabled:cursor-not-allowed"
             />
           </label>
         ))}
@@ -547,16 +570,22 @@ export function ColorPickerChannelInputs({ fieldId }: { fieldId: string }) {
   const updateHsl = (nh: number, ns: number, nl: number) => {
     const clampHue = (v: number) => Math.max(0, Math.min(360, Number.isFinite(v) ? v : 0));
     const clampPct = (v: number) => Math.max(0, Math.min(100, Number.isFinite(v) ? v : 0));
-    setFromHex(hslToHex(clampHue(nh), clampPct(ns), clampPct(nl)));
+    const next: HslColor = {
+      h: clampHue(nh),
+      s: clampPct(ns),
+      l: clampPct(nl),
+    };
+    setHslDraft(next);
+    setFromHex(hslToHex(next.h, next.s, next.l));
   };
 
   return (
     <div className="grid grid-cols-3 gap-1.5">
       {(
         [
-          ['H', hsl.h, 360, (v: number) => updateHsl(v, hsl.s, hsl.l)],
-          ['S', hsl.s, 100, (v: number) => updateHsl(hsl.h, v, hsl.l)],
-          ['L', hsl.l, 100, (v: number) => updateHsl(hsl.h, hsl.s, v)],
+          ['H', hslDraft.h, 360, (v: number) => updateHsl(v, hslDraft.s, hslDraft.l)],
+          ['S', hslDraft.s, 100, (v: number) => updateHsl(hslDraft.h, v, hslDraft.l)],
+          ['L', hslDraft.l, 100, (v: number) => updateHsl(hslDraft.h, hslDraft.s, v)],
         ] as const
       ).map(([ch, val, max, onCh]) => (
         <label key={ch} className="flex items-center gap-1 rounded border border-input bg-background/80 px-1.5 py-0.5">
@@ -568,8 +597,9 @@ export function ColorPickerChannelInputs({ fieldId }: { fieldId: string }) {
             min={0}
             max={max}
             value={val}
+            disabled={disabled}
             onChange={(e) => onCh(Number(e.target.value))}
-            className="w-full bg-transparent font-mono text-[11px] tabular-nums text-foreground outline-none"
+            className="w-full bg-transparent font-mono text-[11px] tabular-nums text-foreground outline-none disabled:cursor-not-allowed"
           />
         </label>
       ))}

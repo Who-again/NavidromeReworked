@@ -21,19 +21,15 @@ import { Spinner } from '@/components/ui/spinner';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 export function RightDrawer() {
-  const {
-    queue,
-    currentIndex,
-    currentTrack,
-    currentTime,
-    rightPanelTab: storeRightPanelTab,
-    setRightPanelTab,
-    playTracks,
-    removeFromQueue,
-    moveQueueItem,
-    clearQueue,
-    seek,
-  } = usePlayerStore();
+  const queue = usePlayerStore((s) => s.queue);
+  const currentIndex = usePlayerStore((s) => s.currentIndex);
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const storeRightPanelTab = usePlayerStore((s) => s.rightPanelTab);
+  const setRightPanelTab = usePlayerStore((s) => s.setRightPanelTab);
+  const jumpToQueueIndex = usePlayerStore((s) => s.jumpToQueueIndex);
+  const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
+  const moveQueueItem = usePlayerStore((s) => s.moveQueueItem);
+  const clearQueue = usePlayerStore((s) => s.clearQueue);
 
   const [lastTab, setLastTab] = useState<NonNullable<RightPanelTab>>(
     storeRightPanelTab ?? 'queue',
@@ -51,40 +47,19 @@ export function RightDrawer() {
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
 
-  const { data: lyrics, isLoading: lyricsLoading } = useLyricsQuery(
-    currentTrack?.id,
-    currentTrack?.artist,
-    currentTrack?.title,
-  );
-
-  const activeLineRef = useRef<HTMLButtonElement>(null);
-
-  const currentMs = currentTime * 1000;
-  let activeLyricIndex = -1;
-  if (lyrics?.synced && lyrics.line.length > 0) {
-    for (let i = 0; i < lyrics.line.length; i++) {
-      const start = lyrics.line[i].start;
-      if (start !== undefined && start <= currentMs + 150) {
-        activeLyricIndex = i;
-      }
-    }
-  }
-
-  useEffect(() => {
-    if (storeRightPanelTab === 'lyrics' && activeLineRef.current) {
-      activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, [activeLyricIndex, storeRightPanelTab]);
-
   const handleSaveQueue = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!saveName.trim() || queue.length === 0) return;
-    await createPlaylist.mutateAsync({
-      name: saveName.trim(),
-      songIds: queue.map((s) => s.id),
-    });
-    setSaveName('');
-    setSaveOpen(false);
+    try {
+      await createPlaylist.mutateAsync({
+        name: saveName.trim(),
+        songIds: queue.map((s) => s.id),
+      });
+      setSaveName('');
+      setSaveOpen(false);
+    } catch {
+      // Mutation onError handles toast notification
+    }
   };
 
   return (
@@ -176,7 +151,7 @@ export function RightDrawer() {
                       >
                         <button
                           type="button"
-                          onClick={() => playTracks(queue, idx)}
+                          onClick={() => jumpToQueueIndex(idx)}
                           className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
                         >
                           <Artwork
@@ -195,7 +170,7 @@ export function RightDrawer() {
                           </div>
                         </button>
 
-                        <div className="hidden items-center gap-0.5 group-hover:flex">
+                        <div className="flex items-center gap-0.5 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity">
                           <button
                             type="button"
                             disabled={idx === 0}
@@ -223,7 +198,7 @@ export function RightDrawer() {
                             <X className="size-3" />
                           </button>
                         </div>
-                        <span className="font-mono text-[10px] tabular-nums text-muted-foreground group-hover:hidden">
+                        <span className="hidden sm:inline font-mono text-[10px] tabular-nums text-muted-foreground md:group-hover:hidden md:group-focus-within:hidden">
                           {formatDuration(song.duration)}
                         </span>
                       </div>
@@ -237,76 +212,7 @@ export function RightDrawer() {
       )}
 
       {rightPanelTab === 'lyrics' && (
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="p-4">
-            {!currentTrack ? (
-              <Empty className="border-0 py-10">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <Mic2 />
-                  </EmptyMedia>
-                  <EmptyTitle className="text-xs">No active track</EmptyTitle>
-                  <EmptyDescription className="text-[11px]">
-                    Start playing a song to view synced or plain lyrics.
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : lyricsLoading ? (
-              <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
-                <Spinner /> Loading lyrics...
-              </div>
-            ) : !lyrics || lyrics.line.length === 0 ? (
-              <Empty className="border-0 py-10">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <Mic2 />
-                  </EmptyMedia>
-                  <EmptyTitle className="text-xs">No lyrics available</EmptyTitle>
-                  <EmptyDescription className="text-[11px]">
-                    No synced or embedded lyrics were found for {currentTrack.title}.
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : (
-              <div className="space-y-3 py-2">
-                <div className="flex items-center justify-between border-b border-border pb-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-medium text-foreground">{currentTrack.title}</p>
-                    <p className="truncate text-[11px] text-muted-foreground">
-                      {currentTrack.displayArtist ?? currentTrack.artist}
-                    </p>
-                  </div>
-                  <Badge variant={lyrics.synced ? 'success' : 'secondary'} className="text-[10px]">
-                    {lyrics.synced ? 'Synced' : 'Plain'}
-                  </Badge>
-                </div>
-                <div className="space-y-2.5">
-                  {lyrics.line.map((line, i) => {
-                    const isActive = lyrics.synced && i === activeLyricIndex;
-                    return (
-                      <button
-                        key={i}
-                        ref={isActive ? activeLineRef : undefined}
-                        type="button"
-                        disabled={!lyrics.synced || line.start === undefined}
-                        onClick={() => {
-                          if (line.start !== undefined) seek(line.start / 1000);
-                        }}
-                        className={cn(
-                          'block w-full text-left text-sm leading-relaxed transition-all',
-                          lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-foreground',
-                          isActive ? 'font-semibold text-foreground scale-[1.01]' : 'text-muted-foreground/75',
-                        )}
-                      >
-                        {line.value || '···'}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        </ScrollArea>
+        <LyricsTabContent isOpen={storeRightPanelTab === 'lyrics'} />
       )}
 
       {rightPanelTab === 'details' && (
@@ -421,6 +327,110 @@ export function RightDrawer() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function LyricsTabContent({ isOpen }: { isOpen: boolean }) {
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const currentTime = usePlayerStore((s) => (isOpen ? s.currentTime : 0));
+  const seek = usePlayerStore((s) => s.seek);
+
+  const { data: lyrics, isLoading: lyricsLoading } = useLyricsQuery(
+    currentTrack?.id,
+    currentTrack?.artist,
+    currentTrack?.title,
+  );
+
+  const activeLineRef = useRef<HTMLButtonElement>(null);
+
+  const currentMs = currentTime * 1000;
+  let activeLyricIndex = -1;
+  if (lyrics?.synced && lyrics.line.length > 0) {
+    for (let i = 0; i < lyrics.line.length; i++) {
+      const start = lyrics.line[i].start;
+      if (start !== undefined && start <= currentMs + 150) {
+        activeLyricIndex = i;
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (isOpen && activeLineRef.current) {
+      activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeLyricIndex, isOpen]);
+
+  return (
+    <ScrollArea className="min-h-0 flex-1">
+      <div className="p-4">
+        {!currentTrack ? (
+          <Empty className="border-0 py-10">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <Mic2 />
+              </EmptyMedia>
+              <EmptyTitle className="text-xs">No active track</EmptyTitle>
+              <EmptyDescription className="text-[11px]">
+                Start playing a song to view synced or plain lyrics.
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : lyricsLoading ? (
+          <div className="flex h-48 items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Spinner /> Loading lyrics...
+          </div>
+        ) : !lyrics || lyrics.line.length === 0 ? (
+          <Empty className="border-0 py-10">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <Mic2 />
+              </EmptyMedia>
+              <EmptyTitle className="text-xs">No lyrics available</EmptyTitle>
+              <EmptyDescription className="text-[11px]">
+                No synced or embedded lyrics were found for {currentTrack.title}.
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : (
+          <div className="space-y-3 py-2">
+            <div className="flex items-center justify-between border-b border-border pb-2">
+              <div className="min-w-0">
+                <p className="truncate text-xs font-medium text-foreground">{currentTrack.title}</p>
+                <p className="truncate text-[11px] text-muted-foreground">
+                  {currentTrack.displayArtist ?? currentTrack.artist}
+                </p>
+              </div>
+              <Badge variant={lyrics.synced ? 'success' : 'secondary'} className="text-[10px]">
+                {lyrics.synced ? 'Synced' : 'Plain'}
+              </Badge>
+            </div>
+            <div className="space-y-2.5">
+              {lyrics.line.map((line, i) => {
+                const isActive = lyrics.synced && i === activeLyricIndex;
+                return (
+                  <button
+                    key={i}
+                    ref={isActive ? activeLineRef : undefined}
+                    type="button"
+                    disabled={!lyrics.synced || line.start === undefined}
+                    onClick={() => {
+                      if (line.start !== undefined) seek(line.start / 1000);
+                    }}
+                    className={cn(
+                      'block w-full text-left text-sm leading-relaxed transition-all',
+                      lyrics.synced && line.start !== undefined && 'cursor-pointer hover:text-foreground',
+                      isActive ? 'font-semibold text-foreground scale-[1.01]' : 'text-muted-foreground/75',
+                    )}
+                  >
+                    {line.value || '···'}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </ScrollArea>
   );
 }
 

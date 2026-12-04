@@ -3,22 +3,15 @@ import { Link, useRouterState } from '@tanstack/react-router';
 import {
   ChevronsUpDown,
   Disc3,
-  DownloadCloud,
-  Heart,
-  Home,
   Library,
   ListMusic,
   LogOut,
-  Music2,
   Plus,
-  Radio,
   RefreshCw,
-  Settings,
-  Share2,
-  Tags,
-  Users,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { getVisibleNavItems } from '@/lib/modules/registry';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useAuthStore } from '@/stores/authStore';
 import {
   useCreatePlaylistMutation,
@@ -28,6 +21,7 @@ import {
   useStartScanMutation,
 } from '@/lib/subsonic/queries';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -69,21 +63,16 @@ import {
   SidebarSeparator,
 } from '@/components/ui/sidebar';
 
-const PRIMARY_NAV = [
-  { to: '/', label: 'Home', icon: Home },
-  { to: '/albums', label: 'Albums', icon: Disc3 },
-  { to: '/artists', label: 'Artists', icon: Users },
-  { to: '/songs', label: 'Songs', icon: Music2 },
-  { to: '/genres', label: 'Genres', icon: Tags },
-  { to: '/favorites', label: 'Favorites', icon: Heart },
-  { to: '/radio', label: 'Internet Radio', icon: Radio },
-  { to: '/shares', label: 'Shares', icon: Share2 },
-] as const;
-
 export function Sidebar() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { sessions, getActiveSession, setMusicFolderId, switchSession, logout } = useAuthStore();
-  const activeSession = getActiveSession();
+  const sessions = useAuthStore((s) => s.sessions);
+  const activeSession = useAuthStore((s) => s.getActiveSession());
+  const setMusicFolderId = useAuthStore((s) => s.setMusicFolderId);
+  const switchSession = useAuthStore((s) => s.switchSession);
+  const logout = useAuthStore((s) => s.logout);
+  const { ctx, currentUser } = useModuleContext();
+  const libraryNavItems = getVisibleNavItems(ctx, 'library');
+  const toolNavItems = getVisibleNavItems(ctx, 'tools');
 
   const { data: folders = [] } = useMusicFoldersQuery();
   const { data: playlists = [] } = usePlaylistsQuery();
@@ -96,10 +85,14 @@ export function Sidebar() {
 
   const handleCreatePlaylist = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPlName.trim()) return;
-    await createPlaylist.mutateAsync({ name: newPlName.trim() });
-    setNewPlName('');
-    setNewPlOpen(false);
+    if (!newPlName.trim() || createPlaylist.isPending) return;
+    try {
+      await createPlaylist.mutateAsync({ name: newPlName.trim() });
+      setNewPlName('');
+      setNewPlOpen(false);
+    } catch {
+      // Error toast is handled by useCreatePlaylistMutation; keep dialog open
+    }
   };
 
   return (
@@ -130,8 +123,13 @@ export function Sidebar() {
                         <span className="truncate font-semibold text-foreground">
                           {activeSession?.name ?? 'Navidrome'}
                         </span>
-                        <span className="truncate font-mono text-[10px] text-muted-foreground">
-                          {activeSession?.username}
+                        <span className="flex items-center gap-1.5 truncate font-mono text-[10px] text-muted-foreground">
+                          <span className="truncate">{activeSession?.username}</span>
+                          {currentUser?.isAdmin && (
+                            <Badge variant="outline" className="h-3.5 px-1 text-[9px] border-brand/40 text-brand">
+                              Admin
+                            </Badge>
+                          )}
                         </span>
                       </div>
                       <ChevronsUpDown className="ml-auto size-3.5 text-muted-foreground group-data-[collapsible=icon]:hidden" />
@@ -203,14 +201,13 @@ export function Sidebar() {
             <SidebarGroupLabel>Library</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                {PRIMARY_NAV.map((item) => {
-                  const active =
-                    item.to === '/'
-                      ? pathname === '/'
-                      : pathname === item.to || pathname.startsWith(`${item.to}/`);
+                {libraryNavItems.map((item) => {
+                  const active = item.exact
+                    ? pathname === item.to
+                    : pathname === item.to || pathname.startsWith(`${item.to}/`);
                   const Icon = item.icon;
                   return (
-                    <SidebarMenuItem key={item.to}>
+                    <SidebarMenuItem key={item.id}>
                       <SidebarMenuButton
                         asChild
                         size="sm"
@@ -227,6 +224,11 @@ export function Sidebar() {
                           <span>{item.label}</span>
                         </Link>
                       </SidebarMenuButton>
+                      {item.badge && (
+                        <SidebarMenuBadge className="rounded bg-secondary px-1.5 font-mono text-[9px] text-secondary-foreground">
+                          {item.badge}
+                        </SidebarMenuBadge>
+                      )}
                     </SidebarMenuItem>
                   );
                 })}
@@ -241,46 +243,37 @@ export function Sidebar() {
             <SidebarGroupLabel>Tools</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    asChild
-                    size="sm"
-                    isActive={pathname.startsWith('/importer')}
-                    tooltip="yt-dlp Importer"
-                    className={cn(
-                      'relative text-xs',
-                      pathname.startsWith('/importer') &&
-                        'before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand',
-                    )}
-                  >
-                    <Link to="/importer">
-                      <DownloadCloud className={cn('transition-colors', pathname.startsWith('/importer') && 'text-brand')} />
-                      <span>yt-dlp Importer</span>
-                    </Link>
-                  </SidebarMenuButton>
-                  <SidebarMenuBadge className="rounded bg-secondary px-1.5 font-mono text-[9px] text-secondary-foreground">
-                    DL
-                  </SidebarMenuBadge>
-                </SidebarMenuItem>
-
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    asChild
-                    size="sm"
-                    isActive={pathname.startsWith('/settings')}
-                    tooltip="Settings"
-                    className={cn(
-                      'relative text-xs',
-                      pathname.startsWith('/settings') &&
-                        'before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand',
-                    )}
-                  >
-                    <Link to="/settings">
-                      <Settings className={cn('transition-colors', pathname.startsWith('/settings') && 'text-brand')} />
-                      <span>Settings</span>
-                    </Link>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
+                {toolNavItems.map((item) => {
+                  const active = item.exact
+                    ? pathname === item.to
+                    : pathname === item.to || pathname.startsWith(`${item.to}/`);
+                  const Icon = item.icon;
+                  return (
+                    <SidebarMenuItem key={item.id}>
+                      <SidebarMenuButton
+                        asChild
+                        size="sm"
+                        isActive={active}
+                        tooltip={item.label}
+                        className={cn(
+                          'relative text-xs',
+                          active &&
+                            'before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-brand',
+                        )}
+                      >
+                        <Link to={item.to}>
+                          <Icon className={cn('transition-colors', active && 'text-brand')} />
+                          <span>{item.label}</span>
+                        </Link>
+                      </SidebarMenuButton>
+                      {item.badge && (
+                        <SidebarMenuBadge className="rounded bg-secondary px-1.5 font-mono text-[9px] text-secondary-foreground">
+                          {item.badge}
+                        </SidebarMenuBadge>
+                      )}
+                    </SidebarMenuItem>
+                  );
+                })}
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>

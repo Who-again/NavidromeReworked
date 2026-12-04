@@ -192,6 +192,25 @@ function sanitizeSavedPresets(input: unknown): SavedThemePreset[] {
   return out;
 }
 
+function sanitizePersistedSettings(persistedState: unknown): {
+  schemaVersion: number;
+  appearance: AppearanceSettings;
+  savedPresets: SavedThemePreset[];
+  resolvedTheme: ResolvedTheme;
+} {
+  const obj = (persistedState && typeof persistedState === 'object'
+    ? persistedState
+    : {}) as Record<string, unknown>;
+  const savedPresets = sanitizeSavedPresets(obj.savedPresets);
+  const appearance = sanitizeAppearance(obj.appearance, savedPresets);
+  return {
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
+    appearance,
+    savedPresets,
+    resolvedTheme: resolveTheme(appearance),
+  };
+}
+
 function commitAppearance(next: AppearanceSettings): {
   appearance: AppearanceSettings;
   resolvedTheme: ResolvedTheme;
@@ -519,30 +538,16 @@ export const useSettingsStore = create<SettingsState>()(
         appearance: state.appearance,
         savedPresets: state.savedPresets,
       }),
-      migrate: (persistedState: unknown) => {
-        const obj = (persistedState && typeof persistedState === 'object'
-          ? persistedState
-          : {}) as Record<string, unknown>;
-        const savedPresets = sanitizeSavedPresets(obj.savedPresets);
-        const appearance = sanitizeAppearance(obj.appearance, savedPresets);
-        return {
-          schemaVersion: SETTINGS_SCHEMA_VERSION,
-          appearance,
-          savedPresets,
-          resolvedTheme: resolveTheme(appearance),
-        };
-      },
+      migrate: (persistedState: unknown) => sanitizePersistedSettings(persistedState),
+      merge: (persistedState, currentState) => ({
+        ...currentState,
+        ...sanitizePersistedSettings(persistedState),
+      }),
       onRehydrateStorage: () => (state) => {
         if (!state) return;
-        const savedPresets = sanitizeSavedPresets(state.savedPresets);
-        const sanitized = sanitizeAppearance(state.appearance, savedPresets);
-        const resolved = resolveTheme(sanitized);
-        state.savedPresets = savedPresets;
-        state.appearance = sanitized;
-        state.resolvedTheme = resolved;
-        applyThemeToDocument(resolved, {
-          enabled: sanitized.customCssEnabled,
-          css: sanitized.customCss,
+        applyThemeToDocument(state.resolvedTheme, {
+          enabled: state.appearance.customCssEnabled,
+          css: state.appearance.customCss,
         });
       },
     },

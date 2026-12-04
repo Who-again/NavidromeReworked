@@ -3,6 +3,7 @@ use std::io::{Cursor, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -12,17 +13,44 @@ use futures_util::Stream;
 use image::imageops::{overlay, FilterType};
 use image::{DynamicImage, ImageFormat, RgbImage};
 use lofty::file::TaggedFileExt;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
 
-use crate::db::{Database, SongFileInfo};
+use crate::db::{CoverArtSongLookup, Database, PlaylistCoverLookup, SongFileInfo};
 use crate::subsonic::response::{subsonic_error, ResponseFormat};
+
+const MAX_CONCURRENT_TRANSCODES: usize = 4;
+const MAX_COVER_CACHE_FILES: usize = 4000;
+
+const RFC5987_ATTR_CHAR: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
+
+fn transcode_semaphore() -> Arc<Semaphore> {
+    static TRANSCODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    TRANSCODE_SEMAPHORE
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)))
+        .clone()
+}
 
 struct TranscodeStream {
     inner: ReaderStream<ChildStdout>,
     _child: Child,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Stream for TranscodeStream {
@@ -54,7 +82,10 @@ pub fn safe_resolve_music_path(music_root: &Path, rel_path: &str) -> Result<Path
 
 fn parse_byte_range(range_header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = range_header.trim().strip_prefix("bytes=")?;
-    if spec.contains(',') || total == 0 {
+    if spec.contains(',') {
+        return None;
+    }
+    if total == 0 {
         return Some(Err(()));
     }
     let (start_s, end_s) = spec.split_once('-')?;
@@ -153,13 +184,32 @@ pub async fn serve_raw_audio_file(
     }
 
     if let Some(fname) = download_filename {
-        let sanitized = fname.replace('"', "'");
-        if let Ok(cd) = HeaderValue::from_str(&format!(r#"attachment; filename="{sanitized}""#)) {
-            res_headers.insert(header::CONTENT_DISPOSITION, cd);
-        }
+        res_headers.insert(header::CONTENT_DISPOSITION, build_content_disposition(fname));
     }
 
     response
+}
+
+fn build_content_disposition(filename: &str) -> HeaderValue {
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| {
+            if !c.is_ascii() || c.is_control() || matches!(c, '"' | '\\' | '/') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let ascii_fallback = if ascii_fallback.trim().is_empty() {
+        "download".to_string()
+    } else {
+        ascii_fallback
+    };
+    let utf8_encoded = utf8_percent_encode(filename, RFC5987_ATTR_CHAR);
+    let value =
+        format!(r#"attachment; filename="{ascii_fallback}"; filename*=UTF-8''{utf8_encoded}"#);
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
 fn transcode_target_spec(
@@ -233,6 +283,15 @@ pub async fn handle_stream_or_download(
         return serve_raw_audio_file(&abs_path, &info.content_type, headers, None, &etag).await;
     };
 
+    match tokio::fs::metadata(&abs_path).await {
+        Ok(meta) if meta.is_file() => {}
+        _ => return subsonic_error(resp_format, 70, "Song file not found on disk"),
+    }
+
+    let Ok(permit) = transcode_semaphore().acquire_owned().await else {
+        return subsonic_error(resp_format, 0, "Transcode queue closed");
+    };
+
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.kill_on_drop(true)
         .arg("-hide_banner")
@@ -283,6 +342,7 @@ pub async fn handle_stream_or_download(
     let stream = TranscodeStream {
         inner: ReaderStream::with_capacity(stdout, 32 * 1024),
         _child: child,
+        _permit: permit,
     };
 
     let mut response = Response::new(Body::from_stream(stream));
@@ -297,64 +357,159 @@ pub async fn handle_stream_or_download(
     response
 }
 
+fn bucket_cover_size(size: u32) -> u32 {
+    match size {
+        0..=64 => 64,
+        65..=128 => 128,
+        129..=256 => 256,
+        257..=512 => 512,
+        _ => 1024,
+    }
+}
+
+async fn read_cover_cache(cache_path: &Path) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(cache_path).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(bytes)
+}
+
+async fn write_cover_cache_atomic(
+    cache_dir: &Path,
+    cache_path: &Path,
+    cache_key: &str,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() || tokio::fs::create_dir_all(cache_dir).await.is_err() {
+        return;
+    }
+    let tmp_name = format!(".tmp-{cache_key}-{}", uuid::Uuid::new_v4());
+    let tmp_path = cache_dir.join(tmp_name);
+    if tokio::fs::write(&tmp_path, bytes).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return;
+    }
+    if tokio::fs::rename(&tmp_path, cache_path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return;
+    }
+    let dir_owned = cache_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_cover_cache_to_limit(&dir_owned, MAX_COVER_CACHE_FILES);
+    })
+    .await;
+}
+
+fn prune_cover_cache_to_limit(cache_dir: &Path, max_files: usize) {
+    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((path, mtime));
+    }
+    if entries.len() <= max_files {
+        return;
+    }
+    entries.sort_by_key(|(_, mtime)| *mtime);
+    let to_remove = entries.len() - max_files;
+    for (path, _) in entries.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_get_cover_art(
     db: &Database,
     music_root: &Path,
     data_dir: &Path,
     cover_id: &str,
     size: Option<u32>,
+    user_id: &str,
+    is_admin: bool,
     resp_format: &ResponseFormat,
 ) -> Response {
-    let clamped_size = size.filter(|&s| s > 0).map(|s| s.clamp(32, 2048));
+    let clamped_size = size.filter(|&s| s > 0).map(bucket_cover_size);
     let cache_dir = data_dir.join("cache").join("covers");
     let size_suffix = clamped_size
         .map(|s| s.to_string())
         .unwrap_or_else(|| "orig".to_string());
 
     let trimmed = cover_id.trim();
-    let is_explicit_playlist = trimmed.starts_with("pl-");
-    let playlist_songs = if is_explicit_playlist {
-        db.resolve_playlist_cover_art_songs(trimmed).ok().flatten()
-    } else {
-        None
-    };
-
-    if let Some(songs) = playlist_songs {
-        return serve_playlist_cover_collage(
-            music_root,
-            &cache_dir,
-            &songs,
-            clamped_size,
-            &size_suffix,
-            resp_format,
-        )
-        .await;
-    }
-
-    let info = match db.resolve_cover_art_song_id(cover_id) {
-        Ok(Some(info)) => info,
-        _ => {
-            if let Ok(Some(songs)) = db.resolve_playlist_cover_art_songs(trimmed) {
+    let clean_trimmed = trimmed.strip_prefix("mf-").unwrap_or(trimmed);
+    let is_explicit_playlist = clean_trimmed.starts_with("pl-");
+    if is_explicit_playlist {
+        match db.resolve_playlist_cover_art_songs(trimmed, user_id, is_admin) {
+            Ok(PlaylistCoverLookup::Found { songs, is_private }) => {
                 return serve_playlist_cover_collage(
                     music_root,
                     &cache_dir,
                     &songs,
                     clamped_size,
                     &size_suffix,
+                    is_private,
                     resp_format,
                 )
                 .await;
             }
-            return subsonic_error(resp_format, 70, "Cover art not found");
+            Ok(PlaylistCoverLookup::Forbidden) => {
+                return subsonic_error(resp_format, 50, "Not authorized");
+            }
+            Ok(PlaylistCoverLookup::NotFound) | Err(_) => {}
         }
-    };
+    }
+
+    let (info, is_private_playlist) =
+        match db.resolve_cover_art_song_id(cover_id, user_id, is_admin) {
+            Ok(CoverArtSongLookup::Found {
+                song,
+                is_private_playlist,
+            }) => (*song, is_private_playlist),
+            Ok(CoverArtSongLookup::Forbidden) => {
+                return subsonic_error(resp_format, 50, "Not authorized");
+            }
+            Ok(CoverArtSongLookup::NotFound) | Err(_) => {
+                match db.resolve_playlist_cover_art_songs(trimmed, user_id, is_admin) {
+                    Ok(PlaylistCoverLookup::Found { songs, is_private }) => {
+                        return serve_playlist_cover_collage(
+                            music_root,
+                            &cache_dir,
+                            &songs,
+                            clamped_size,
+                            &size_suffix,
+                            is_private,
+                            resp_format,
+                        )
+                        .await;
+                    }
+                    Ok(PlaylistCoverLookup::Forbidden) => {
+                        return subsonic_error(resp_format, 50, "Not authorized");
+                    }
+                    Ok(PlaylistCoverLookup::NotFound) | Err(_) => {
+                        return subsonic_error(resp_format, 70, "Cover art not found");
+                    }
+                }
+            }
+        };
 
     let cache_key = format!("{}_{}_{}", info.id, info.mtime_ms, size_suffix);
     let cache_path = cache_dir.join(&cache_key);
 
-    if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
+    if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
         let mime = sniff_image_mime(&cached_bytes);
-        return image_response(cached_bytes, mime, &cache_key);
+        return image_response(cached_bytes, mime, &cache_key, is_private_playlist);
     }
 
     let root_owned = music_root.to_path_buf();
@@ -382,11 +537,9 @@ pub async fn handle_get_cover_art(
         (raw_bytes, raw_mime)
     };
 
-    if tokio::fs::create_dir_all(&cache_dir).await.is_ok() {
-        let _ = tokio::fs::write(&cache_path, &final_bytes).await;
-    }
+    write_cover_cache_atomic(&cache_dir, &cache_path, &cache_key, &final_bytes).await;
 
-    image_response(final_bytes, final_mime, &cache_key)
+    image_response(final_bytes, final_mime, &cache_key, is_private_playlist)
 }
 
 async fn serve_playlist_cover_collage(
@@ -395,6 +548,7 @@ async fn serve_playlist_cover_collage(
     songs: &[SongFileInfo],
     clamped_size: Option<u32>,
     size_suffix: &str,
+    is_private_playlist: bool,
     resp_format: &ResponseFormat,
 ) -> Response {
     if songs.is_empty() {
@@ -412,9 +566,9 @@ async fn serve_playlist_cover_collage(
     let cache_key = format!("plcollage_{}_{}", &digest[..16], size_suffix);
     let cache_path = cache_dir.join(&cache_key);
 
-    if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
+    if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
         let mime = sniff_image_mime(&cached_bytes);
-        return image_response(cached_bytes, mime, &cache_key);
+        return image_response(cached_bytes, mime, &cache_key, is_private_playlist);
     }
 
     let root_owned = music_root.to_path_buf();
@@ -430,11 +584,9 @@ async fn serve_playlist_cover_collage(
         return subsonic_error(resp_format, 70, "Cover art not found");
     };
 
-    if tokio::fs::create_dir_all(cache_dir).await.is_ok() {
-        let _ = tokio::fs::write(&cache_path, &final_bytes).await;
-    }
+    write_cover_cache_atomic(cache_dir, &cache_path, &cache_key, &final_bytes).await;
 
-    image_response(final_bytes, final_mime, &cache_key)
+    image_response(final_bytes, final_mime, &cache_key, is_private_playlist)
 }
 
 fn build_playlist_collage_bytes(
@@ -581,9 +733,13 @@ fn extract_raw_cover_bytes(music_root: &Path, info: &SongFileInfo) -> Option<(Ve
 
 fn resize_cover_jpeg(raw: &[u8], target_px: u32) -> Option<Vec<u8>> {
     let img = image::load_from_memory(raw).ok()?;
-    let resized = img.resize(target_px, target_px, FilterType::Triangle);
+    let resized = img
+        .resize(target_px, target_px, FilterType::Triangle)
+        .to_rgb8();
     let mut out = Cursor::new(Vec::new());
-    resized.write_to(&mut out, ImageFormat::Jpeg).ok()?;
+    DynamicImage::ImageRgb8(resized)
+        .write_to(&mut out, ImageFormat::Jpeg)
+        .ok()?;
     Some(out.into_inner())
 }
 
@@ -599,13 +755,22 @@ fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn image_response(bytes: Vec<u8>, mime: &'static str, etag: &str) -> Response {
+fn image_response(
+    bytes: Vec<u8>,
+    mime: &'static str,
+    etag: &str,
+    is_private_playlist: bool,
+) -> Response {
     let mut response = (StatusCode::OK, bytes).into_response();
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=604800"),
+        HeaderValue::from_static(if is_private_playlist {
+            "private, max-age=300"
+        } else {
+            "public, max-age=604800"
+        }),
     );
     if let Ok(et) = HeaderValue::from_str(&format!("\"{etag}\"")) {
         h.insert(header::ETAG, et);
@@ -698,5 +863,105 @@ mod tests {
         assert_eq!(dominant_channel(*c4.get_pixel(75, 20)), 1);
         assert_eq!(dominant_channel(*c4.get_pixel(20, 75)), 2);
         assert_eq!(dominant_channel(*c4.get_pixel(75, 75)), 3);
+    }
+
+    #[test]
+    fn resizes_rgba_png_cover_art_to_valid_jpeg() {
+        let mut rgba = image::RgbaImage::new(64, 64);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 4) as u8, (y * 4) as u8, 180, 128]);
+        }
+        let mut png_bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_bytes, ImageFormat::Png)
+            .unwrap();
+
+        let resized = resize_cover_jpeg(&png_bytes.into_inner(), 32)
+            .expect("RGBA PNG cover art should resize to JPEG");
+        let decoded = image::load_from_memory(&resized).expect("output should be valid JPEG");
+        assert_eq!(decoded.width(), 32);
+        assert_eq!(decoded.height(), 32);
+
+        // Also verify LumaA8 PNG (grayscale + alpha) resizes cleanly to JPEG
+        let mut lumaa = image::GrayAlphaImage::new(32, 32);
+        for (x, y, px) in lumaa.enumerate_pixels_mut() {
+            *px = image::LumaA([((x + y) * 4) as u8, 200]);
+        }
+        let mut lumaa_png = Cursor::new(Vec::new());
+        DynamicImage::ImageLumaA8(lumaa)
+            .write_to(&mut lumaa_png, ImageFormat::Png)
+            .unwrap();
+        let resized_lumaa = resize_cover_jpeg(&lumaa_png.into_inner(), 32)
+            .expect("LumaA8 PNG cover art should resize to JPEG");
+        assert!(image::load_from_memory(&resized_lumaa).is_ok());
+    }
+
+    #[test]
+    fn ignores_multi_range_header_per_rfc_9110() {
+        assert_eq!(parse_byte_range("bytes=0-10, 20-30", 100), None);
+    }
+
+    #[test]
+    fn buckets_cover_size_to_fixed_tiers() {
+        assert_eq!(bucket_cover_size(100), 128);
+        assert_eq!(bucket_cover_size(32), 64);
+        assert_eq!(bucket_cover_size(500), 512);
+        assert_eq!(bucket_cover_size(3000), 1024);
+    }
+
+    #[test]
+    fn builds_content_disposition_for_non_ascii_filename() {
+        let hv = build_content_disposition("宇多田ヒカル - First Love.flac");
+        let s = hv.to_str().expect("header value must be valid ASCII");
+        assert!(s.contains("attachment; filename=\""), "got {s}");
+        assert!(s.contains("filename*=UTF-8''"), "got {s}");
+    }
+
+    #[tokio::test]
+    async fn skips_zero_byte_cache_writes_atomically_and_prunes_oldest() {
+        let dir = std::env::temp_dir().join(format!("nd-cover-cache-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key = "so-test_1_128";
+        let path = dir.join(key);
+        std::fs::write(&path, b"").unwrap();
+        assert!(read_cover_cache(&path).await.is_none(), "0-byte cache must be ignored");
+
+        write_cover_cache_atomic(&dir, &path, key, b"jpeg-bytes").await;
+        assert_eq!(read_cover_cache(&path).await.as_deref(), Some(b"jpeg-bytes".as_slice()));
+
+        // Ensure no .tmp- files remain
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-"));
+        assert!(!has_tmp, "temp files must be cleaned up after atomic rename");
+
+        // Create 4 files with distinct mtimes and prune to max 2
+        let base_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0..4u64 {
+            let p = dir.join(format!("entry_{i}"));
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_modified(base_time + std::time::Duration::from_secs(i * 10)).unwrap();
+        }
+        // Keep path's mtime newest so entry_0..entry_2 are oldest
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(base_time + std::time::Duration::from_secs(100))
+            .unwrap();
+
+        prune_cover_cache_to_limit(&dir, 2);
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&key.to_string()));
+        assert!(remaining.contains(&"entry_3".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

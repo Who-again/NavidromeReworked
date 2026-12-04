@@ -52,7 +52,8 @@ export function TopBar({
   onOpenShortcuts?: () => void;
 }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { rightPanelTab, setRightPanelTab } = usePlayerStore();
+  const rightPanelTab = usePlayerStore((s) => s.rightPanelTab);
+  const setRightPanelTab = usePlayerStore((s) => s.setRightPanelTab);
   const { data: scanStatus } = useScanStatusQuery();
 
   const crumbs = getBreadcrumbs(pathname);

@@ -1,7 +1,8 @@
+import { useState } from 'react';
 import { Link, useParams } from '@tanstack/react-router';
 import { Heart, Play, Radio, User } from 'lucide-react';
 import { toast } from 'sonner';
-import { cn } from '@/lib/utils';
+import { cn, stripHtmlToText } from '@/lib/utils';
 import {
   useArtistInfoQuery,
   useArtistQuery,
@@ -22,6 +23,7 @@ export function ArtistDetailView() {
   const client = useAuthStore((s) => s.getClient());
   const playTracks = usePlayerStore((s) => s.playTracks);
   const toggleStar = useToggleStarMutation();
+  const [radioLoading, setRadioLoading] = useState(false);
 
   const { data: artist, isLoading } = useArtistQuery(artistId);
   const { data: info } = useArtistInfoQuery(artistId);
@@ -51,12 +53,26 @@ export function ArtistDetailView() {
   }
 
   const albums = artist.album ?? [];
+  const bioText = info?.biography ? stripHtmlToText(info.biography) : '';
 
   const handleArtistRadio = async () => {
-    if (!client || topSongs.length === 0) return;
-    const similar = await client.getSimilarSongs2(topSongs[0].id, 30);
-    playTracks([...topSongs, ...similar], 0);
-    toast.success(`Playing ${artist.name} Radio`);
+    if (!client || topSongs.length === 0 || radioLoading) return;
+    setRadioLoading(true);
+    try {
+      const similar = await client.getSimilarSongs2(topSongs[0].id, 30);
+      const seen = new Set<string>();
+      const combined = [...topSongs, ...similar].filter((song) => {
+        if (seen.has(song.id)) return false;
+        seen.add(song.id);
+        return true;
+      });
+      playTracks(combined, 0);
+      toast.success(`Playing ${artist.name} Radio`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to start Artist Radio');
+    } finally {
+      setRadioLoading(false);
+    }
   };
 
   return (
@@ -76,11 +92,10 @@ export function ArtistDetailView() {
               {albums.length} {albums.length === 1 ? 'album' : 'albums'}
             </p>
           </div>
-          {info?.biography && (
-            <p
-              className="line-clamp-3 max-w-3xl text-xs leading-relaxed text-muted-foreground"
-              dangerouslySetInnerHTML={{ __html: info.biography.replace(/<a\b[^>]*>.*?<\/a>/gi, '') }}
-            />
+          {bioText && (
+            <p className="line-clamp-3 max-w-3xl text-xs leading-relaxed text-muted-foreground">
+              {bioText}
+            </p>
           )}
           <div className="flex flex-wrap gap-2">
             {topSongs.length > 0 && (
@@ -88,7 +103,7 @@ export function ArtistDetailView() {
                 <Button size="sm" onClick={() => playTracks(topSongs, 0)}>
                   <Play className="h-3.5 w-3.5 fill-current" /> Play Top Tracks
                 </Button>
-                <Button size="sm" variant="outline" onClick={handleArtistRadio}>
+                <Button size="sm" variant="outline" onClick={handleArtistRadio} disabled={radioLoading}>
                   <Radio className="h-3.5 w-3.5" /> Artist Radio
                 </Button>
               </>
