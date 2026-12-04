@@ -57,27 +57,41 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
   nbsp: ' ',
 };
 
+function decodeNumericCodePoint(raw: string, radix: 10 | 16): string {
+  const code = Number.parseInt(raw, radix);
+  if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    return '';
+  }
+  return String.fromCodePoint(code);
+}
+
 export function stripHtmlToText(html: string): string {
   if (!html) return '';
-  const withoutDangerousBlocks = html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, ' ')
-    .replace(/<[^>]*>/g, ' ');
+  let out = html;
+  let prev: string;
 
-  const decoded = withoutDangerousBlocks.replace(
+  // Iteratively strip dangerous blocks and nested obfuscated tags before general tag removal
+  do {
+    prev = out;
+    out = out
+      .replace(/<script\b[^>]*>(?:[\s\S]*?(?:<\/script\s*>|$))/gi, '')
+      .replace(/<style\b[^>]*>(?:[\s\S]*?(?:<\/style\s*>|$))/gi, '')
+      .replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, ' ')
+      .replace(/<([^<>]*)<[^<>]*>/g, '<$1');
+  } while (out !== prev);
+
+  do {
+    prev = out;
+    out = out.replace(/<[^>]*>/g, ' ');
+  } while (out !== prev);
+
+  out = out.replace(/<[^>]*$/g, ' ').replace(/[<>]/g, '');
+
+  const decoded = out.replace(
     /&(amp|lt|gt|quot|apos|nbsp|#(\d+)|#x([0-9a-fA-F]+));/gi,
     (match, name: string, dec?: string, hex?: string) => {
-      if (dec !== undefined) {
-        const code = Number.parseInt(dec, 10);
-        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return '';
-        return String.fromCodePoint(code);
-      }
-      if (hex !== undefined) {
-        const code = Number.parseInt(hex, 16);
-        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return '';
-        return String.fromCodePoint(code);
-      }
+      if (dec !== undefined) return decodeNumericCodePoint(dec, 10);
+      if (hex !== undefined) return decodeNumericCodePoint(hex, 16);
       return NAMED_HTML_ENTITIES[name.toLowerCase()] ?? match;
     },
   );

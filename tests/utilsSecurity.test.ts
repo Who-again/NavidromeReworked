@@ -195,6 +195,35 @@ describe('Task 16: Security utilities, clipboard fallback, and view hardening', 
       expect(result).toContain('Electronic & House "icons"\'s \'97 <test>');
       expect(result).toContain('AB');
     });
+
+    it('neutralizes nested, obfuscated, and incomplete tag payloads and rejects UTF-16 surrogate entities', () => {
+      const p1 = stripHtmlToText('<scr<script>ipt>alert(1)</script>');
+      expect(p1).not.toContain('alert(1)');
+      expect(p1).not.toContain('<');
+      expect(p1).not.toContain('>');
+
+      const p2 = stripHtmlToText('<scr<script></script>ipt>alert(1)</scr</script>ipt>');
+      expect(p2).not.toContain('alert(1)');
+      expect(p2).not.toContain('<');
+      expect(p2).not.toContain('>');
+
+      const p3 = stripHtmlToText('<<img src=x>script>alert(1)</script>');
+      expect(p3).not.toContain('alert(1)');
+      expect(p3).not.toContain('<');
+      expect(p3).not.toContain('>');
+
+      const p4 = stripHtmlToText('<script>alert(1)</script >');
+      expect(p4).not.toContain('alert(1)');
+      expect(p4).not.toContain('<');
+      expect(p4).not.toContain('>');
+
+      const p5 = stripHtmlToText('hello <div');
+      expect(p5).toBe('hello');
+      expect(p5).not.toContain('<');
+
+      const surrogates = stripHtmlToText('safe &#55296; &#xDFFF; text');
+      expect(surrogates).toBe('safe text');
+    });
   });
 
   describe('safeExternalUrl', () => {
