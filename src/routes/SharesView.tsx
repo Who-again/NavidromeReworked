@@ -1,5 +1,6 @@
 import { Copy, ExternalLink, Share2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { copyTextToClipboard } from '@/lib/utils';
 import { useShareMutations, useSharesQuery } from '@/lib/subsonic/queries';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -10,8 +11,12 @@ export function SharesView() {
   const { remove } = useShareMutations();
 
   const copyLink = async (url: string) => {
-    await navigator.clipboard.writeText(url);
-    toast.success('Copied share URL');
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      toast.success('Copied share URL');
+    } else {
+      toast.error('Failed to copy share URL');
+    }
   };
 
   return (

@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, Share2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { copyTextToClipboard } from '@/lib/utils';
 import {
   Dialog,
   DialogContent,
@@ -31,33 +32,67 @@ export function CreateShareDialog({
   const [expiryDays, setExpiryDays] = useState('7');
   const [createdUrl, setCreatedUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, []);
+
+  const resetDialogState = useCallback(() => {
+    setDescription(defaultDescription ?? '');
+    setCreatedUrl(null);
+    setCopied(false);
+    clearCopyTimer();
+  }, [defaultDescription, clearCopyTimer]);
+
+  useEffect(() => {
+    resetDialogState();
+  }, [open, resetDialogState]);
+
+  useEffect(() => clearCopyTimer, [clearCopyTimer]);
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) {
+      resetDialogState();
+    }
+    onOpenChange(next);
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const days = Number(expiryDays);
     const expires = days > 0 ? Date.now() + days * 24 * 60 * 60 * 1000 : undefined;
-    const share = await create.mutateAsync({ ids: itemIds, description: description.trim() || undefined, expires });
-    if (share?.url) {
-      setCreatedUrl(share.url);
+    try {
+      const share = await create.mutateAsync({ ids: itemIds, description: description.trim() || undefined, expires });
+      if (share?.url) {
+        setCreatedUrl(share.url);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to create share link');
     }
   };
 
   const handleCopy = async () => {
     if (!createdUrl) return;
-    await navigator.clipboard.writeText(createdUrl);
+    const ok = await copyTextToClipboard(createdUrl);
+    if (!ok) {
+      toast.error('Failed to copy share URL');
+      return;
+    }
     setCopied(true);
     toast.success('Share URL copied');
-    setTimeout(() => setCopied(false), 2000);
+    clearCopyTimer();
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 2000);
   };
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) setCreatedUrl(null);
-        onOpenChange(next);
-      }}
-    >
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -78,7 +113,7 @@ export function CreateShareDialog({
               </Button>
             </div>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
                 Done
               </Button>
             </DialogFooter>
@@ -111,7 +146,7 @@ export function CreateShareDialog({
               </Field>
             </FieldGroup>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
                 Cancel
               </Button>
               <Button type="submit" disabled={create.isPending}>
