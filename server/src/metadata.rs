@@ -428,6 +428,8 @@ pub fn build_ytdlp_args(
         "download:PROGRESS|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".to_string(),
         "--print".to_string(),
         "after_move:FINAL_PATH|%(filepath)s".to_string(),
+        "--print".to_string(),
+        "after_move:CHANNEL_META|%(channel_url)s|%(uploader_url)s|%(channel)s|%(uploader)s".to_string(),
         "-x".to_string(),
     ];
 
@@ -670,6 +672,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "en.*,-live_chat"));
         assert!(args.iter().any(|a| a == "lrc"));
         assert!(args.iter().any(|a| a == "--sponsorblock-remove"));
+        assert!(args.iter().any(|a| a == "after_move:FINAL_PATH|%(filepath)s"));
+        assert!(args
+            .iter()
+            .any(|a| a == "after_move:CHANNEL_META|%(channel_url)s|%(uploader_url)s|%(channel)s|%(uploader)s"));
         assert_eq!(args.last().unwrap(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
 
         let explicit = build_ytdlp_args(

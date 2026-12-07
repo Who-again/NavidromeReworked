@@ -23,6 +23,7 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 ];
 
 const FOLDER_ART_BASES: &[&str] = &["cover", "folder", "front", "album"];
+const ARTIST_ART_BASES: &[&str] = &["artist"];
 const FOLDER_ART_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +95,10 @@ impl LibraryScanner {
 
     pub fn music_library_path(&self) -> &Path {
         &self.music_library_path
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
     }
 
     pub async fn status(&self) -> ScanStatusSnapshot {
@@ -215,6 +220,15 @@ impl LibraryScanner {
     }
 }
 
+struct PendingScanFile {
+    abs_path: PathBuf,
+    rel_str: String,
+    size: u64,
+    mtime_ms: i64,
+    folder_art: Option<String>,
+    artist_art: Option<String>,
+}
+
 fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, usize), String> {
     if !root.exists() {
         return Ok(db.commit_scan_changes(&[], &HashSet::new(), false)?
@@ -223,8 +237,9 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
 
     let existing = db.existing_song_signatures()?;
     let mut seen_rel_paths = HashSet::new();
-    let mut to_parse: Vec<(PathBuf, String, u64, i64, Option<String>)> = Vec::new();
+    let mut to_parse: Vec<PendingScanFile> = Vec::new();
     let mut folder_art_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut artist_art_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -276,6 +291,13 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
                 .clone(),
             None => None,
         };
+        let artist_art = match abs_path.parent() {
+            Some(parent) => artist_art_cache
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| find_artist_art_rel(root, parent))
+                .clone(),
+            None => None,
+        };
 
         let unchanged = existing
             .get(&rel_str)
@@ -283,19 +305,35 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
                 prev.size == size
                     && prev.mtime_ms == mtime_ms
                     && prev.folder_art_path == folder_art
+                    && prev.artist_art_path == artist_art
             })
             .unwrap_or(false);
         if unchanged {
             continue;
         }
 
-        to_parse.push((abs_path.to_path_buf(), rel_str, size, mtime_ms, folder_art));
+        let _ = (size, mtime_ms, rel_str);
+        to_parse.push(PendingScanFile {
+            abs_path: abs_path.to_path_buf(),
+            rel_str: String::new(),
+            size,
+            mtime_ms,
+            folder_art,
+            artist_art,
+        });
     }
 
     let parsed: Vec<UpsertTrackData> = to_parse
         .par_iter()
-        .filter_map(|(abs_path, _rel, _size, _mtime, folder_art)| {
-            parse_audio_file(root, abs_path, folder_art.clone()).ok()
+        .filter_map(|item| {
+            let _ = (&item.rel_str, item.size, item.mtime_ms);
+            parse_audio_file_with_art(
+                root,
+                &item.abs_path,
+                item.folder_art.clone(),
+                Some(item.artist_art.clone()),
+            )
+            .ok()
         })
         .collect();
 
@@ -359,7 +397,7 @@ fn content_type_for_suffix(suffix: &str) -> &'static str {
     }
 }
 
-pub fn find_folder_art_rel(root: &Path, dir: &Path) -> Option<String> {
+fn find_matching_art_rel(root: &Path, dir: &Path, bases: &[&str]) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut best_rank: Option<(usize, PathBuf)> = None;
     for entry in entries.flatten() {
@@ -375,7 +413,7 @@ pub fn find_folder_art_rel(root: &Path, dir: &Path) -> Option<String> {
         };
         let stem_l = stem.to_ascii_lowercase();
         let ext_l = ext.to_ascii_lowercase();
-        let Some(base_idx) = FOLDER_ART_BASES.iter().position(|b| *b == stem_l) else {
+        let Some(base_idx) = bases.iter().position(|b| *b == stem_l) else {
             continue;
         };
         let Some(ext_idx) = FOLDER_ART_EXTS.iter().position(|e| *e == ext_l) else {
@@ -387,6 +425,24 @@ pub fn find_folder_art_rel(root: &Path, dir: &Path) -> Option<String> {
         }
     }
     best_rank.and_then(|(_, p)| p.strip_prefix(root).ok().map(normalize_rel_path))
+}
+
+pub fn find_folder_art_rel(root: &Path, dir: &Path) -> Option<String> {
+    find_matching_art_rel(root, dir, FOLDER_ART_BASES)
+}
+
+pub fn find_artist_art_rel(root: &Path, dir: &Path) -> Option<String> {
+    if dir != root && dir.starts_with(root) {
+        if let Some(found) = find_matching_art_rel(root, dir, ARTIST_ART_BASES) {
+            return Some(found);
+        }
+    }
+    if let Some(parent) = dir.parent() {
+        if parent != root && parent.starts_with(root) {
+            return find_matching_art_rel(root, parent, ARTIST_ART_BASES);
+        }
+    }
+    None
 }
 
 fn clean_opt(raw: Option<&str>) -> Option<String> {
@@ -436,6 +492,15 @@ pub fn parse_audio_file(
     abs_path: &Path,
     precomputed_folder_art: Option<String>,
 ) -> Result<UpsertTrackData, String> {
+    parse_audio_file_with_art(music_root, abs_path, precomputed_folder_art, None)
+}
+
+pub fn parse_audio_file_with_art(
+    music_root: &Path,
+    abs_path: &Path,
+    precomputed_folder_art: Option<String>,
+    precomputed_artist_art: Option<Option<String>>,
+) -> Result<UpsertTrackData, String> {
     let meta = std::fs::metadata(abs_path)
         .map_err(|e| format!("Failed to stat {}: {e}", abs_path.display()))?;
     let size = meta.len();
@@ -465,6 +530,10 @@ pub fn parse_audio_file(
     let folder_art_path = match precomputed_folder_art {
         Some(v) => Some(v),
         None => abs_path.parent().and_then(|d| find_folder_art_rel(music_root, d)),
+    };
+    let artist_art_path = match precomputed_artist_art {
+        Some(v) => v,
+        None => abs_path.parent().and_then(|d| find_artist_art_rel(music_root, d)),
     };
 
     let stem = abs_path
@@ -706,6 +775,7 @@ pub fn parse_audio_file(
         is_compilation,
         has_embedded_art,
         folder_art_path,
+        artist_art_path,
         cover_art_id,
         size,
         mtime_ms,
@@ -1137,6 +1207,72 @@ mod tests {
         let parsed = parse_audio_file(&base, &mp3_path, None).unwrap();
         assert_eq!(parsed.album_artist_name, "Unified Album Artist");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn discovers_artist_art_and_excludes_compilations() {
+        use lofty::tag::{ItemValue, Tag, TagExt, TagItem, TagType};
+
+        let base = std::env::temp_dir().join(format!("nd-scan-artist-art-{}", uuid::Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let music_root = base.join("music");
+        let solo_dir = music_root.join("Solo Artist").join("Solo Album");
+        let va_dir = music_root.join("Various Artists").join("Comp Album");
+        std::fs::create_dir_all(&solo_dir).unwrap();
+        std::fs::create_dir_all(&va_dir).unwrap();
+
+        // Root artist.jpg must be ignored
+        std::fs::write(music_root.join("artist.jpg"), b"root-ignored").unwrap();
+        // Solo artist folder art must be discovered
+        std::fs::write(music_root.join("Solo Artist").join("artist.jpg"), b"solo-art").unwrap();
+        // Compilation folder artist.jpg must NOT leak onto track artist
+        std::fs::write(music_root.join("Various Artists").join("artist.jpg"), b"va-art").unwrap();
+
+        let solo_mp3 = solo_dir.join("01 - Solo.mp3");
+        write_test_mp3(&solo_mp3);
+        let mut solo_tag = Tag::new(TagType::Id3v2);
+        solo_tag.set_title("Solo".to_string());
+        solo_tag.set_album("Solo Album".to_string());
+        solo_tag.set_artist("Solo Artist".to_string());
+        solo_tag.save_to_path(&solo_mp3, lofty::config::WriteOptions::default()).unwrap();
+
+        let va_mp3 = va_dir.join("01 - Guest.mp3");
+        write_test_mp3(&va_mp3);
+        let mut va_tag = Tag::new(TagType::Id3v2);
+        va_tag.set_title("Guest".to_string());
+        va_tag.set_album("Comp Album".to_string());
+        va_tag.set_artist("Comp Track Artist".to_string());
+        va_tag.insert(TagItem::new(
+            ItemKey::AlbumArtist,
+            ItemValue::Text("Various Artists".to_string()),
+        ));
+        va_tag.insert(TagItem::new(
+            ItemKey::FlagCompilation,
+            ItemValue::Text("1".to_string()),
+        ));
+        va_tag.save_to_path(&va_mp3, lofty::config::WriteOptions::default()).unwrap();
+
+        assert_eq!(find_artist_art_rel(&music_root, &music_root), None);
+        assert_eq!(
+            find_artist_art_rel(&music_root, &solo_dir).as_deref(),
+            Some("Solo Artist/artist.jpg")
+        );
+
+        let db = Database::open(&data_dir).unwrap();
+        let scanner = LibraryScanner::new(db.clone(), music_root, EventBus::new());
+        scanner.run_full_scan().await.unwrap();
+
+        let solo_id = crate::db::deterministic_id("ar", "solo artist");
+        let solo_info = db.get_artist_art_info(&solo_id).unwrap().unwrap();
+        assert_eq!(solo_info.artist_image_path.as_deref(), Some("Solo Artist/artist.jpg"));
+
+        let comp_track_artist_id = crate::db::deterministic_id("ar", "comp track artist");
+        let comp_info = db.get_artist_art_info(&comp_track_artist_id).unwrap().unwrap();
+        assert_eq!(comp_info.artist_image_path, None);
+
+        drop(scanner);
+        drop(db);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

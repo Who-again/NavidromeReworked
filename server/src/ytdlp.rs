@@ -12,7 +12,8 @@ use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
 use url::{Host, Url};
 use uuid::Uuid;
 
-use crate::db::now_iso;
+use crate::artist_art::{ArtistArtService, CapturedChannelMeta};
+use crate::db::{deterministic_id, now_iso};
 use crate::metadata::{
     build_ytdlp_args, classify_youtube_url, clean_playlist_album_title, clean_uploader_name,
     clean_youtube_metadata_with_opts, resolve_output_directory, sanitize_path_segment,
@@ -852,6 +853,7 @@ pub struct YtdlpJobManager {
     internal_navidrome_url: Option<String>,
     scanner: Option<LibraryScanner>,
     event_bus: Option<EventBus>,
+    artist_art: Option<Arc<ArtistArtService>>,
 }
 
 impl YtdlpJobManager {
@@ -875,7 +877,13 @@ impl YtdlpJobManager {
             internal_navidrome_url,
             scanner: Some(scanner),
             event_bus: Some(event_bus),
+            artist_art: None,
         }
+    }
+
+    pub fn with_artist_art(mut self, artist_art: Arc<ArtistArtService>) -> Self {
+        self.artist_art = Some(artist_art);
+        self
     }
 
     pub async fn system_status(&self) -> YtdlpSystemStatus {
@@ -1108,6 +1116,7 @@ impl YtdlpJobManager {
         job_id: &str,
         trimmed: &str,
         found_path: &mut Option<String>,
+        channel_meta: &mut Option<CapturedChannelMeta>,
     ) {
         if let Some(rest) = trimmed.strip_prefix("PROGRESS|") {
             let mut parts = rest.split('|');
@@ -1147,6 +1156,25 @@ impl YtdlpJobManager {
             let p = rest.trim();
             if !p.is_empty() {
                 *found_path = Some(p.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("CHANNEL_META|") {
+            let clean_meta_field = |raw: Option<&str>| -> Option<String> {
+                let t = raw?.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("NA") || t.eq_ignore_ascii_case("None") {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            };
+            let mut parts = rest.splitn(4, '|');
+            let parsed = CapturedChannelMeta {
+                channel_url: clean_meta_field(parts.next()),
+                uploader_url: clean_meta_field(parts.next()),
+                channel: clean_meta_field(parts.next()),
+                uploader: clean_meta_field(parts.next()),
+            };
+            if parsed.channel_url.is_some() || parsed.uploader_url.is_some() {
+                *channel_meta = Some(parsed);
             }
         } else if trimmed.contains("[ExtractAudio]") || trimmed.contains("[ffmpeg]") {
             self.update_job_if_active(job_id, |j| {
@@ -1360,12 +1388,14 @@ impl YtdlpJobManager {
         });
 
         let mut detected_path: Option<String> = None;
+        let mut detected_channel_meta: Option<CapturedChannelMeta> = None;
         let manager_for_lines = self.clone();
         let job_id_lines = job_id.clone();
 
         let stdout_task = async {
             let out = stdout?;
             let mut found_path: Option<String> = None;
+            let mut channel_meta: Option<CapturedChannelMeta> = None;
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -1373,16 +1403,19 @@ impl YtdlpJobManager {
                     continue;
                 }
                 manager_for_lines
-                    .apply_stdout_line(&job_id_lines, trimmed, &mut found_path)
+                    .apply_stdout_line(&job_id_lines, trimmed, &mut found_path, &mut channel_meta)
                     .await;
             }
-            found_path
+            Some((found_path, channel_meta))
         };
 
         let mut cancelled_mid_run = false;
         tokio::select! {
-            p = stdout_task => {
-                detected_path = p;
+            res = stdout_task => {
+                if let Some((p, cm)) = res {
+                    detected_path = p;
+                    detected_channel_meta = cm;
+                }
             }
             _ = &mut cancel_rx => {
                 cancelled_mid_run = true;
@@ -1472,6 +1505,18 @@ impl YtdlpJobManager {
             &self.scanner,
         ) {
             if let Ok(indexed) = scanner.index_single_file(Path::new(final_path)).await {
+                if let (Some(artist_art), Some(meta)) =
+                    (self.artist_art.clone(), detected_channel_meta)
+                {
+                    let artist_name = indexed.artist.clone();
+                    let artist_id = deterministic_id("ar", &artist_name.to_ascii_lowercase());
+                    let db = scanner.db().clone();
+                    tokio::spawn(async move {
+                        artist_art
+                            .capture_from_youtube_import(&artist_id, &artist_name, &meta, &db)
+                            .await;
+                    });
+                }
                 if let Some(ref bus) = self.event_bus {
                     bus.emit(ServerEvent::TrackImported {
                         song_id: indexed.song_id,
@@ -1745,14 +1790,35 @@ mod tests {
         mgr.insert_test_job(job).await;
 
         let mut found_path = None;
-        mgr.apply_stdout_line("job-cancelled-1", "PROGRESS|55.0%|1.2MiB/s|00:05", &mut found_path)
-            .await;
-        mgr.apply_stdout_line("job-cancelled-1", "[ExtractAudio] Destination: x.opus", &mut found_path)
-            .await;
-        mgr.apply_stdout_line("job-cancelled-1", "[EmbedThumbnail] Adding thumbnail", &mut found_path)
-            .await;
-        mgr.apply_stdout_line("job-cancelled-1", "[Metadata] Adding metadata", &mut found_path)
-            .await;
+        let mut channel_meta = None;
+        mgr.apply_stdout_line(
+            "job-cancelled-1",
+            "PROGRESS|55.0%|1.2MiB/s|00:05",
+            &mut found_path,
+            &mut channel_meta,
+        )
+        .await;
+        mgr.apply_stdout_line(
+            "job-cancelled-1",
+            "[ExtractAudio] Destination: x.opus",
+            &mut found_path,
+            &mut channel_meta,
+        )
+        .await;
+        mgr.apply_stdout_line(
+            "job-cancelled-1",
+            "[EmbedThumbnail] Adding thumbnail",
+            &mut found_path,
+            &mut channel_meta,
+        )
+        .await;
+        mgr.apply_stdout_line(
+            "job-cancelled-1",
+            "[Metadata] Adding metadata",
+            &mut found_path,
+            &mut channel_meta,
+        )
+        .await;
         let updated = mgr
             .update_job_if_active("job-cancelled-1", |j| {
                 j.status = JobStatus::Processing;
@@ -2041,5 +2107,62 @@ mod tests {
         assert_eq!(mix_res.album_artist, None);
         assert_eq!(mix_res.items[0].album_artist, "Artist One");
         assert_eq!(mix_res.items[1].album_artist, "Artist Two");
+    }
+
+    #[tokio::test]
+    async fn apply_stdout_line_parses_channel_meta_and_normalizes_na() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-cmeta-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "yt-dlp".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        );
+        mgr.insert_test_job(DownloadJob {
+            id: "job-cmeta".to_string(),
+            owner_id: "u1".to_string(),
+            url: "https://www.youtube.com/watch?v=123".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: None,
+            album: "Album".to_string(),
+            title: "Song".to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+            status: JobStatus::Downloading,
+            stage: "Downloading".to_string(),
+            percent: 10.0,
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            created_at: 100,
+            updated_at: 100,
+        })
+        .await;
+
+        let mut found_path = None;
+        let mut channel_meta = None;
+        mgr.apply_stdout_line(
+            "job-cmeta",
+            "CHANNEL_META|https://www.youtube.com/@Djo|NA|Djo Music|None",
+            &mut found_path,
+            &mut channel_meta,
+        )
+        .await;
+
+        let parsed = channel_meta.expect("expected parsed channel meta");
+        assert_eq!(parsed.channel_url.as_deref(), Some("https://www.youtube.com/@Djo"));
+        assert_eq!(parsed.uploader_url, None);
+        assert_eq!(parsed.channel.as_deref(), Some("Djo Music"));
+        assert_eq!(parsed.uploader, None);
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 }

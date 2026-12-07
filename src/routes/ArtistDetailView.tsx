@@ -54,6 +54,7 @@ export function ArtistDetailView() {
 
   const albums = artist.album ?? [];
   const bioText = info?.biography ? stripHtmlToText(info.biography) : '';
+  const avatarSrc = info?.largeImageUrl ?? client?.getCoverArtUrl?.(artist.coverArt, 600);
 
   const handleArtistRadio = async () => {
     if (!client || topSongs.length === 0 || radioLoading) return;
@@ -79,7 +80,7 @@ export function ArtistDetailView() {
     <div className="space-y-8">
       <div className="flex flex-col gap-5 rounded-xl border border-border bg-card/60 p-6 sm:flex-row sm:items-center">
         <Avatar className="size-28 shrink-0 border border-border">
-          {info?.largeImageUrl && <AvatarImage src={info.largeImageUrl} alt={artist.name} className="object-cover" />}
+          {avatarSrc && <AvatarImage src={avatarSrc} alt={artist.name} className="object-cover" />}
           <AvatarFallback className="bg-secondary text-muted-foreground">
             <User className="size-10" />
           </AvatarFallback>

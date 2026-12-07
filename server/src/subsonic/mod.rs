@@ -13,6 +13,7 @@ use axum::routing::get;
 use axum::Router;
 use tokio::sync::RwLock;
 
+use crate::artist_art::ArtistArtService;
 use crate::auth::{AuthService, AuthenticatedUser};
 use crate::config::AppConfig;
 use crate::db::Database;
@@ -36,6 +37,7 @@ pub struct SubsonicState {
     pub scanner: LibraryScanner,
     pub event_bus: EventBus,
     pub config: AppConfig,
+    pub artist_art: Arc<ArtistArtService>,
     pub now_playing: Arc<RwLock<HashMap<String, NowPlayingEntry>>>,
 }
 
@@ -46,6 +48,7 @@ impl SubsonicState {
         scanner: LibraryScanner,
         event_bus: EventBus,
         config: AppConfig,
+        artist_art: Arc<ArtistArtService>,
     ) -> Self {
         Self {
             db,
@@ -53,6 +56,7 @@ impl SubsonicState {
             scanner,
             event_bus,
             config,
+            artist_art,
             now_playing: Arc::new(RwLock::new(HashMap::new())),
         }
     }

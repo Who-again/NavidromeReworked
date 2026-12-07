@@ -2398,6 +2398,7 @@ async fn task5_get_now_playing_future_timestamp_does_not_underflow() {
         is_compilation: false,
         has_embedded_art: false,
         folder_art_path: None,
+        artist_art_path: None,
         cover_art_id: None,
         size: 1024,
         mtime_ms: 1000,
@@ -2420,12 +2421,20 @@ async fn task5_get_now_playing_future_timestamp_does_not_underflow() {
         .commit_scan_changes(&[track], &std::collections::HashSet::new(), false)
         .unwrap();
 
+    let artist_art = std::sync::Arc::new(
+        navidrome_reworked_server::artist_art::ArtistArtService::new(
+            state.config.data_dir.clone(),
+            state.config.ytdlp_path.clone(),
+            false,
+        ),
+    );
     let sub_state = SubsonicState::new(
         state.db.clone(),
         state.auth.clone(),
         state.scanner.clone(),
         state.event_bus.clone(),
         state.config.clone(),
+        artist_art,
     );
     sub_state.now_playing.write().await.insert(
         format!("{}::FutureClient", user.id),
@@ -3274,4 +3283,199 @@ async fn createshare_validates_expires_timestamp_and_handles_zero_e2e() {
         "expires=0 should omit expires field, got: {:?}",
         share_obj.get("expires")
     );
+}
+
+fn create_solid_color_png(path: &Path, r: u8, g: u8, b: u8) {
+    let mut img = image::RgbImage::new(64, 64);
+    for px in img.pixels_mut() {
+        *px = image::Rgb([r, g, b]);
+    }
+    img.save(path).unwrap();
+}
+
+#[tokio::test]
+async fn artist_cover_art_priority_and_subsonic_compat_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for E2E tests");
+    let sandbox = TempDirGuard::new("nd-rust-artist-art-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let local_dir = music_dir.join("Local Portrait Artist").join("Album One");
+    let cached_dir = music_dir.join("Cached Portrait Artist").join("Album Two");
+    let fallback_dir = music_dir.join("Various Artists").join("Comp Album");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::create_dir_all(&cached_dir).unwrap();
+    std::fs::create_dir_all(&fallback_dir).unwrap();
+
+    let red_song_png = sandbox.path().join("red-song.png");
+    let green_saved_png = sandbox.path().join("green-saved.png");
+    let blue_local_jpg = music_dir.join("Local Portrait Artist").join("artist.jpg");
+    create_solid_color_png(&red_song_png, 220, 20, 20);
+    create_solid_color_png(&green_saved_png, 20, 220, 20);
+    {
+        let mut img = image::RgbImage::new(64, 64);
+        for px in img.pixels_mut() {
+            *px = image::Rgb([20, 20, 220]);
+        }
+        img.save(&blue_local_jpg).unwrap();
+    }
+
+    generate_fixture_mp3(
+        &local_dir.join("01 - Local Track.mp3"),
+        &red_song_png,
+        "Local Portrait Artist",
+        "Album One",
+        "Local Track",
+        "1",
+    );
+    generate_fixture_mp3(
+        &cached_dir.join("01 - Cached Track.mp3"),
+        &red_song_png,
+        "Cached Portrait Artist",
+        "Album Two",
+        "Cached Track",
+        "1",
+    );
+
+    // Compilation track with Various Artists as album_artist and song cover art
+    let va_mp3 = fallback_dir.join("01 - Comp Track.mp3");
+    generate_fixture_mp3(
+        &va_mp3,
+        &red_song_png,
+        "Guest Star",
+        "Comp Album",
+        "Comp Track",
+        "1",
+    );
+    {
+        use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Comp Track".to_string());
+        tag.set_album("Comp Album".to_string());
+        tag.set_artist("Guest Star".to_string());
+        tag.insert(TagItem::new(
+            ItemKey::AlbumArtist,
+            ItemValue::Text("Various Artists".to_string()),
+        ));
+        tag.insert(TagItem::new(
+            ItemKey::FlagCompilation,
+            ItemValue::Text("1".to_string()),
+        ));
+        tag.insert(TagItem::new(
+            ItemKey::TrackNumber,
+            ItemValue::Text("1".to_string()),
+        ));
+        let pic_bytes = std::fs::read(&red_song_png).unwrap();
+        let pic = lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Png),
+            None,
+            pic_bytes,
+        );
+        tag.push_picture(pic);
+        tag.save_to_path(&va_mp3, lofty::config::WriteOptions::default())
+            .unwrap();
+    }
+
+    let cfg = AppConfig::for_test(data_dir.clone(), music_dir.clone()).unwrap();
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    // Seed saved portrait in data/artists/<id>.img for both Local Portrait Artist (must lose to artist.jpg)
+    // and Cached Portrait Artist (must win over red song cover)
+    let artists_cache_dir = data_dir.join("artists");
+    std::fs::create_dir_all(&artists_cache_dir).unwrap();
+    let local_id = navidrome_reworked_server::db::deterministic_id("ar", "local portrait artist");
+    let cached_id = navidrome_reworked_server::db::deterministic_id("ar", "cached portrait artist");
+    let va_id = navidrome_reworked_server::db::deterministic_id("ar", "various artists");
+    std::fs::copy(&green_saved_png, artists_cache_dir.join(format!("{local_id}.img"))).unwrap();
+    std::fs::copy(&green_saved_png, artists_cache_dir.join(format!("{cached_id}.img"))).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. getArtists returns ar-... IDs as coverArt
+    let artists_res: Value = http
+        .get(format!("{base}/rest/getArtists.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut found_cover_arts = std::collections::HashMap::new();
+    for bucket in artists_res["subsonic-response"]["artists"]["index"]
+        .as_array()
+        .unwrap()
+    {
+        for ar in bucket["artist"].as_array().unwrap() {
+            found_cover_arts.insert(
+                ar["id"].as_str().unwrap().to_string(),
+                ar["coverArt"].as_str().unwrap().to_string(),
+            );
+        }
+    }
+    assert_eq!(found_cover_arts.get(&local_id), Some(&local_id));
+    assert_eq!(found_cover_arts.get(&cached_id), Some(&cached_id));
+    assert_eq!(found_cover_arts.get(&va_id), Some(&va_id));
+
+    let fetch_center_rgb = |id: &str| {
+        let http = http.clone();
+        let base = base.clone();
+        let id = id.to_string();
+        async move {
+            let mut qs = subsonic_qs("admin", "admin123", "json");
+            qs.push(("id".into(), id));
+            qs.push(("size".into(), "128".into()));
+            let resp = http
+                .get(format!("{base}/rest/getCoverArt.view"))
+                .query(&qs)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let bytes = resp.bytes().await.unwrap();
+            let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+            *img.get_pixel(img.width() / 2, img.height() / 2)
+        }
+    };
+
+    // 2. Priority 1: Local artist.jpg (blue) beats saved .img (green) and song cover (red)
+    let local_rgb = fetch_center_rgb(&local_id).await;
+    assert!(local_rgb[2] > 180 && local_rgb[0] < 60, "expected blue local artist.jpg, got {local_rgb:?}");
+
+    // 3. Priority 2: Saved data/artists/<id>.img (green) beats song cover (red)
+    let cached_rgb = fetch_center_rgb(&cached_id).await;
+    assert!(cached_rgb[1] > 180 && cached_rgb[0] < 60, "expected green saved portrait, got {cached_rgb:?}");
+
+    // 4. Priority 4: Various Artists falls back to song cover (red)
+    let va_rgb = fetch_center_rgb(&va_id).await;
+    assert!(va_rgb[0] > 180 && va_rgb[1] < 60, "expected red song fallback for VA, got {va_rgb:?}");
+
+    // 5. getArtistInfo2 emits sized small/medium/largeImageUrl pointing to id=ar-...
+    let mut ai_qs = subsonic_qs("admin", "admin123", "json");
+    ai_qs.push(("id".into(), cached_id.clone()));
+    let ai_res: Value = http
+        .get(format!("{base}/rest/getArtistInfo2.view"))
+        .query(&ai_qs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ai = &ai_res["subsonic-response"]["artistInfo2"];
+    let small = ai["smallImageUrl"].as_str().unwrap();
+    let medium = ai["mediumImageUrl"].as_str().unwrap();
+    let large = ai["largeImageUrl"].as_str().unwrap();
+    assert!(small.contains(&format!("id={cached_id}")) && small.contains("size=128"), "small={small}");
+    assert!(medium.contains(&format!("id={cached_id}")) && medium.contains("size=300"), "medium={medium}");
+    assert!(large.contains(&format!("id={cached_id}")) && large.contains("size=600"), "large={large}");
 }

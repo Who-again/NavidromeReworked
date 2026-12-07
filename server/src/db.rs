@@ -72,6 +72,14 @@ pub struct SongScanState {
     pub size: u64,
     pub mtime_ms: i64,
     pub folder_art_path: Option<String>,
+    pub artist_art_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtistArtInfo {
+    pub id: String,
+    pub name: String,
+    pub artist_image_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +363,7 @@ pub struct UpsertTrackData {
     pub is_compilation: bool,
     pub has_embedded_art: bool,
     pub folder_art_path: Option<String>,
+    pub artist_art_path: Option<String>,
     pub cover_art_id: Option<String>,
     pub size: u64,
     pub mtime_ms: i64,
@@ -462,6 +471,8 @@ impl Database {
                 name TEXT NOT NULL,
                 sort_name TEXT NOT NULL,
                 cover_art_id TEXT,
+                artist_image_path TEXT,
+                cached_artist_art INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -508,6 +519,7 @@ impl Database {
                 cover_art_id TEXT,
                 has_embedded_art INTEGER NOT NULL DEFAULT 0,
                 folder_art_path TEXT,
+                artist_art_path TEXT,
                 size INTEGER NOT NULL,
                 mtime_ms INTEGER NOT NULL,
                 content_type TEXT NOT NULL,
@@ -668,6 +680,24 @@ impl Database {
         let tx = conn
             .transaction()
             .map_err(|e| format!("Failed to start playlist migration tx: {e}"))?;
+        Self::ensure_column_exists(&tx, "artists", "artist_image_path", "TEXT")
+            .map_err(|e| format!("Failed to migrate artists.artist_image_path: {e}"))?;
+        Self::ensure_column_exists(
+            &tx,
+            "artists",
+            "cached_artist_art",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .map_err(|e| format!("Failed to migrate artists.cached_artist_art: {e}"))?;
+        Self::ensure_column_exists(&tx, "songs", "artist_art_path", "TEXT")
+            .map_err(|e| format!("Failed to migrate songs.artist_art_path: {e}"))?;
+        tx.execute(
+            "UPDATE artists
+             SET cover_art_id = id
+             WHERE cover_art_id IS NOT NULL AND cover_art_id NOT LIKE 'ar-%'",
+            [],
+        )
+        .map_err(|e| format!("Failed to migrate artist cover_art_id to ar- prefix: {e}"))?;
         tx.execute(
             "DELETE FROM playlist_tracks WHERE song_id NOT IN (SELECT id FROM songs)",
             [],
@@ -694,6 +724,23 @@ impl Database {
         }
         tx.commit()
             .map_err(|e| format!("Failed to commit playlist migration tx: {e}"))?;
+        Ok(())
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name.eq_ignore_ascii_case(column));
+        if !exists {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+        }
         Ok(())
     }
 
@@ -1313,7 +1360,7 @@ impl Database {
     pub fn existing_song_signatures(&self) -> Result<HashMap<String, SongScanState>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT path, size, mtime_ms, folder_art_path FROM songs")
+            .prepare("SELECT path, size, mtime_ms, folder_art_path, artist_art_path FROM songs")
             .map_err(|e| e.to_string())?;
         let mut map = HashMap::new();
         let rows = stmt
@@ -1324,6 +1371,7 @@ impl Database {
                         size: r.get::<_, i64>(1)?.max(0) as u64,
                         mtime_ms: r.get::<_, i64>(2)?,
                         folder_art_path: r.get::<_, Option<String>>(3)?,
+                        artist_art_path: r.get::<_, Option<String>>(4)?,
                     },
                 ))
             })
@@ -1447,6 +1495,7 @@ impl Database {
         t: &UpsertTrackData,
         now: &str,
     ) -> rusqlite::Result<()> {
+        let artist_initial_cover = t.cover_art_id.as_ref().map(|_| t.artist_id.as_str());
         tx.execute(
             "INSERT INTO artists (id, name, sort_name, cover_art_id, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -1459,12 +1508,14 @@ impl Database {
                 t.artist_id,
                 t.artist_name,
                 t.artist_sort_name,
-                t.cover_art_id,
+                artist_initial_cover,
                 now
             ],
         )?;
 
         if t.album_artist_id != t.artist_id {
+            let album_artist_initial_cover =
+                t.cover_art_id.as_ref().map(|_| t.album_artist_id.as_str());
             tx.execute(
                 "INSERT INTO artists (id, name, sort_name, cover_art_id, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -1477,7 +1528,7 @@ impl Database {
                     t.album_artist_id,
                     t.album_artist_name,
                     t.album_artist_sort_name,
-                    t.cover_art_id,
+                    album_artist_initial_cover,
                     now
                 ],
             )?;
@@ -1523,7 +1574,7 @@ impl Database {
                 album_id, album_name, artist_id, artist_name,
                 display_artist, display_album_artist, artists_json, album_artists_json,
                 track, disc_number, year, genre, genres_json,
-                cover_art_id, has_embedded_art, folder_art_path,
+                cover_art_id, has_embedded_art, folder_art_path, artist_art_path,
                 size, mtime_ms, content_type, suffix, duration,
                 bit_rate, bit_depth, sampling_rate, channel_count, bpm, comment,
                 rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak,
@@ -1533,11 +1584,11 @@ impl Database {
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26,
-                ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36,
-                ?37, ?37
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29, ?30, ?31, ?32, ?33,
+                ?34, ?35, ?36, ?37,
+                ?38, ?38
              )
              ON CONFLICT(path) DO UPDATE SET
                 parent_dir = excluded.parent_dir,
@@ -1559,6 +1610,7 @@ impl Database {
                 cover_art_id = excluded.cover_art_id,
                 has_embedded_art = excluded.has_embedded_art,
                 folder_art_path = excluded.folder_art_path,
+                artist_art_path = excluded.artist_art_path,
                 size = excluded.size,
                 mtime_ms = excluded.mtime_ms,
                 content_type = excluded.content_type,
@@ -1597,6 +1649,7 @@ impl Database {
                 t.cover_art_id,
                 t.has_embedded_art as i64,
                 t.folder_art_path,
+                t.artist_art_path,
                 t.size as i64,
                 t.mtime_ms,
                 t.content_type,
@@ -1645,10 +1698,30 @@ impl Database {
 
         tx.execute(
             "UPDATE artists SET
-                cover_art_id = COALESCE(
-                    (SELECT a.cover_art_id FROM albums a WHERE a.artist_id = artists.id AND a.cover_art_id IS NOT NULL LIMIT 1),
-                    (SELECT s.cover_art_id FROM songs s WHERE s.artist_id = artists.id AND s.cover_art_id IS NOT NULL LIMIT 1)
+                artist_image_path = (
+                    SELECT s.artist_art_path FROM songs s
+                    JOIN albums a ON a.id = s.album_id
+                    WHERE s.artist_id = artists.id
+                      AND a.artist_id = artists.id
+                      AND a.is_compilation = 0
+                      AND s.artist_art_path IS NOT NULL
+                    LIMIT 1
                 ),
+                cover_art_id = CASE
+                    WHEN artists.cached_artist_art = 1
+                      OR EXISTS (
+                          SELECT 1 FROM songs s
+                          JOIN albums a ON a.id = s.album_id
+                          WHERE s.artist_id = artists.id
+                            AND a.artist_id = artists.id
+                            AND a.is_compilation = 0
+                            AND s.artist_art_path IS NOT NULL
+                      )
+                      OR EXISTS (SELECT 1 FROM albums a WHERE a.artist_id = artists.id AND a.cover_art_id IS NOT NULL)
+                      OR EXISTS (SELECT 1 FROM songs s WHERE s.artist_id = artists.id AND s.cover_art_id IS NOT NULL)
+                    THEN artists.id
+                    ELSE NULL
+                END,
                 updated_at = ?1",
             params![now],
         )?;
@@ -1906,6 +1979,52 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    pub fn get_artist_art_info(&self, artist_id: &str) -> Result<Option<ArtistArtInfo>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, name, artist_image_path FROM artists WHERE id = ?1",
+            params![artist_id],
+            |r| {
+                Ok(ArtistArtInfo {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    artist_image_path: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_artist_cached_art(&self, artist_id: &str, has_cached: bool) -> Result<(), String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if has_cached {
+            conn.execute(
+                "UPDATE artists SET cached_artist_art = 1, cover_art_id = id, updated_at = ?2 WHERE id = ?1",
+                params![artist_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE artists SET
+                    cached_artist_art = 0,
+                    cover_art_id = CASE
+                        WHEN artist_image_path IS NOT NULL
+                          OR EXISTS (SELECT 1 FROM albums a WHERE a.artist_id = artists.id AND a.cover_art_id IS NOT NULL)
+                          OR EXISTS (SELECT 1 FROM songs s WHERE s.artist_id = artists.id AND s.cover_art_id IS NOT NULL)
+                        THEN artists.id
+                        ELSE NULL
+                    END,
+                    updated_at = ?2
+                 WHERE id = ?1",
+                params![artist_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn get_album_list(
         &self,
@@ -2121,7 +2240,9 @@ impl Database {
             } else if clean.starts_with("ar-") {
                 let sid = conn
                     .query_row(
-                        "SELECT id FROM songs WHERE artist_id = ?1 AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
+                        "SELECT id FROM songs
+                         WHERE (artist_id = ?1 OR album_id IN (SELECT id FROM albums WHERE artist_id = ?1))
+                           AND (has_embedded_art = 1 OR folder_art_path IS NOT NULL)
                          ORDER BY created_at DESC LIMIT 1",
                         params![clean],
                         |r| r.get(0),
@@ -3669,6 +3790,7 @@ mod tests {
             is_compilation: false,
             has_embedded_art: false,
             folder_art_path: None,
+            artist_art_path: None,
             cover_art_id: None,
             size: 1024,
             mtime_ms: 1000,
@@ -4158,6 +4280,62 @@ mod tests {
         assert_eq!(pq.position, Some(i64::MAX as u64));
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migration_upgrades_legacy_song_cover_art_on_artists_and_resolves_va_album_art() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-ar-mig-{}", uuid::Uuid::new_v4()));
+        {
+            let db = Database::open(&tmp).unwrap();
+            let mut track = make_test_track(
+                "va/comp/01.mp3",
+                "Track 1",
+                "Guest Artist",
+                "Guest Artist",
+                "Comp Album",
+                None,
+                "[]",
+            );
+            track.album_artist_id = deterministic_id("ar", "various artists");
+            track.album_artist_name = "Various Artists".to_string();
+            track.album_artist_sort_name = "various artists".to_string();
+            track.display_album_artist = "Various Artists".to_string();
+            track.is_compilation = true;
+            track.has_embedded_art = true;
+            track.cover_art_id = Some(track.song_id.clone());
+            track.album_id = deterministic_id("al", "various artists::comp album");
+
+            let va_id = track.album_artist_id.clone();
+            let song_id = track.song_id.clone();
+            let mut seen = HashSet::new();
+            seen.insert(track.rel_path.clone());
+            db.commit_scan_changes(&[track], &seen, true).unwrap();
+
+            // Simulate legacy DB row where artist.cover_art_id pointed to a song ID
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE artists SET cover_art_id = ?2 WHERE id = ?1",
+                params![va_id, song_id],
+            )
+            .unwrap();
+        }
+
+        // Re-opening Database must migrate legacy cover_art_id -> ar-... and resolve VA fallback
+        let reopened = Database::open(&tmp).unwrap();
+        let va_id = deterministic_id("ar", "various artists");
+        let va = reopened.get_artist("u", &va_id).unwrap().unwrap();
+        assert_eq!(va.cover_art.as_deref(), Some(va_id.as_str()));
+
+        match reopened.resolve_cover_art_song_id(&va_id, "u", true).unwrap() {
+            CoverArtSongLookup::Found { song, .. } => {
+                assert_eq!(song.id, deterministic_id("so", "va/comp/01.mp3"));
+                assert_eq!(song.album, "Comp Album");
+            }
+            other => panic!("expected VA album song fallback, got {other:?}"),
+        }
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -20,6 +20,7 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
 
+use crate::artist_art::ArtistArtService;
 use crate::db::{CoverArtSongLookup, Database, PlaylistCoverLookup, SongFileInfo};
 use crate::subsonic::response::{subsonic_error, ResponseFormat};
 
@@ -433,6 +434,7 @@ fn prune_cover_cache_to_limit(cache_dir: &Path, max_files: usize) {
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_get_cover_art(
     db: &Database,
+    artist_art: &ArtistArtService,
     music_root: &Path,
     data_dir: &Path,
     cover_id: &str,
@@ -449,6 +451,22 @@ pub async fn handle_get_cover_art(
 
     let trimmed = cover_id.trim();
     let clean_trimmed = trimmed.strip_prefix("mf-").unwrap_or(trimmed);
+    if clean_trimmed.starts_with("ar-") {
+        return serve_artist_cover_art(
+            db,
+            artist_art,
+            music_root,
+            &cache_dir,
+            clean_trimmed,
+            clamped_size,
+            &size_suffix,
+            user_id,
+            is_admin,
+            resp_format,
+        )
+        .await;
+    }
+
     let is_explicit_playlist = clean_trimmed.starts_with("pl-");
     if is_explicit_playlist {
         match db.resolve_playlist_cover_art_songs(trimmed, user_id, is_admin) {
@@ -523,6 +541,21 @@ pub async fn handle_get_cover_art(
         return subsonic_error(resp_format, 70, "Cover art not found");
     };
 
+    let short_cache = is_private_playlist || clean_trimmed.starts_with("ar-");
+    let (final_bytes, final_mime) =
+        resize_and_cache_cover(&cache_dir, &cache_key, raw_bytes, raw_mime, clamped_size).await;
+
+    image_response(final_bytes, final_mime, &cache_key, short_cache)
+}
+
+async fn resize_and_cache_cover(
+    cache_dir: &Path,
+    cache_key: &str,
+    raw_bytes: Vec<u8>,
+    raw_mime: &'static str,
+    clamped_size: Option<u32>,
+) -> (Vec<u8>, &'static str) {
+    let cache_path = cache_dir.join(cache_key);
     let (final_bytes, final_mime) = if let Some(target_px) = clamped_size {
         let raw_clone = raw_bytes.clone();
         let resized = tokio::task::spawn_blocking(move || resize_cover_jpeg(&raw_clone, target_px))
@@ -536,10 +569,104 @@ pub async fn handle_get_cover_art(
     } else {
         (raw_bytes, raw_mime)
     };
+    write_cover_cache_atomic(cache_dir, &cache_path, cache_key, &final_bytes).await;
+    (final_bytes, final_mime)
+}
 
-    write_cover_cache_atomic(&cache_dir, &cache_path, &cache_key, &final_bytes).await;
+#[allow(clippy::too_many_arguments)]
+async fn serve_artist_cover_art(
+    db: &Database,
+    artist_art: &ArtistArtService,
+    music_root: &Path,
+    cache_dir: &Path,
+    artist_id: &str,
+    clamped_size: Option<u32>,
+    size_suffix: &str,
+    user_id: &str,
+    is_admin: bool,
+    resp_format: &ResponseFormat,
+) -> Response {
+    let Ok(Some(artist)) = db.get_artist_art_info(artist_id) else {
+        return subsonic_error(resp_format, 70, "Cover art not found");
+    };
 
-    image_response(final_bytes, final_mime, &cache_key, is_private_playlist)
+    // Priority 1: Local artist.{jpg,jpeg,png,webp} in artist directory
+    if let Some(ref rel_path) = artist.artist_image_path {
+        if let Ok(abs_path) = safe_resolve_music_path(music_root, rel_path) {
+            if let Ok(meta) = tokio::fs::metadata(&abs_path).await {
+                if meta.is_file() {
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let cache_key = format!("arlocal_{artist_id}_{mtime_ms}_{size_suffix}");
+                    let cache_path = cache_dir.join(&cache_key);
+                    if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
+                        let mime = sniff_image_mime(&cached_bytes);
+                        return image_response(cached_bytes, mime, &cache_key, false);
+                    }
+                    if let Ok(raw_bytes) = tokio::fs::read(&abs_path).await {
+                        if !raw_bytes.is_empty() {
+                            let raw_mime = sniff_image_mime(&raw_bytes);
+                            let (final_bytes, final_mime) = resize_and_cache_cover(
+                                cache_dir,
+                                &cache_key,
+                                raw_bytes,
+                                raw_mime,
+                                clamped_size,
+                            )
+                            .await;
+                            return image_response(final_bytes, final_mime, &cache_key, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 2 & 3: Saved YouTube/Deezer portrait or on-demand Deezer fetch
+    if let Some((raw_bytes, mtime_ms)) = artist_art
+        .get_or_fetch_artist_image(&artist.id, &artist.name, db)
+        .await
+    {
+        let cache_key = format!("arimg_{artist_id}_{mtime_ms}_{size_suffix}");
+        let cache_path = cache_dir.join(&cache_key);
+        if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
+            let mime = sniff_image_mime(&cached_bytes);
+            return image_response(cached_bytes, mime, &cache_key, false);
+        }
+        let raw_mime = sniff_image_mime(&raw_bytes);
+        let (final_bytes, final_mime) =
+            resize_and_cache_cover(cache_dir, &cache_key, raw_bytes, raw_mime, clamped_size).await;
+        return image_response(final_bytes, final_mime, &cache_key, false);
+    }
+
+    // Priority 4: Fallback to artist's album/song cover art with short cache TTL
+    let song_info = match db.resolve_cover_art_song_id(artist_id, user_id, is_admin) {
+        Ok(CoverArtSongLookup::Found { song, .. }) => *song,
+        _ => return subsonic_error(resp_format, 70, "Cover art not found"),
+    };
+    let cache_key = format!("arfb_{}_{}_{}", song_info.id, song_info.mtime_ms, size_suffix);
+    let cache_path = cache_dir.join(&cache_key);
+    if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
+        let mime = sniff_image_mime(&cached_bytes);
+        return image_response(cached_bytes, mime, &cache_key, true);
+    }
+
+    let root_owned = music_root.to_path_buf();
+    let info_clone = song_info.clone();
+    let extracted = tokio::task::spawn_blocking(move || extract_raw_cover_bytes(&root_owned, &info_clone))
+        .await
+        .ok()
+        .flatten();
+    let Some((raw_bytes, raw_mime)) = extracted else {
+        return subsonic_error(resp_format, 70, "Cover art not found");
+    };
+    let (final_bytes, final_mime) =
+        resize_and_cache_cover(cache_dir, &cache_key, raw_bytes, raw_mime, clamped_size).await;
+    image_response(final_bytes, final_mime, &cache_key, true)
 }
 
 async fn serve_playlist_cover_collage(
@@ -759,14 +886,14 @@ fn image_response(
     bytes: Vec<u8>,
     mime: &'static str,
     etag: &str,
-    is_private_playlist: bool,
+    short_cache: bool,
 ) -> Response {
     let mut response = (StatusCode::OK, bytes).into_response();
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if is_private_playlist {
+        HeaderValue::from_static(if short_cache {
             "private, max-age=300"
         } else {
             "public, max-age=604800"

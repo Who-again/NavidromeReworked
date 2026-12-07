@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Request, State};
@@ -15,6 +16,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::artist_art::ArtistArtService;
 use crate::auth::{
     api_auth_middleware, auth_register_handler, auth_setup_handler, auth_status_handler,
     create_invite_handler, create_user_handler, delete_invite_handler, delete_user_handler,
@@ -285,6 +287,11 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         config.music_library_path.clone(),
         event_bus.clone(),
     );
+    let artist_art = Arc::new(ArtistArtService::new(
+        config.data_dir.clone(),
+        config.ytdlp_path.clone(),
+        config.artist_art_external_lookup,
+    ));
     let jobs = YtdlpJobManager::with_runtime(
         config.music_library_path.clone(),
         config.ytdlp_path.clone(),
@@ -292,7 +299,8 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         config.internal_navidrome_url.clone(),
         scanner.clone(),
         event_bus.clone(),
-    );
+    )
+    .with_artist_art(artist_art.clone());
 
     let state = AppState {
         config: config.clone(),
@@ -304,7 +312,14 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         jobs,
     };
 
-    let subsonic_state = SubsonicState::new(db, auth.clone(), scanner, event_bus, config.clone());
+    let subsonic_state = SubsonicState::new(
+        db,
+        auth.clone(),
+        scanner,
+        event_bus,
+        config.clone(),
+        artist_art,
+    );
 
     let protected_ytdlp = Router::new()
         .route("/status", get(status_handler))
@@ -424,6 +439,7 @@ mod tests {
             public_url: None,
             music_folder_name: "Music".to_string(),
             internal_navidrome_url: None,
+            artist_art_external_lookup: false,
         };
         let (_router, state) = build_app(config).unwrap();
 

@@ -7,6 +7,7 @@ use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
+use crate::artist_art::is_eligible_for_artist_avatar;
 use crate::auth::AuthenticatedUser;
 use crate::db::{
     normalize_sort_key, now_iso, ExpiresUpdate, PlaylistWriteError, ShareRecord, SubsonicAlbumDto,
@@ -54,6 +55,16 @@ fn bucket_letter(name: &str) -> String {
     match normalized.chars().next() {
         Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
         _ => "#".to_string(),
+    }
+}
+
+fn apply_artist_art_hint(state: &SubsonicState, artist: &mut SubsonicArtistDto) {
+    if artist.cover_art.is_none()
+        && state.config.artist_art_external_lookup
+        && is_eligible_for_artist_avatar(&artist.name)
+        && !state.artist_art.is_negatively_cached(&artist.id)
+    {
+        artist.cover_art = Some(artist.id.clone());
     }
 }
 
@@ -310,7 +321,10 @@ pub async fn handle_endpoint(
         }
 
         "getartists" => match state.db.get_all_artists(&user.id) {
-            Ok(artists) => {
+            Ok(mut artists) => {
+                for a in &mut artists {
+                    apply_artist_art_hint(state, a);
+                }
                 let indexes = group_artists_by_index(artists);
                 subsonic_ok(
                     format,
@@ -326,7 +340,10 @@ pub async fn handle_endpoint(
         },
 
         "getindexes" => match state.db.get_all_artists(&user.id) {
-            Ok(artists) => {
+            Ok(mut artists) => {
+                for a in &mut artists {
+                    apply_artist_art_hint(state, a);
+                }
                 let indexes = group_artists_by_index(artists);
                 subsonic_ok(
                     format,
@@ -347,7 +364,10 @@ pub async fn handle_endpoint(
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
             match state.db.get_artist(&user.id, id) {
-                Ok(Some(artist)) => subsonic_ok(format, json!({ "artist": artist })),
+                Ok(Some(mut artist)) => {
+                    apply_artist_art_hint(state, &mut artist);
+                    subsonic_ok(format, json!({ "artist": artist }))
+                }
                 Ok(None) => subsonic_error(format, 70, "Artist not found"),
                 Err(e) => subsonic_error(format, 0, e),
             }
@@ -358,41 +378,43 @@ pub async fn handle_endpoint(
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
             let count = params.get_usize("count").unwrap_or(12).clamp(1, 50);
-            let Ok(Some(artist)) = state.db.get_artist(&user.id, id) else {
+            let Ok(Some(mut artist)) = state.db.get_artist(&user.id, id) else {
                 return subsonic_error(format, 70, "Artist not found");
             };
-            let similar = state
+            apply_artist_art_hint(state, &mut artist);
+            let mut similar = state
                 .db
                 .get_similar_artists(&user.id, id, count)
                 .unwrap_or_default();
-            let cover_url = match (
-                artist.cover_art.as_ref(),
-                params.get_non_empty("u"),
-                params.get_non_empty("t"),
-                params.get_non_empty("s"),
-            ) {
-                (Some(cid), Some(u), Some(t), Some(s)) => {
-                    let base = resolve_public_base(state, headers);
-                    let mut qs = url::form_urlencoded::Serializer::new(String::new());
-                    qs.append_pair("id", cid)
-                        .append_pair("u", u)
-                        .append_pair("t", t)
-                        .append_pair("s", s)
-                        .append_pair("v", crate::subsonic::response::SUBSONIC_VERSION)
-                        .append_pair("c", crate::subsonic::response::SERVER_TYPE);
-                    Some(format!("{base}/rest/getCoverArt.view?{}", qs.finish()))
-                }
-                _ => None,
+            for sim in &mut similar {
+                apply_artist_art_hint(state, sim);
+            }
+            let build_sized_url = |cid: &str, u: &str, t: &str, s: &str, size_px: &str| {
+                let base = resolve_public_base(state, headers);
+                let mut qs = url::form_urlencoded::Serializer::new(String::new());
+                qs.append_pair("id", cid)
+                    .append_pair("size", size_px)
+                    .append_pair("u", u)
+                    .append_pair("t", t)
+                    .append_pair("s", s)
+                    .append_pair("v", crate::subsonic::response::SUBSONIC_VERSION)
+                    .append_pair("c", crate::subsonic::response::SERVER_TYPE);
+                format!("{base}/rest/getCoverArt.view?{}", qs.finish())
             };
             let mut info = Map::new();
             info.insert(
                 "biography".to_string(),
                 json!(format!("{} ({} albums in local library)", artist.name, artist.album_count)),
             );
-            if let Some(ref url) = cover_url {
-                info.insert("smallImageUrl".to_string(), json!(url));
-                info.insert("mediumImageUrl".to_string(), json!(url));
-                info.insert("largeImageUrl".to_string(), json!(url));
+            if let (Some(cid), Some(u), Some(t), Some(s)) = (
+                artist.cover_art.as_deref(),
+                params.get_non_empty("u"),
+                params.get_non_empty("t"),
+                params.get_non_empty("s"),
+            ) {
+                info.insert("smallImageUrl".to_string(), json!(build_sized_url(cid, u, t, s, "128")));
+                info.insert("mediumImageUrl".to_string(), json!(build_sized_url(cid, u, t, s, "300")));
+                info.insert("largeImageUrl".to_string(), json!(build_sized_url(cid, u, t, s, "600")));
             }
             info.insert("similarArtist".to_string(), json!(similar));
             let key = if endpoint == "getartistinfo" {
@@ -409,16 +431,17 @@ pub async fn handle_endpoint(
             };
             if id == "1" {
                 match state.db.get_all_artists(&user.id) {
-                    Ok(artists) => {
+                    Ok(mut artists) => {
                         let children: Vec<Value> = artists
-                            .into_iter()
+                            .iter_mut()
                             .map(|a| {
+                                apply_artist_art_hint(state, a);
                                 let mut obj = Map::new();
                                 obj.insert("id".to_string(), json!(a.id));
                                 obj.insert("parent".to_string(), json!("1"));
                                 obj.insert("title".to_string(), json!(a.name));
                                 obj.insert("isDir".to_string(), json!(true));
-                                if let Some(cover_art) = a.cover_art {
+                                if let Some(ref cover_art) = a.cover_art {
                                     obj.insert("coverArt".to_string(), json!(cover_art));
                                 }
                                 obj.insert("artist".to_string(), json!(a.name));
@@ -634,7 +657,10 @@ pub async fn handle_endpoint(
                 song_count,
                 song_offset,
             ) {
-                Ok((artists, albums, songs)) => {
+                Ok((mut artists, albums, songs)) => {
+                    for a in &mut artists {
+                        apply_artist_art_hint(state, a);
+                    }
                     if endpoint == "search2" {
                         let album_children: Vec<Value> = albums.into_iter().map(album_to_v1_child).collect();
                         subsonic_ok(
@@ -688,7 +714,10 @@ pub async fn handle_endpoint(
         }
 
         "getstarred" | "getstarred2" => match state.db.get_starred(&user.id) {
-            Ok((artists, albums, songs)) => {
+            Ok((mut artists, albums, songs)) => {
+                for a in &mut artists {
+                    apply_artist_art_hint(state, a);
+                }
                 if endpoint == "getstarred" {
                     let album_children: Vec<Value> = albums.into_iter().map(album_to_v1_child).collect();
                     subsonic_ok(
@@ -1153,6 +1182,7 @@ pub async fn handle_endpoint(
             let size = params.get_u32("size");
             handle_get_cover_art(
                 &state.db,
+                &state.artist_art,
                 &state.config.music_library_path,
                 &state.config.data_dir,
                 id,
@@ -1335,14 +1365,20 @@ mod tests {
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&music_dir).unwrap();
 
-        let cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+        let cfg = AppConfig::for_test(data_dir.clone(), music_dir).unwrap();
         let (_app, app_state) = build_app(cfg).unwrap();
+        let artist_art = std::sync::Arc::new(crate::artist_art::ArtistArtService::new(
+            data_dir,
+            app_state.config.ytdlp_path.clone(),
+            false,
+        ));
         let state = SubsonicState::new(
             app_state.db,
             app_state.auth,
             app_state.scanner,
             app_state.event_bus,
             app_state.config,
+            artist_art,
         );
 
         let mut headers = HeaderMap::new();

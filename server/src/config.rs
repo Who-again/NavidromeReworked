@@ -20,6 +20,7 @@ pub struct AppConfig {
     pub public_url: Option<String>,
     pub music_folder_name: String,
     pub internal_navidrome_url: Option<String>,
+    pub artist_art_external_lookup: bool,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -134,6 +135,10 @@ impl AppConfig {
         let music_folder_name =
             non_empty_env("MUSIC_FOLDER_NAME").unwrap_or_else(|| "Music".to_string());
         let internal_navidrome_url = non_empty_env("NAVIDROME_INTERNAL_URL");
+        let artist_art_external_lookup = !matches!(
+            non_empty_env("ARTIST_ART_EXTERNAL_LOOKUP"),
+            Some(v) if v.eq_ignore_ascii_case("false") || v == "0"
+        );
 
         Ok(Self {
             port,
@@ -151,6 +156,7 @@ impl AppConfig {
             public_url,
             music_folder_name,
             internal_navidrome_url,
+            artist_art_external_lookup,
         })
     }
 
@@ -172,6 +178,7 @@ impl AppConfig {
             public_url: None,
             music_folder_name: "Music".to_string(),
             internal_navidrome_url: None,
+            artist_art_external_lookup: false,
         })
     }
 }
