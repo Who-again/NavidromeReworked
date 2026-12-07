@@ -621,9 +621,16 @@ pub fn parse_audio_file(
                     } else if (ku == "COMPILATION" || ku == "TCMP") && !is_compilation {
                         let t = val.trim();
                         is_compilation = t == "1" || t.eq_ignore_ascii_case("true");
-                    } else if ku == "ALBUMARTIST" && album_artist_list.is_empty() {
-                        if let Some(c) = clean_opt(Some(val)) {
-                            album_artist_list.push(c);
+                    } else if matches!(
+                        ku.as_str(),
+                        "ALBUMARTIST" | "ALBUM_ARTIST" | "ALBUM ARTIST"
+                    ) && album_artist_list.is_empty()
+                    {
+                        for part in val.split(';') {
+                            let pt = part.trim();
+                            if !pt.is_empty() && !album_artist_list.iter().any(|x| x == pt) {
+                                album_artist_list.push(pt.to_string());
+                            }
                         }
                     }
                 }
@@ -1031,6 +1038,104 @@ mod tests {
         assert!(err_res.is_err());
         assert!(!scanner.scanning_flag.load(Ordering::SeqCst));
         assert!(!scanner.status().await.scanning);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn write_test_mp3(path: &Path) {
+        let mut frame = vec![0xFFu8, 0xFB, 0x90, 0x00];
+        frame.resize(417, 0);
+        let mut mp3_bytes = Vec::with_capacity(417 * 5);
+        for _ in 0..5 {
+            mp3_bytes.extend_from_slice(&frame);
+        }
+        std::fs::write(path, &mp3_bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn groups_multi_artist_tracks_with_shared_album_artist_into_one_album() {
+        use lofty::tag::{ItemValue, Tag, TagExt, TagItem, TagType};
+
+        let base = std::env::temp_dir().join(format!("nd-scan-album-group-{}", uuid::Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let music_root = base.join("music");
+        let album_dir = music_root.join("Various Artists").join("Album A");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let db = Database::open(&data_dir).unwrap();
+        let user = db.create_user("tester", "enc", None, true).unwrap();
+        let scanner = LibraryScanner::new(db.clone(), music_root, EventBus::new());
+
+        for (idx, (artist, title)) in [
+            ("Artist 1", "Song 1"),
+            ("Artist 2", "Song 2"),
+            ("Artist 3", "Song 3"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mp3_path = album_dir.join(format!("{title}.mp3"));
+            write_test_mp3(&mp3_path);
+            let mut tag = Tag::new(TagType::Id3v2);
+            tag.set_title((*title).to_string());
+            tag.set_album("Album A".to_string());
+            tag.set_artist((*artist).to_string());
+            tag.set_track((idx + 1) as u32);
+            tag.insert(TagItem::new(
+                ItemKey::AlbumArtist,
+                ItemValue::Text("Various Artists".to_string()),
+            ));
+            tag.save_to_path(&mp3_path, lofty::config::WriteOptions::default())
+                .unwrap();
+
+            scanner.index_single_file(&mp3_path).await.unwrap();
+        }
+
+        let albums = db
+            .get_album_list(&user.id, "newest", 50, 0, None, None, None)
+            .unwrap();
+        assert_eq!(albums.len(), 1, "expected exactly 1 grouped album, got {albums:?}");
+        assert_eq!(albums[0].name, "Album A");
+        assert_eq!(albums[0].artist.as_deref(), Some("Various Artists"));
+        assert_eq!(albums[0].song_count, 3);
+
+        let full_album = db.get_album(&user.id, &albums[0].id).unwrap().unwrap();
+        let songs = full_album.song.unwrap();
+        assert_eq!(songs.len(), 3);
+        let song_artists: Vec<_> = songs.iter().filter_map(|s| s.artist.as_deref()).collect();
+        assert_eq!(song_artists, vec!["Artist 1", "Artist 2", "Artist 3"]);
+
+        drop(scanner);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_unknown_album_artist_variants() {
+        use lofty::id3::v2::{ExtendedTextFrame, Frame, Id3v2Tag};
+        use lofty::tag::TagExt;
+        use lofty::TextEncoding;
+
+        let base = std::env::temp_dir().join(format!("nd-scan-aa-var-{}", uuid::Uuid::new_v4()));
+        let album_dir = base.join("Dir Artist").join("Album X");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let mp3_path = album_dir.join("01 - Track.mp3");
+        write_test_mp3(&mp3_path);
+
+        let mut tag = Id3v2Tag::default();
+        tag.set_title("Track".to_string());
+        tag.set_album("Album X".to_string());
+        tag.set_artist("Track Artist".to_string());
+        tag.insert(Frame::UserText(ExtendedTextFrame::new(
+            TextEncoding::UTF8,
+            "ALBUM_ARTIST".to_string(),
+            "Unified Album Artist".to_string(),
+        )));
+        tag.save_to_path(&mp3_path, lofty::config::WriteOptions::default())
+            .unwrap();
+
+        let parsed = parse_audio_file(&base, &mp3_path, None).unwrap();
+        assert_eq!(parsed.album_artist_name, "Unified Album Artist");
 
         let _ = std::fs::remove_dir_all(&base);
     }

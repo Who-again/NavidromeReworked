@@ -24,6 +24,7 @@ export interface YtdlpSearchCandidate {
   duration?: number;
   thumbnail?: string;
   artist: string;
+  albumArtist?: string;
   album: string;
   title: string;
   trackNumber?: number;
@@ -32,6 +33,7 @@ export interface YtdlpSearchCandidate {
 export interface YtdlpInspectResult {
   isPlaylist: boolean;
   playlistTitle?: string;
+  albumArtist?: string;
   mode: 'single' | 'playlist';
   hasPlaylist: boolean;
   isAutoMix: boolean;
@@ -45,6 +47,7 @@ export interface YtdlpDownloadJob {
   id: string;
   url: string;
   artist: string;
+  albumArtist?: string;
   album: string;
   title: string;
   trackNumber?: number;
@@ -118,6 +121,7 @@ export function clearFinishedYtdlpJobs(): Promise<{ cleared: number }> {
 export function enqueueYtdlpDownload(payload: {
   url: string;
   artist: string;
+  albumArtist?: string;
   album: string;
   title: string;
   trackNumber?: number;

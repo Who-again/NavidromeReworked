@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use crate::db::now_iso;
 use crate::metadata::{
-    build_ytdlp_args, classify_youtube_url, clean_playlist_album_title, clean_youtube_metadata,
-    resolve_output_directory, sanitize_path_segment, YtdlpMetadataOverrides, YtdlpPresetOptions,
+    build_ytdlp_args, classify_youtube_url, clean_playlist_album_title, clean_uploader_name,
+    clean_youtube_metadata_with_opts, resolve_output_directory, sanitize_path_segment,
+    YouTubeUrlInfo, YtdlpMetadataOverrides, YtdlpPresetOptions,
 };
 use crate::plugins::{EventBus, ServerEvent};
 use crate::scanner::LibraryScanner;
@@ -42,6 +43,7 @@ pub struct SearchCandidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     pub artist: String,
+    pub album_artist: String,
     pub album: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +56,8 @@ pub struct InspectResult {
     pub is_playlist: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playlist_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
     pub mode: &'static str,
     pub has_playlist: bool,
     pub is_auto_mix: bool,
@@ -80,6 +84,8 @@ pub struct DownloadJob {
     pub owner_id: String,
     pub url: String,
     pub artist: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
     pub album: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,12 +142,15 @@ struct RawYtdlpItem {
     uploader: Option<String>,
     channel: Option<String>,
     artist: Option<String>,
+    album_artist: Option<String>,
     album: Option<String>,
     track: Option<String>,
     duration: Option<f64>,
     thumbnail: Option<String>,
     thumbnails: Option<Vec<RawThumbnail>>,
     playlist_title: Option<String>,
+    playlist_uploader: Option<String>,
+    playlist_channel: Option<String>,
     playlist_index: Option<u32>,
 }
 
@@ -330,6 +339,10 @@ fn map_raw_item(
     fallback_url: Option<&str>,
     fallback_album: Option<&str>,
 ) -> SearchCandidate {
+    let has_explicit_artist = item.artist.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_explicit_track = item.track.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let allow_dash_split = !(has_explicit_artist && has_explicit_track);
+
     let raw_title = item
         .track
         .as_deref()
@@ -344,7 +357,16 @@ fn map_raw_item(
         .map(str::to_string);
 
     let album_hint = item.album.as_deref().or(fallback_album);
-    let cleaned = clean_youtube_metadata(&raw_title, uploader.as_deref(), album_hint);
+    let cleaned =
+        clean_youtube_metadata_with_opts(&raw_title, uploader.as_deref(), album_hint, allow_dash_split);
+    let explicit_album_artist = item
+        .album_artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clean_uploader_name(Some(s)))
+        .filter(|s| !s.eq_ignore_ascii_case("Unknown Artist"));
+    let album_artist = explicit_album_artist.unwrap_or_else(|| cleaned.artist.clone());
 
     let resolved_url = item
         .webpage_url
@@ -368,9 +390,169 @@ fn map_raw_item(
         duration: item.duration,
         thumbnail,
         artist: cleaned.artist,
+        album_artist,
         album: cleaned.album,
         title: cleaned.title,
         track_number: item.playlist_index.filter(|&idx| idx > 0),
+    }
+}
+
+fn artist_matches_or_leads(track_artist: &str, candidate: &str) -> bool {
+    if track_artist.eq_ignore_ascii_case(candidate) {
+        return true;
+    }
+    let track_lower = track_artist.trim().to_ascii_lowercase();
+    let cand_lower = candidate.trim().to_ascii_lowercase();
+    let Some(rest) = track_lower.strip_prefix(&cand_lower) else {
+        return false;
+    };
+    const COLLAB_DELIMITERS: &[&str] = &[
+        " & ",
+        ", ",
+        " feat.",
+        " feat ",
+        " ft.",
+        " ft ",
+        " featuring ",
+        " x ",
+        " × ",
+        " / ",
+        " with ",
+        " (",
+    ];
+    COLLAB_DELIMITERS.iter().any(|delim| rest.starts_with(delim))
+}
+
+pub fn derive_playlist_album_artist(
+    items: &[SearchCandidate],
+    playlist_uploader: Option<&str>,
+) -> String {
+    let non_unknown: Vec<&str> = items
+        .iter()
+        .map(|item| item.artist.trim())
+        .filter(|artist| !artist.is_empty() && !artist.eq_ignore_ascii_case("Unknown Artist"))
+        .collect();
+
+    if non_unknown.is_empty() {
+        let cleaned = clean_uploader_name(playlist_uploader);
+        if !cleaned.is_empty()
+            && !cleaned.eq_ignore_ascii_case("Unknown Artist")
+            && !cleaned.eq_ignore_ascii_case("Release")
+        {
+            return cleaned;
+        }
+        return "Various Artists".to_string();
+    }
+
+    let first = non_unknown[0];
+    if non_unknown
+        .iter()
+        .all(|artist| artist.eq_ignore_ascii_case(first))
+    {
+        return first.to_string();
+    }
+
+    let mut seen = HashSet::new();
+    let mut best: Option<(&str, (usize, usize))> = None;
+
+    for &candidate in &non_unknown {
+        let key = candidate.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let mut covered_count = 0usize;
+        let mut exact_count = 0usize;
+        for &track_artist in &non_unknown {
+            if track_artist.eq_ignore_ascii_case(candidate) {
+                covered_count += 1;
+                exact_count += 1;
+            } else if artist_matches_or_leads(track_artist, candidate) {
+                covered_count += 1;
+            }
+        }
+        let score = (covered_count, exact_count);
+        if best.map(|(_, b_score)| score > b_score).unwrap_or(true) {
+            best = Some((candidate, score));
+        }
+    }
+
+    if let Some((winner, (covered_count, _))) = best {
+        if covered_count * 2 > non_unknown.len() {
+            return winner.to_string();
+        }
+    }
+
+    "Various Artists".to_string()
+}
+
+fn build_inspect_result(
+    parsed_items: Vec<RawYtdlpItem>,
+    safe_url: &str,
+    effective_mode: &'static str,
+    info: &YouTubeUrlInfo,
+) -> InspectResult {
+    let playlist_title = if effective_mode == "playlist" {
+        parsed_items
+            .iter()
+            .find_map(|i| i.playlist_title.clone().filter(|s| !s.trim().is_empty()))
+    } else {
+        None
+    };
+    let playlist_uploader = if effective_mode == "playlist" {
+        parsed_items.iter().find_map(|i| {
+            i.playlist_uploader
+                .clone()
+                .or_else(|| i.playlist_channel.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+    } else {
+        None
+    };
+    let fallback_album = if effective_mode == "playlist" {
+        clean_playlist_album_title(playlist_title.as_deref())
+    } else {
+        None
+    };
+
+    let mut items: Vec<SearchCandidate> = parsed_items
+        .into_iter()
+        .map(|raw| map_raw_item(raw, Some(safe_url), fallback_album.as_deref()))
+        .collect();
+
+    let album_artist = if effective_mode == "playlist" && items.len() > 1 {
+        let all_same_album = items
+            .first()
+            .map(|first| {
+                let target = first.album.trim();
+                !target.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| item.album.trim().eq_ignore_ascii_case(target))
+            })
+            .unwrap_or(false);
+        let has_shared_album = fallback_album.is_some() || all_same_album;
+        if has_shared_album {
+            let unified = derive_playlist_album_artist(&items, playlist_uploader.as_deref());
+            for item in &mut items {
+                item.album_artist = unified.clone();
+            }
+            Some(unified)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    InspectResult {
+        is_playlist: effective_mode == "playlist" && (items.len() > 1 || playlist_title.is_some()),
+        playlist_title,
+        album_artist,
+        mode: effective_mode,
+        has_playlist: info.has_playlist,
+        is_auto_mix: info.is_auto_mix,
+        is_album_playlist: info.is_album_playlist,
+        items,
     }
 }
 
@@ -471,31 +653,12 @@ pub async fn inspect_url(
         .filter_map(|line| serde_json::from_str::<RawYtdlpItem>(line).ok())
         .collect();
 
-    let playlist_title = if effective_mode == "playlist" {
-        parsed_items.first().and_then(|i| i.playlist_title.clone())
-    } else {
-        None
-    };
-    let fallback_album = if effective_mode == "playlist" {
-        clean_playlist_album_title(playlist_title.as_deref())
-    } else {
-        None
-    };
-
-    let items: Vec<SearchCandidate> = parsed_items
-        .into_iter()
-        .map(|raw| map_raw_item(raw, Some(&safe_url), fallback_album.as_deref()))
-        .collect();
-
-    Ok(InspectResult {
-        is_playlist: effective_mode == "playlist" && (items.len() > 1 || playlist_title.is_some()),
-        playlist_title,
-        mode: effective_mode,
-        has_playlist: info.has_playlist,
-        is_auto_mix: info.is_auto_mix,
-        is_album_playlist: info.is_album_playlist,
-        items,
-    })
+    Ok(build_inspect_result(
+        parsed_items,
+        &safe_url,
+        effective_mode,
+        &info,
+    ))
 }
 
 fn is_ytdlp_lang_sidecar(name: &str, stem: &str) -> bool {
@@ -667,6 +830,8 @@ async fn finalize_staged_download(
 pub struct EnqueueDownloadInput {
     pub url: String,
     pub artist: String,
+    #[serde(default)]
+    pub album_artist: Option<String>,
     pub album: String,
     pub title: String,
     pub track_number: Option<u32>,
@@ -774,6 +939,10 @@ impl YtdlpJobManager {
             owner_id,
             url: safe_url,
             artist: if artist.is_empty() { "Unknown Artist" } else { artist }.to_string(),
+            album_artist: input
+                .album_artist
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             album: if album.is_empty() { "Singles" } else { album }.to_string(),
             title: if title.is_empty() { "Untitled Track" } else { title }.to_string(),
             track_number: input.track_number,
@@ -1052,10 +1221,17 @@ impl YtdlpJobManager {
             return;
         }
 
+        let effective_album_artist = job_snapshot
+            .album_artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&job_snapshot.artist);
+
         let target_dir = match resolve_output_directory(
             &self.music_library_path,
             job_snapshot.options.organize_by_artist_album,
-            &job_snapshot.artist,
+            effective_album_artist,
             &job_snapshot.album,
             job_snapshot.custom_subfolder.as_deref(),
         ) {
@@ -1105,7 +1281,7 @@ impl YtdlpJobManager {
             title: job_snapshot.title.clone(),
             artist: job_snapshot.artist.clone(),
             album: job_snapshot.album.clone(),
-            album_artist: Some(job_snapshot.artist.clone()),
+            album_artist: Some(effective_album_artist.to_string()),
             track_number: job_snapshot.track_number,
         };
         let args = build_ytdlp_args(
@@ -1473,6 +1649,7 @@ mod tests {
         let make_input = |title: &str| EnqueueDownloadInput {
             url: "https://music.youtube.com/watch?v=123".to_string(),
             artist: "Artist".to_string(),
+            album_artist: None,
             album: "Album".to_string(),
             title: title.to_string(),
             track_number: None,
@@ -1548,6 +1725,7 @@ mod tests {
             owner_id: "u1".to_string(),
             url: "https://music.youtube.com/watch?v=123".to_string(),
             artist: "Artist".to_string(),
+            album_artist: None,
             album: "Album".to_string(),
             title: "Song".to_string(),
             track_number: None,
@@ -1610,6 +1788,7 @@ mod tests {
             owner_id: "u1".to_string(),
             url: "https://music.youtube.com/watch?v=123".to_string(),
             artist: "Artist".to_string(),
+            album_artist: None,
             album: "Album".to_string(),
             title: id.to_string(),
             track_number: None,
@@ -1705,5 +1884,162 @@ mod tests {
         assert!(!staging_dir.join("Track.en-orig.lrc").exists());
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    fn make_candidate(artist: &str, album: &str, title: &str) -> SearchCandidate {
+        SearchCandidate {
+            id: Uuid::new_v4().to_string(),
+            url: "https://music.youtube.com/watch?v=test".to_string(),
+            raw_title: title.to_string(),
+            uploader: Some(artist.to_string()),
+            duration: Some(180.0),
+            thumbnail: None,
+            artist: artist.to_string(),
+            album_artist: artist.to_string(),
+            album: album.to_string(),
+            title: title.to_string(),
+            track_number: None,
+        }
+    }
+
+    #[test]
+    fn derive_playlist_album_artist_handles_uniform_band_collabs_and_various() {
+        // Uniform single artist
+        let uniform = vec![
+            make_candidate("Artist A", "Album A", "Track 1"),
+            make_candidate("artist a", "Album A", "Track 2"),
+        ];
+        assert_eq!(derive_playlist_album_artist(&uniform, None), "Artist A");
+
+        // Band name containing '&' is not split
+        let band = vec![
+            make_candidate("Above & Beyond", "Group Therapy", "Track 1"),
+            make_candidate("Above & Beyond", "Group Therapy", "Track 2"),
+        ];
+        assert_eq!(derive_playlist_album_artist(&band, None), "Above & Beyond");
+
+        // Dominant artist (>50%) with feat. / & collaborations
+        let dominant = vec![
+            make_candidate("Artist A", "Album A", "Track 1"),
+            make_candidate("Artist A feat. Guest 1", "Album A", "Track 2"),
+            make_candidate("Artist A & Guest 2", "Album A", "Track 3"),
+            make_candidate("Guest 3", "Album A", "Track 4"),
+        ];
+        assert_eq!(derive_playlist_album_artist(&dominant, None), "Artist A");
+
+        // Diverse multi-artist playlist falls back to Various Artists even if uploader is set
+        let diverse = vec![
+            make_candidate("Artist 1", "Album A", "Track 1"),
+            make_candidate("Artist 2", "Album A", "Track 2"),
+            make_candidate("Artist 3", "Album A", "Track 3"),
+        ];
+        assert_eq!(
+            derive_playlist_album_artist(&diverse, Some("Some Channel")),
+            "Various Artists"
+        );
+
+        // Two-track equal split without majority -> Various Artists
+        let two_split = vec![
+            make_candidate("Artist 1", "Album A", "Track 1"),
+            make_candidate("Artist 2", "Album A", "Track 2"),
+        ];
+        assert_eq!(
+            derive_playlist_album_artist(&two_split, None),
+            "Various Artists"
+        );
+
+        // Unknown track artists with "Release - Topic" ignored -> Various Artists
+        let unknown_release = vec![
+            make_candidate("Unknown Artist", "Album A", "Track 1"),
+            make_candidate("Unknown Artist", "Album A", "Track 2"),
+        ];
+        assert_eq!(
+            derive_playlist_album_artist(&unknown_release, Some("Release - Topic")),
+            "Various Artists"
+        );
+        assert_eq!(
+            derive_playlist_album_artist(&unknown_release, Some("Artist Z - Topic")),
+            "Artist Z"
+        );
+    }
+
+    fn make_raw_item(
+        id: &str,
+        title: &str,
+        uploader: Option<&str>,
+        playlist_title: Option<&str>,
+        playlist_index: u32,
+    ) -> RawYtdlpItem {
+        RawYtdlpItem {
+            id: Some(id.to_string()),
+            url: None,
+            webpage_url: Some(format!("https://music.youtube.com/watch?v={id}")),
+            title: Some(title.to_string()),
+            uploader: uploader.map(str::to_string),
+            channel: None,
+            artist: None,
+            album_artist: None,
+            album: None,
+            track: None,
+            duration: Some(200.0),
+            thumbnail: None,
+            thumbnails: None,
+            playlist_title: playlist_title.map(str::to_string),
+            playlist_uploader: None,
+            playlist_channel: None,
+            playlist_index: Some(playlist_index),
+        }
+    }
+
+    #[test]
+    fn build_inspect_result_unifies_album_artist_for_albums_and_playlists_but_not_automix() {
+        // 1. Multi-artist playlist (PL...)
+        let pl_url = "https://www.youtube.com/playlist?list=PL123456";
+        let pl_info = classify_youtube_url(pl_url);
+        let pl_items = vec![
+            make_raw_item("v1", "Song 1", Some("Uploader 1 - Topic"), Some("Album A"), 1),
+            make_raw_item("v2", "Song 2", Some("Uploader 2 - Topic"), Some("Album A"), 2),
+            make_raw_item("v3", "Song 3", Some("Uploader 3 - Topic"), Some("Album A"), 3),
+        ];
+        let pl_res = build_inspect_result(pl_items, pl_url, "playlist", &pl_info);
+        assert_eq!(pl_res.album_artist.as_deref(), Some("Various Artists"));
+        assert_eq!(pl_res.items.len(), 3);
+        assert_eq!(pl_res.items[0].artist, "Uploader 1");
+        assert_eq!(pl_res.items[1].artist, "Uploader 2");
+        assert_eq!(pl_res.items[2].artist, "Uploader 3");
+        for item in &pl_res.items {
+            assert_eq!(item.album, "Album A");
+            assert_eq!(item.album_artist, "Various Artists");
+        }
+
+        // 2. YouTube Music album (OLAK5uy_...) with dominant artist, collab track, and - Topic dash title
+        let olak_url = "https://music.youtube.com/playlist?list=OLAK5uy_abc123";
+        let olak_info = classify_youtube_url(olak_url);
+        let olak_items = vec![
+            make_raw_item("a1", "Intro - Instrumental", Some("Artist A - Topic"), Some("Album - Album A"), 1),
+            make_raw_item("a2", "Main Song", Some("Artist A - Topic"), Some("Album - Album A"), 2),
+            make_raw_item("a3", "Collab Song", Some("Artist A & Guest - Topic"), Some("Album - Album A"), 3),
+        ];
+        let olak_res = build_inspect_result(olak_items, olak_url, "playlist", &olak_info);
+        assert_eq!(olak_res.album_artist.as_deref(), Some("Artist A"));
+        assert_eq!(olak_res.items[0].artist, "Artist A");
+        assert_eq!(olak_res.items[0].title, "Intro - Instrumental");
+        assert_eq!(olak_res.items[2].artist, "Artist A & Guest");
+        for item in &olak_res.items {
+            assert_eq!(item.album, "Album A");
+            assert_eq!(item.album_artist, "Artist A");
+        }
+
+        // 3. YouTube Auto-Mix (Mix - ...) keeps per-track album_artist = artist
+        let mix_url = "https://music.youtube.com/playlist?list=RDAMVMabc";
+        let mix_info = classify_youtube_url(mix_url);
+        let mix_items = vec![
+            make_raw_item("m1", "Track One", Some("Artist One - Topic"), Some("Mix - Track One"), 1),
+            make_raw_item("m2", "Track Two", Some("Artist Two - Topic"), Some("Mix - Track One"), 2),
+        ];
+        let mix_res = build_inspect_result(mix_items, mix_url, "playlist", &mix_info);
+        assert_eq!(mix_res.album_artist, None);
+        assert_eq!(mix_res.items[0].album_artist, "Artist One");
+        assert_eq!(mix_res.items[1].album_artist, "Artist Two");
     }
 }

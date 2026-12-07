@@ -124,7 +124,7 @@ const CHECKBOX_OPTIONS: {
   {
     key: 'organizeByArtistAlbum',
     label: 'Organize into Artist / Album Folders',
-    hint: 'Saves as <MusicLibrary>/<Artist>/<Album>/<TrackTitle>.ext',
+    hint: 'Saves as <MusicLibrary>/<AlbumArtist>/<Album>/<TrackTitle>.ext',
   },
   {
     key: 'autoScan',
@@ -183,6 +183,7 @@ export function ImporterView() {
   const [playlistTitle, setPlaylistTitle] = useState<string | null>(null);
   const [inspectMeta, setInspectMeta] = useState<InspectMetaState | null>(null);
   const [batchArtist, setBatchArtist] = useState('');
+  const [batchAlbumArtist, setBatchAlbumArtist] = useState('');
   const [batchAlbum, setBatchAlbum] = useState('');
   const [jobs, setJobs] = useState<YtdlpDownloadJob[]>([]);
   const [importingKeys, setImportingKeys] = useState<Set<string>>(() => new Set());
@@ -278,10 +279,12 @@ export function ImporterView() {
       });
       if (res.items.length > 1) {
         const first = res.items[0];
-        setBatchArtist(first?.artist ?? '');
+        setBatchAlbumArtist(res.albumArtist ?? '');
         setBatchAlbum(first?.album ?? '');
+        setBatchArtist('');
       } else {
         setBatchArtist('');
+        setBatchAlbumArtist('');
         setBatchAlbum('');
       }
       if (res.items.length === 0) toast.info('No media items found at URL');
@@ -308,10 +311,9 @@ export function ImporterView() {
     try {
       const res = await searchYtdlp(raw, 10);
       setCandidates(res.items.map((item, index) => ({ ...item, clientKey: `${item.id}-${index}` })));
-      if (res.items.length > 1) {
-        setBatchArtist(res.items[0]?.artist ?? '');
-        setBatchAlbum(res.items[0]?.album ?? '');
-      }
+      setBatchArtist('');
+      setBatchAlbumArtist('');
+      setBatchAlbum('');
       if (res.items.length === 0) toast.info('No results found');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Lookup failed');
@@ -326,12 +328,30 @@ export function ImporterView() {
 
   const handleApplyBatchTags = () => {
     const nextArtist = batchArtist.trim();
+    const nextAlbumArtist = batchAlbumArtist.trim();
     const nextAlbum = batchAlbum.trim();
-    if (!nextArtist && !nextAlbum) return;
+    if (!nextArtist && !nextAlbumArtist && !nextAlbum) return;
+
+    let resolvedAlbumArtist = nextAlbumArtist;
+    if (!resolvedAlbumArtist && nextArtist) {
+      resolvedAlbumArtist = nextArtist;
+    } else if (!resolvedAlbumArtist && nextAlbum) {
+      const distinctAlbumArtists = new Set(
+        candidates
+          .map((c) => (c.albumArtist?.trim() || c.artist.trim()).toLowerCase())
+          .filter(Boolean),
+      );
+      if (distinctAlbumArtists.size > 1) {
+        resolvedAlbumArtist = 'Various Artists';
+        setBatchAlbumArtist('Various Artists');
+      }
+    }
+
     setCandidates((prev) =>
       prev.map((c) => ({
         ...c,
         ...(nextArtist ? { artist: nextArtist } : {}),
+        ...(resolvedAlbumArtist ? { albumArtist: resolvedAlbumArtist } : {}),
         ...(nextAlbum ? { album: nextAlbum } : {}),
       })),
     );
@@ -346,6 +366,7 @@ export function ImporterView() {
       await enqueueYtdlpDownload({
         url: item.url,
         artist: item.artist,
+        albumArtist: item.albumArtist?.trim() || item.artist,
         album: item.album,
         title: item.title,
         trackNumber: item.trackNumber,
@@ -399,6 +420,7 @@ export function ImporterView() {
       await enqueueYtdlpDownload({
         url: job.url,
         artist: job.artist,
+        albumArtist: job.albumArtist,
         album: job.album,
         title: job.title,
         trackNumber: job.trackNumber,
@@ -589,19 +611,19 @@ export function ImporterView() {
 
               {candidates.length > 1 && (
                 <div className="grid grid-cols-1 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 sm:grid-cols-12 sm:items-end">
-                  <div className="space-y-1 sm:col-span-4">
-                    <Label htmlFor="batch-artist" className="text-[10px] text-muted-foreground">
-                      Batch Artist
+                  <div className="space-y-1 sm:col-span-3">
+                    <Label htmlFor="batch-album-artist" className="text-[10px] text-muted-foreground">
+                      Batch Album Artist
                     </Label>
                     <Input
-                      id="batch-artist"
-                      value={batchArtist}
-                      onChange={(e) => setBatchArtist(e.target.value)}
-                      placeholder="Set artist for all"
+                      id="batch-album-artist"
+                      value={batchAlbumArtist}
+                      onChange={(e) => setBatchAlbumArtist(e.target.value)}
+                      placeholder="Set album artist"
                       className="h-7 text-xs"
                     />
                   </div>
-                  <div className="space-y-1 sm:col-span-5">
+                  <div className="space-y-1 sm:col-span-4">
                     <Label htmlFor="batch-album" className="text-[10px] text-muted-foreground">
                       Batch Album
                     </Label>
@@ -613,10 +635,22 @@ export function ImporterView() {
                       className="h-7 text-xs"
                     />
                   </div>
+                  <div className="space-y-1 sm:col-span-3">
+                    <Label htmlFor="batch-artist" className="text-[10px] text-muted-foreground">
+                      Batch Track Artist
+                    </Label>
+                    <Input
+                      id="batch-artist"
+                      value={batchArtist}
+                      onChange={(e) => setBatchArtist(e.target.value)}
+                      placeholder="Override track artist"
+                      className="h-7 text-xs"
+                    />
+                  </div>
                   <Button
                     size="sm"
                     variant="secondary"
-                    className="h-7 text-xs sm:col-span-3"
+                    className="h-7 text-xs sm:col-span-2"
                     onClick={handleApplyBatchTags}
                   >
                     Apply to All
@@ -660,7 +694,7 @@ export function ImporterView() {
                             </Button>
                           </div>
 
-                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                             <div className="space-y-1">
                               <Label htmlFor={`artist-${item.clientKey}`} className="text-[10px] text-muted-foreground">
                                 Artist
@@ -669,7 +703,45 @@ export function ImporterView() {
                                 id={`artist-${item.clientKey}`}
                                 name="artist"
                                 value={item.artist}
-                                onChange={(e) => updateCandidate(item.clientKey, { artist: e.target.value })}
+                                onChange={(e) => {
+                                  const nextArtist = e.target.value;
+                                  const prevAlbumArtist = item.albumArtist?.trim() ?? '';
+                                  const prevArtist = item.artist.trim();
+                                  const hasSharedMultiTrackAlbumArtist =
+                                    candidates.length > 1 &&
+                                    Boolean(
+                                      inspectMeta?.mode === 'playlist' ||
+                                        batchAlbumArtist.trim() ||
+                                        (prevAlbumArtist &&
+                                          candidates.every(
+                                            (c) =>
+                                              (c.albumArtist?.trim() || c.artist.trim()).toLowerCase() ===
+                                              prevAlbumArtist.toLowerCase(),
+                                          )),
+                                    );
+                                  const shouldSyncAlbumArtist =
+                                    !hasSharedMultiTrackAlbumArtist &&
+                                    (!prevAlbumArtist || prevAlbumArtist === prevArtist);
+                                  updateCandidate(item.clientKey, {
+                                    artist: nextArtist,
+                                    ...(shouldSyncAlbumArtist ? { albumArtist: nextArtist } : {}),
+                                  });
+                                }}
+                                className="h-7 text-xs"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label
+                                htmlFor={`album-artist-${item.clientKey}`}
+                                className="text-[10px] text-muted-foreground"
+                              >
+                                Album Artist
+                              </Label>
+                              <Input
+                                id={`album-artist-${item.clientKey}`}
+                                name="albumArtist"
+                                value={item.albumArtist ?? item.artist}
+                                onChange={(e) => updateCandidate(item.clientKey, { albumArtist: e.target.value })}
                                 className="h-7 text-xs"
                               />
                             </div>

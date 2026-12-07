@@ -221,17 +221,34 @@ pub fn clean_playlist_album_title(playlist_title: Option<&str>) -> Option<String
     }
 }
 
-pub fn clean_uploader_name(raw_uploader: Option<&str>) -> String {
+fn topic_suffix_re() -> &'static Regex {
     static TOPIC_RE: OnceLock<Regex> = OnceLock::new();
+    TOPIC_RE.get_or_init(|| Regex::new(r"(?i)\s*-\s*Topic$").unwrap())
+}
+
+pub fn is_specific_topic_channel(raw_uploader: Option<&str>) -> bool {
+    let Some(raw) = raw_uploader else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some(m) = topic_suffix_re().find(trimmed) else {
+        return false;
+    };
+    let prefix = trimmed[..m.start()].trim();
+    !prefix.is_empty()
+        && !prefix.eq_ignore_ascii_case("Release")
+        && !prefix.eq_ignore_ascii_case("Various Artists")
+        && !prefix.eq_ignore_ascii_case("Unknown Artist")
+}
+
+pub fn clean_uploader_name(raw_uploader: Option<&str>) -> String {
     static VEVO_RE: OnceLock<Regex> = OnceLock::new();
     static OFFICIAL_RE: OnceLock<Regex> = OnceLock::new();
 
     let Some(raw) = raw_uploader else {
         return "Unknown Artist".to_string();
     };
-    let s = TOPIC_RE
-        .get_or_init(|| Regex::new(r"(?i)\s*-\s*Topic$").unwrap())
-        .replace(raw, "");
+    let s = topic_suffix_re().replace(raw, "");
     let s = VEVO_RE
         .get_or_init(|| Regex::new(r"(?i)VEVO$").unwrap())
         .replace(&s, "");
@@ -251,6 +268,15 @@ pub fn clean_youtube_metadata(
     raw_uploader: Option<&str>,
     raw_album: Option<&str>,
 ) -> CleanedMetadata {
+    clean_youtube_metadata_with_opts(raw_title, raw_uploader, raw_album, true)
+}
+
+pub fn clean_youtube_metadata_with_opts(
+    raw_title: &str,
+    raw_uploader: Option<&str>,
+    raw_album: Option<&str>,
+    allow_dash_split: bool,
+) -> CleanedMetadata {
     let mut cleaned = raw_title.trim().to_string();
     for pat in noise_patterns() {
         cleaned = pat.replace_all(&cleaned, "").into_owned();
@@ -260,10 +286,12 @@ pub fn clean_youtube_metadata(
     let mut artist = clean_uploader_name(raw_uploader);
     let mut title = cleaned.clone();
 
-    if let Some(caps) = dash_split_re().captures(&cleaned) {
-        if let (Some(a), Some(t)) = (caps.get(1), caps.get(2)) {
-            artist = a.as_str().trim().to_string();
-            title = t.as_str().trim().to_string();
+    if allow_dash_split && !is_specific_topic_channel(raw_uploader) {
+        if let Some(caps) = dash_split_re().captures(&cleaned) {
+            if let (Some(a), Some(t)) = (caps.get(1), caps.get(2)) {
+                artist = a.as_str().trim().to_string();
+                title = t.as_str().trim().to_string();
+            }
         }
     }
 
@@ -425,6 +453,8 @@ pub fn build_ytdlp_args(
         if let Some(meta) = metadata {
             let album_artist = meta.album_artist.as_deref().unwrap_or(&meta.artist);
             let mut tokens = vec![
+                "-map_metadata:s:a".to_string(),
+                "-1".to_string(),
                 "-metadata".to_string(),
                 format!("title={}", meta.title),
                 "-metadata".to_string(),
@@ -437,6 +467,10 @@ pub fn build_ytdlp_args(
             if let Some(track) = meta.track_number.filter(|&n| n > 0) {
                 tokens.push("-metadata".to_string());
                 tokens.push(format!("track={track}"));
+            }
+            if album_artist.eq_ignore_ascii_case("Various Artists") {
+                tokens.push("-metadata".to_string());
+                tokens.push("compilation=1".to_string());
             }
             let joined = tokens
                 .iter()
@@ -647,5 +681,79 @@ mod tests {
         );
         assert!(explicit.iter().any(|a| a == "--ffmpeg-location"));
         assert!(explicit.iter().any(|a| a == "/usr/bin/ffmpeg"));
+    }
+
+    #[test]
+    fn topic_channel_preserves_artist_when_title_contains_dash() {
+        let cleaned = clean_youtube_metadata(
+            "Wait - Kygo Remix",
+            Some("M83 - Topic"),
+            Some("Hurry Up, We're Dreaming"),
+        );
+        assert_eq!(cleaned.artist, "M83");
+        assert_eq!(cleaned.title, "Wait - Kygo Remix");
+        assert_eq!(cleaned.album, "Hurry Up, We're Dreaming");
+
+        // Generic "Release - Topic" should still split "Artist - Title"
+        let release_cleaned = clean_youtube_metadata(
+            "Artist X - Cool Song (Official Audio)",
+            Some("Release - Topic"),
+            Some("Album A"),
+        );
+        assert_eq!(release_cleaned.artist, "Artist X");
+        assert_eq!(release_cleaned.title, "Cool Song");
+        assert_eq!(release_cleaned.album, "Album A");
+    }
+
+    #[test]
+    fn build_ytdlp_args_strips_stream_tags_and_marks_various_artists_compilation() {
+        let opts = YtdlpPresetOptions {
+            audio_format: YtdlpAudioFormat::Opus,
+            embed_metadata: true,
+            embed_thumbnail: false,
+            square_crop_thumbnail: false,
+            write_synced_lyrics: false,
+            sponsor_block: false,
+            organize_by_artist_album: true,
+            auto_scan: true,
+        };
+
+        let va_meta = YtdlpMetadataOverrides {
+            title: "Song 1".to_string(),
+            artist: "Track Artist".to_string(),
+            album: "Album A".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            track_number: Some(1),
+        };
+        let va_args = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=abc",
+            "/music/Track.%(ext)s",
+            None,
+            &opts,
+            Some(&va_meta),
+        );
+        let va_ppa = va_args.iter().find(|a| a.starts_with("Metadata:")).unwrap();
+        assert!(va_ppa.contains("'-map_metadata:s:a' '-1'"), "got {va_ppa}");
+        assert!(va_ppa.contains("'album_artist=Various Artists'"), "got {va_ppa}");
+        assert!(va_ppa.contains("'compilation=1'"), "got {va_ppa}");
+
+        let single_meta = YtdlpMetadataOverrides {
+            title: "Song 1".to_string(),
+            artist: "Artist A & Guest".to_string(),
+            album: "Album A".to_string(),
+            album_artist: Some("Artist A".to_string()),
+            track_number: Some(1),
+        };
+        let single_args = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=abc",
+            "/music/Track.%(ext)s",
+            None,
+            &opts,
+            Some(&single_meta),
+        );
+        let single_ppa = single_args.iter().find(|a| a.starts_with("Metadata:")).unwrap();
+        assert!(single_ppa.contains("'-map_metadata:s:a' '-1'"));
+        assert!(single_ppa.contains("'album_artist=Artist A'"));
+        assert!(!single_ppa.contains("compilation=1"));
     }
 }

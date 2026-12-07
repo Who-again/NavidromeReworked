@@ -160,6 +160,10 @@ async fn download_handler(
     if body.url.trim().is_empty()
         || body.artist.trim().is_empty()
         || body.artist.len() > 200
+        || body
+            .album_artist
+            .as_deref()
+            .is_some_and(|s| s.len() > 200)
         || body.album.trim().is_empty()
         || body.album.len() > 200
         || body.title.trim().is_empty()
@@ -449,6 +453,7 @@ mod tests {
             owner_id: owner.to_string(),
             url: "https://music.youtube.com/watch?v=123".to_string(),
             artist: "Artist".to_string(),
+            album_artist: None,
             album: "Album".to_string(),
             title: id.to_string(),
             track_number: None,
