@@ -19,6 +19,7 @@ function makeJob(id: string, percent = 0): YtdlpDownloadJob {
       sponsorBlock: false,
       organizeByArtistAlbum: true,
       autoScan: true,
+      skipDuplicates: true,
     },
     status: 'downloading',
     stage: 'Downloading',

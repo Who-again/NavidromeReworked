@@ -76,8 +76,13 @@ vi.mock('@/components/layout/ShortcutsDialog', () => ({
   ShortcutsDialog: () => null,
 }));
 
+let soundwaveRenderCount = 0;
+
 vi.mock('@/components/layout/SoundwaveCanvas', () => ({
-  SoundwaveCanvas: () => React.createElement('canvas', { 'data-testid': 'mock-soundwave' }),
+  SoundwaveCanvas: () => {
+    soundwaveRenderCount += 1;
+    return React.createElement('canvas', { 'data-testid': 'mock-soundwave' });
+  },
 }));
 
 vi.mock('@/components/shared/Artwork', () => ({
@@ -487,5 +492,32 @@ describe('Layout & Player UI invariants (Task 14)', () => {
       leftHandle.dispatchEvent(lostCapture);
     });
     expect(container.firstElementChild?.className).not.toContain('select-none');
+  });
+
+  it('PlayerBar isolates currentTime updates to PlayerScrubber without re-rendering PlayerBar', async () => {
+    usePlayerStore.setState({
+      currentTrack: makeSong('s-scrub', 'Scrub Track'),
+      currentTime: 0,
+      duration: 180,
+      isPlaying: true,
+    });
+    soundwaveRenderCount = 0;
+
+    await act(async () => {
+      root.render(
+        React.createElement(TooltipProvider, null, React.createElement(PlayerBar)),
+      );
+    });
+
+    expect(soundwaveRenderCount).toBe(1);
+    expect(container.textContent).toContain('0:00');
+    expect(container.textContent).toContain('3:00');
+
+    await act(async () => {
+      usePlayerStore.setState({ currentTime: 42 });
+    });
+
+    expect(container.textContent).toContain('0:42');
+    expect(soundwaveRenderCount).toBe(1);
   });
 });

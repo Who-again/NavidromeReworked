@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -418,6 +419,8 @@ pub fn now_iso() -> String {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    reader_cursor: Arc<AtomicUsize>,
     db_path: PathBuf,
 }
 
@@ -436,16 +439,55 @@ impl Database {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA cache_size = -16000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 67108864;
             ",
         )
         .map_err(|e| format!("SQLite PRAGMA init failed: {e}"))?;
 
-        let db = Self {
+        let mut db = Self {
             conn: Arc::new(Mutex::new(conn)),
-            db_path,
+            readers: Arc::new(Vec::new()),
+            reader_cursor: Arc::new(AtomicUsize::new(0)),
+            db_path: db_path.clone(),
         };
         db.init_schema()?;
+
+        let mut readers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let rconn = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("Failed to open SQLite reader DB {}: {e}", db_path.display()))?;
+            rconn
+                .execute_batch(
+                    "
+                    PRAGMA query_only = ON;
+                    PRAGMA busy_timeout = 5000;
+                    PRAGMA cache_size = -8000;
+                    PRAGMA temp_store = MEMORY;
+                    PRAGMA mmap_size = 67108864;
+                    ",
+                )
+                .map_err(|e| format!("SQLite reader PRAGMA init failed: {e}"))?;
+            readers.push(Mutex::new(rconn));
+        }
+        db.readers = Arc::new(readers);
         Ok(db)
+    }
+
+    fn read_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        if self.readers.is_empty() {
+            return self
+                .conn
+                .lock()
+                .map_err(|e| format!("DB mutex poisoned: {e}"));
+        }
+        let idx = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[idx]
+            .lock()
+            .map_err(|e| format!("DB reader mutex poisoned: {e}"))
     }
 
     pub fn db_path(&self) -> &Path {
@@ -774,7 +816,7 @@ impl Database {
     // ==================== Users ====================
 
     pub fn user_count(&self) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -782,7 +824,7 @@ impl Database {
     }
 
     pub fn admin_count(&self) -> Result<usize, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -790,7 +832,7 @@ impl Database {
     }
 
     pub fn find_user_by_username(&self, username: &str) -> Result<Option<UserRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
              FROM users WHERE username = ?1 COLLATE NOCASE",
@@ -812,7 +854,7 @@ impl Database {
     }
 
     pub fn find_user_by_id(&self, id: &str) -> Result<Option<UserRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
              FROM users WHERE id = ?1",
@@ -834,7 +876,7 @@ impl Database {
     }
 
     pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, username, password_enc, email, is_admin, created_at, updated_at
@@ -1061,7 +1103,7 @@ impl Database {
     // ==================== App Settings & Invite Registration ====================
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT value FROM app_settings WHERE key = ?1",
             params![key],
@@ -1106,7 +1148,7 @@ impl Database {
 
     pub fn has_active_invite_codes(&self) -> Result<bool, String> {
         let now = now_iso();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let exists: i64 = conn
             .query_row(
                 "SELECT EXISTS(
@@ -1122,7 +1164,7 @@ impl Database {
     }
 
     pub fn list_invite_codes(&self) -> Result<Vec<InviteCodeRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT i.id, i.code, i.label, i.created_by, u.username, i.max_uses, i.use_count, i.expires_at, i.created_at
@@ -1358,7 +1400,7 @@ impl Database {
     // ==================== Scanner Persistence ====================
 
     pub fn existing_song_signatures(&self) -> Result<HashMap<String, SongScanState>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare("SELECT path, size, mtime_ms, folder_art_path, artist_art_path FROM songs")
             .map_err(|e| e.to_string())?;
@@ -1745,7 +1787,7 @@ impl Database {
     }
 
     pub fn library_counts(&self) -> Result<(usize, usize), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let song_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -1923,7 +1965,7 @@ impl Database {
     }
 
     pub fn get_all_artists(&self, user_id: &str) -> Result<Vec<SubsonicArtistDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let sql = Self::artist_select_sql("", "ORDER BY ar.sort_name COLLATE NOCASE ASC");
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1933,7 +1975,7 @@ impl Database {
     }
 
     pub fn get_artist(&self, user_id: &str, artist_id: &str) -> Result<Option<SubsonicArtistDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let sql = Self::artist_select_sql("WHERE ar.id = ?2", "");
         let maybe_artist = conn
             .query_row(&sql, params![user_id, artist_id], Self::map_artist_row)
@@ -1963,7 +2005,7 @@ impl Database {
         artist_id: &str,
         count: usize,
     ) -> Result<Vec<SubsonicArtistDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let sql = Self::artist_select_sql(
             "WHERE ar.id != ?2 AND EXISTS (
                 SELECT 1 FROM songs s1
@@ -1980,7 +2022,7 @@ impl Database {
     }
 
     pub fn get_artist_art_info(&self, artist_id: &str) -> Result<Option<ArtistArtInfo>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, name, artist_image_path FROM artists WHERE id = ?1",
             params![artist_id],
@@ -2036,7 +2078,7 @@ impl Database {
         to_year: Option<u32>,
         genre: Option<&str>,
     ) -> Result<Vec<SubsonicAlbumDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let size = size.clamp(1, 500) as i64;
         let offset = offset.min(i64::MAX as usize) as i64;
 
@@ -2111,7 +2153,7 @@ impl Database {
     }
 
     pub fn get_album(&self, user_id: &str, album_id: &str) -> Result<Option<SubsonicAlbumDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let sql = Self::album_select_sql("WHERE a.id = ?2", "");
         let maybe_album = conn
             .query_row(&sql, params![user_id, album_id], Self::map_album_row)
@@ -2136,7 +2178,7 @@ impl Database {
     }
 
     pub fn get_song(&self, user_id: &str, song_id: &str) -> Result<Option<SubsonicSongDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let sql = Self::song_select_sql("WHERE s.id = ?2", "");
         conn.query_row(&sql, params![user_id, song_id], Self::map_song_row)
             .optional()
@@ -2144,7 +2186,7 @@ impl Database {
     }
 
     pub fn get_song_file_info(&self, song_id: &str) -> Result<Option<SongFileInfo>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, path, title, artist_name, album_name, content_type, suffix, size, mtime_ms, has_embedded_art, folder_art_path
              FROM songs WHERE id = ?1",
@@ -2174,7 +2216,7 @@ impl Database {
         artist: Option<&str>,
         title: Option<&str>,
     ) -> Result<Option<SongFileInfo>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let t = title.unwrap_or("").trim();
         let a = artist.unwrap_or("").trim();
         if t.is_empty() && a.is_empty() {
@@ -2225,7 +2267,7 @@ impl Database {
         }
 
         let (target_song_id, is_private_playlist): (Option<String>, bool) = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let conn = self.read_conn()?;
             if clean.starts_with("al-") {
                 let sid = conn
                     .query_row(
@@ -2408,7 +2450,7 @@ impl Database {
             add_playlist_variants(&mut candidates, base);
         }
 
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         for cand in candidates {
             let matched: Option<(String, String, bool)> = conn
                 .query_row(
@@ -2434,7 +2476,7 @@ impl Database {
     }
 
     pub fn get_genres(&self) -> Result<Vec<SubsonicGenreDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT genre, COUNT(*) AS song_count, COUNT(DISTINCT album_id) AS album_count
@@ -2464,7 +2506,7 @@ impl Database {
         from_year: Option<u32>,
         to_year: Option<u32>,
     ) -> Result<Vec<SubsonicSongDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let size = size.clamp(1, 500) as i64;
         let g = genre.unwrap_or("").trim();
         let fy = from_year.unwrap_or(0) as i64;
@@ -2490,7 +2532,7 @@ impl Database {
         count: usize,
         offset: usize,
     ) -> Result<Vec<SubsonicSongDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let count = count.clamp(1, 500) as i64;
         let offset = offset.min(i64::MAX as usize) as i64;
         let sql = Self::song_select_sql(
@@ -2515,7 +2557,7 @@ impl Database {
             return Ok(Vec::new());
         }
         let target_lower = target.to_lowercase();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let limit = count.clamp(1, 500);
         let sql = Self::song_select_sql(
             "WHERE LOWER(TRIM(s.artist_name)) = LOWER(?2)
@@ -2566,7 +2608,7 @@ impl Database {
         id: &str,
         count: usize,
     ) -> Result<Vec<SubsonicSongDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let count = count.clamp(1, 200) as i64;
         let seed_genre: Option<String> = conn
             .query_row("SELECT genre FROM songs WHERE id = ?1", params![id], |r| r.get(0))
@@ -2609,7 +2651,7 @@ impl Database {
         song_count: usize,
         song_offset: usize,
     ) -> Result<SearchResults, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let cleaned = raw_query.trim().trim_matches('"').trim();
         let artist_limit = artist_count.min(5000) as i64;
         let album_limit = album_count.min(5000) as i64;
@@ -2788,7 +2830,7 @@ impl Database {
         &self,
         user_id: &str,
     ) -> Result<SearchResults, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let ar_sql = Self::artist_select_sql("WHERE us.starred_at IS NOT NULL", "ORDER BY us.starred_at DESC");
         let artists = conn
             .prepare(&ar_sql)
@@ -2921,7 +2963,7 @@ impl Database {
 
     pub fn get_play_queue(&self, user_id: &str, username: &str) -> Result<Option<PlayQueueDto>, String> {
         let row: Option<PlayQueueRow> = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let conn = self.read_conn()?;
             conn.query_row(
                 "SELECT current_song_id, position_ms, song_ids_json, changed_by, updated_at
                  FROM play_queues WHERE user_id = ?1",
@@ -2954,7 +2996,7 @@ impl Database {
     // ==================== Playlists ====================
 
     pub fn list_playlists(&self, user_id: &str) -> Result<Vec<SubsonicPlaylistDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT
@@ -2999,7 +3041,7 @@ impl Database {
     }
 
     pub fn get_playlist(&self, user_id: &str, playlist_id: &str) -> Result<Option<SubsonicPlaylistDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         Self::get_playlist_with_conn(&conn, user_id, false, playlist_id)
     }
 
@@ -3259,7 +3301,7 @@ impl Database {
     // ==================== Internet Radio ====================
 
     pub fn list_radio_stations(&self) -> Result<Vec<RadioStationDto>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare("SELECT id, name, stream_url, homepage_url FROM radio_stations ORDER BY name COLLATE NOCASE ASC")
             .map_err(|e| e.to_string())?;
@@ -3349,7 +3391,7 @@ impl Database {
     }
 
     pub fn get_share(&self, id: &str) -> Result<Option<ShareRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT sh.id, sh.user_id, COALESCE(u.username, 'admin'), sh.description,
                     sh.item_ids_json, sh.created_at, sh.expires_at, sh.last_visited_at, sh.visit_count
@@ -3377,7 +3419,7 @@ impl Database {
     }
 
     pub fn list_shares(&self, user_id: &str, is_admin: bool) -> Result<Vec<ShareRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         let sql = if is_admin {
             "SELECT sh.id, sh.user_id, COALESCE(u.username, 'admin'), sh.description,
                     sh.item_ids_json, sh.created_at, sh.expires_at, sh.last_visited_at, sh.visit_count
@@ -3518,7 +3560,7 @@ impl Database {
     // ==================== Plugin State ====================
 
     pub fn get_plugin_enabled(&self, plugin_id: &str) -> Result<Option<bool>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT enabled FROM plugin_states WHERE plugin_id = ?1",
             params![plugin_id],
@@ -4336,6 +4378,38 @@ mod tests {
         }
 
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wal_read_pool_serves_reads_while_writer_lock_is_held() {
+        let tmp = std::env::temp_dir().join(format!("nd-db-wal-split-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let user = db.create_user("reader_test", "enc", None, true).unwrap();
+
+        let track = make_test_track(
+            "wal/01.mp3",
+            "WAL Track",
+            "WAL Artist",
+            "WAL Artist",
+            "WAL Album",
+            Some("Ambient"),
+            "[]",
+        );
+        let mut seen = HashSet::new();
+        seen.insert(track.rel_path.clone());
+        db.commit_scan_changes(&[track], &seen, true).unwrap();
+
+        // Hold the exclusive writer mutex guard while performing read queries
+        let _writer_guard = db.conn.lock().unwrap();
+        let (songs, folders) = db.library_counts().unwrap();
+        assert_eq!((songs, folders), (1, 1));
+        let artists = db.get_all_artists(&user.id).unwrap();
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "WAL Artist");
+        drop(_writer_guard);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

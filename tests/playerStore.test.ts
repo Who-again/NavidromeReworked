@@ -530,7 +530,7 @@ describe('Subsonic mutation optimistic rollback and query invalidations', () => 
     vi.restoreAllMocks();
   });
 
-  it('useToggleStarMutation rolls back prevStarred for target track in originalQueue/queue instead of currentTrack and invalidates artist/topSongs/search3', async () => {
+  it('useToggleStarMutation rolls back prevStarred for target track in originalQueue/queue, patches caches in-place, and scopes invalidation by entity', async () => {
     const current = { ...makeSong('song-1', 'Current'), starred: '2026-01-01T00:00:00Z' };
     const otherUnstarred = { ...makeSong('song-2', 'Other Unstarred'), starred: undefined };
     usePlayerStore.setState({
@@ -541,6 +541,19 @@ describe('Subsonic mutation optimistic rollback and query invalidations', () => 
     });
 
     const qc = new QueryClient();
+    qc.setQueryData(['songs', 's1', 'all'], [otherUnstarred]);
+    qc.setQueryData(['album', 's1', 'al-1'], {
+      id: 'al-1',
+      name: 'Album 1',
+      songCount: 1,
+      duration: 180,
+      song: [otherUnstarred],
+    });
+    qc.setQueryData(['albums', 's1', { type: 'newest' }], [
+      { id: 'al-1', name: 'Album 1', songCount: 1, duration: 180 },
+    ]);
+    qc.setQueryData(['artists', 's1', undefined], [{ id: 'ar-1', name: 'Artist 1' }]);
+
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
     let starMut!: ReturnType<typeof useToggleStarMutation>;
 
@@ -568,27 +581,61 @@ describe('Subsonic mutation optimistic rollback and query invalidations', () => 
     expect(afterRollback.currentTrack?.starred).toBe('2026-01-01T00:00:00Z');
     expect(afterRollback.originalQueue.find((t) => t.id === 'song-2')?.starred).toBeUndefined();
 
-    // Success invalidates starred, album, albums, allAlbums, songs, playlist, artist, artists, topSongs, search3
+    // Success on song star patches song caches in-place and only marks song-related keys stale with refetchType: 'none'
     vi.spyOn(SubsonicClient.prototype, 'star').mockResolvedValueOnce(undefined);
     await act(async () => {
       await starMut.mutateAsync({ id: 'song-2', currentlyStarred: false });
       await new Promise((r) => setTimeout(r, 0));
     });
 
-    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey?.[0]);
-    expect(invalidatedKeys).toEqual(
-      expect.arrayContaining([
-        'starred',
-        'album',
-        'albums',
-        'allAlbums',
-        'songs',
-        'playlist',
-        'artist',
-        'artists',
-        'topSongs',
-        'search3',
-      ]),
+    const cachedSongs = qc.getQueryData<SubsonicSong[]>(['songs', 's1', 'all']);
+    expect(cachedSongs?.[0].starred).toBeTruthy();
+
+    const songCalls = invalidateSpy.mock.calls.map((c) => c[0]);
+    expect(songCalls.map((c) => c?.queryKey?.[0])).toEqual(
+      expect.arrayContaining(['starred', 'album', 'songs', 'playlist', 'topSongs', 'search3']),
+    );
+    expect(songCalls.map((c) => c?.queryKey?.[0])).not.toContain('albums');
+    expect(songCalls.map((c) => c?.queryKey?.[0])).not.toContain('allAlbums');
+    expect(songCalls.map((c) => c?.queryKey?.[0])).not.toContain('artists');
+    for (const call of songCalls) {
+      if (call?.queryKey?.[0] !== 'starred') {
+        expect(call?.refetchType).toBe('none');
+      }
+    }
+
+    // Album star patches album cache and invalidates album families (not songs/artists)
+    invalidateSpy.mockClear();
+    vi.spyOn(SubsonicClient.prototype, 'star').mockResolvedValueOnce(undefined);
+    await act(async () => {
+      await starMut.mutateAsync({ albumId: 'al-1', currentlyStarred: false });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const cachedAlbums = qc.getQueryData<Array<{ id: string; starred?: string }>>([
+      'albums',
+      's1',
+      { type: 'newest' },
+    ]);
+    expect(cachedAlbums?.[0].starred).toBeTruthy();
+    expect(invalidateSpy.mock.calls.map((c) => c[0]?.queryKey?.[0])).toEqual(
+      expect.arrayContaining(['album', 'albums', 'allAlbums', 'artist', 'search3', 'starred']),
+    );
+
+    // Artist star patches artist cache and invalidates artist families
+    invalidateSpy.mockClear();
+    vi.spyOn(SubsonicClient.prototype, 'star').mockResolvedValueOnce(undefined);
+    await act(async () => {
+      await starMut.mutateAsync({ artistId: 'ar-1', currentlyStarred: false });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const cachedArtists = qc.getQueryData<Array<{ id: string; starred?: string }>>([
+      'artists',
+      's1',
+      undefined,
+    ]);
+    expect(cachedArtists?.[0].starred).toBeTruthy();
+    expect(invalidateSpy.mock.calls.map((c) => c[0]?.queryKey?.[0])).toEqual(
+      expect.arrayContaining(['artist', 'artists', 'search3', 'starred']),
     );
 
     await act(async () => {
@@ -596,7 +643,7 @@ describe('Subsonic mutation optimistic rollback and query invalidations', () => 
     });
   });
 
-  it('useSetRatingMutation checks originalQueue for prevRating and invalidates starred and topSongs', async () => {
+  it('useSetRatingMutation checks originalQueue for prevRating, patches caches in-place, and marks stale without active refetch', async () => {
     const current = { ...makeSong('song-1', 'Current'), userRating: 1 };
     const offQueue = { ...makeSong('song-3', 'Original Only'), userRating: 4 };
     usePlayerStore.setState({
@@ -607,6 +654,7 @@ describe('Subsonic mutation optimistic rollback and query invalidations', () => 
     });
 
     const qc = new QueryClient();
+    qc.setQueryData(['songs', 's1', 'all'], [offQueue]);
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
     let rateMut!: ReturnType<typeof useSetRatingMutation>;
 
@@ -633,8 +681,15 @@ describe('Subsonic mutation optimistic rollback and query invalidations', () => 
       await rateMut.mutateAsync({ id: 'song-3', rating: 5 });
       await new Promise((r) => setTimeout(r, 0));
     });
-    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey?.[0]);
-    expect(invalidatedKeys).toEqual(expect.arrayContaining(['album', 'songs', 'playlist', 'starred', 'topSongs']));
+    const cachedSongs = qc.getQueryData<SubsonicSong[]>(['songs', 's1', 'all']);
+    expect(cachedSongs?.[0].userRating).toBe(5);
+    const rateCalls = invalidateSpy.mock.calls.map((c) => c[0]);
+    expect(rateCalls.map((c) => c?.queryKey?.[0])).toEqual(
+      expect.arrayContaining(['album', 'songs', 'playlist', 'starred', 'topSongs']),
+    );
+    for (const call of rateCalls) {
+      expect(call?.refetchType).toBe('none');
+    }
 
     await act(async () => {
       root.unmount();

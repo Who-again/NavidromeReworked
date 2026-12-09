@@ -429,6 +429,15 @@ impl ArtistArtService {
         age < Duration::from_secs(NEGATIVE_CACHE_TTL_SECS)
     }
 
+    pub async fn saved_artist_image_mtime_ms(&self, artist_id: &str) -> Option<i64> {
+        let img_path = self.image_path(artist_id)?;
+        let meta = tokio::fs::metadata(&img_path).await.ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(mtime_ms_from_meta(&meta))
+    }
+
     pub async fn read_saved_artist_image(&self, artist_id: &str) -> Option<(Vec<u8>, i64)> {
         let img_path = self.image_path(artist_id)?;
         let meta = tokio::fs::metadata(&img_path).await.ok()?;

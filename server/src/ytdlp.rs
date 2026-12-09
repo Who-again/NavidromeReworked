@@ -49,6 +49,7 @@ pub struct SearchCandidate {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_number: Option<u32>,
+    pub already_imported: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +74,7 @@ pub enum JobStatus {
     Downloading,
     Processing,
     Completed,
+    Skipped,
     Failed,
     Cancelled,
 }
@@ -137,6 +139,9 @@ struct RawThumbnail {
 #[derive(Debug, Deserialize)]
 struct RawYtdlpItem {
     id: Option<String>,
+    ie_key: Option<String>,
+    extractor_key: Option<String>,
+    extractor: Option<String>,
     url: Option<String>,
     webpage_url: Option<String>,
     title: Option<String>,
@@ -335,10 +340,71 @@ pub async fn check_system_status_with(
     }
 }
 
+pub fn parse_download_archive(contents: &str) -> HashSet<(String, String)> {
+    let mut entries = HashSet::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(extractor), Some(id)) = (parts.next(), parts.next()) {
+            entries.insert((extractor.to_ascii_lowercase(), id.to_string()));
+        }
+    }
+    entries
+}
+
+pub fn load_download_archive(archive_path: &Path) -> HashSet<(String, String)> {
+    let Ok(contents) = std::fs::read_to_string(archive_path) else {
+        return HashSet::new();
+    };
+    parse_download_archive(&contents)
+}
+
+pub async fn load_download_archive_async(archive_path: &Path) -> HashSet<(String, String)> {
+    let Ok(contents) = tokio::fs::read_to_string(archive_path).await else {
+        return HashSet::new();
+    };
+    parse_download_archive(&contents)
+}
+
+pub fn resolve_archive_entry_key(
+    ie_key: Option<&str>,
+    extractor_key: Option<&str>,
+    extractor: Option<&str>,
+    id: Option<&str>,
+    resolved_url: &str,
+) -> Option<(String, String)> {
+    let clean_id = id?.trim();
+    if clean_id.is_empty() {
+        return None;
+    }
+
+    for candidate in [ie_key, extractor_key, extractor].into_iter().flatten() {
+        let lower = candidate.trim().to_ascii_lowercase();
+        if !lower.is_empty() && lower != "youtubetab" && lower != "youtube:tab" {
+            return Some((lower, clean_id.to_string()));
+        }
+    }
+
+    if classify_youtube_url(resolved_url).is_youtube {
+        return Some(("youtube".to_string(), clean_id.to_string()));
+    }
+
+    None
+}
+
+pub fn is_archive_skip_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("[download]") && trimmed.contains("has already been recorded in the archive")
+}
+
 fn map_raw_item(
     item: RawYtdlpItem,
     fallback_url: Option<&str>,
     fallback_album: Option<&str>,
+    archive: &HashSet<(String, String)>,
 ) -> SearchCandidate {
     let has_explicit_artist = item.artist.as_deref().is_some_and(|s| !s.trim().is_empty());
     let has_explicit_track = item.track.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -383,6 +449,15 @@ fn map_raw_item(
             .and_then(|t| t.url)
     });
 
+    let already_imported = resolve_archive_entry_key(
+        item.ie_key.as_deref(),
+        item.extractor_key.as_deref(),
+        item.extractor.as_deref(),
+        item.id.as_deref(),
+        &resolved_url,
+    )
+    .is_some_and(|key| archive.contains(&key));
+
     SearchCandidate {
         id: item.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         url: resolved_url,
@@ -395,6 +470,7 @@ fn map_raw_item(
         album: cleaned.album,
         title: cleaned.title,
         track_number: item.playlist_index.filter(|&idx| idx > 0),
+        already_imported,
     }
 }
 
@@ -491,6 +567,7 @@ fn build_inspect_result(
     safe_url: &str,
     effective_mode: &'static str,
     info: &YouTubeUrlInfo,
+    archive: &HashSet<(String, String)>,
 ) -> InspectResult {
     let playlist_title = if effective_mode == "playlist" {
         parsed_items
@@ -517,7 +594,7 @@ fn build_inspect_result(
 
     let mut items: Vec<SearchCandidate> = parsed_items
         .into_iter()
-        .map(|raw| map_raw_item(raw, Some(safe_url), fallback_album.as_deref()))
+        .map(|raw| map_raw_item(raw, Some(safe_url), fallback_album.as_deref(), archive))
         .collect();
 
     let album_artist = if effective_mode == "playlist" && items.len() > 1 {
@@ -561,6 +638,7 @@ pub async fn search_youtube(
     ytdlp_bin: &str,
     query: &str,
     limit: usize,
+    archive_path: Option<&Path>,
 ) -> Result<Vec<SearchCandidate>, String> {
     let sanitized = query.trim();
     if sanitized.is_empty() {
@@ -587,11 +665,15 @@ pub async fn search_youtube(
         });
     }
 
+    let archive = match archive_path {
+        Some(path) => load_download_archive_async(path).await,
+        None => HashSet::new(),
+    };
     let items = stdout
         .lines()
         .filter(|line| line.trim_start().starts_with('{'))
         .filter_map(|line| serde_json::from_str::<RawYtdlpItem>(line).ok())
-        .map(|raw| map_raw_item(raw, None, None))
+        .map(|raw| map_raw_item(raw, None, None, &archive))
         .collect();
 
     Ok(items)
@@ -601,6 +683,7 @@ pub async fn inspect_url(
     ytdlp_bin: &str,
     raw_url: &str,
     mode: InspectMode,
+    archive_path: Option<&Path>,
 ) -> Result<InspectResult, String> {
     let safe_url = validate_safe_remote_url(raw_url).await?;
     let info = classify_youtube_url(&safe_url);
@@ -654,11 +737,16 @@ pub async fn inspect_url(
         .filter_map(|line| serde_json::from_str::<RawYtdlpItem>(line).ok())
         .collect();
 
+    let archive = match archive_path {
+        Some(path) => load_download_archive_async(path).await,
+        None => HashSet::new(),
+    };
     Ok(build_inspect_result(
         parsed_items,
         &safe_url,
         effective_mode,
         &info,
+        &archive,
     ))
 }
 
@@ -748,7 +836,7 @@ pub fn escape_ytdlp_template_literal(value: &str) -> String {
 fn is_finished_status(status: JobStatus) -> bool {
     matches!(
         status,
-        JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+        JobStatus::Completed | JobStatus::Skipped | JobStatus::Failed | JobStatus::Cancelled
     )
 }
 
@@ -848,6 +936,7 @@ pub struct YtdlpJobManager {
     semaphore: Arc<Semaphore>,
     events_tx: broadcast::Sender<JobEvent>,
     music_library_path: PathBuf,
+    archive_path: Option<PathBuf>,
     ytdlp_bin: String,
     ffmpeg_bin: String,
     internal_navidrome_url: Option<String>,
@@ -872,6 +961,7 @@ impl YtdlpJobManager {
             semaphore: Arc::new(Semaphore::new(2)),
             events_tx,
             music_library_path,
+            archive_path: None,
             ytdlp_bin,
             ffmpeg_bin,
             internal_navidrome_url,
@@ -884,6 +974,15 @@ impl YtdlpJobManager {
     pub fn with_artist_art(mut self, artist_art: Arc<ArtistArtService>) -> Self {
         self.artist_art = Some(artist_art);
         self
+    }
+
+    pub fn with_archive_path(mut self, archive_path: PathBuf) -> Self {
+        self.archive_path = Some(archive_path);
+        self
+    }
+
+    pub fn archive_path(&self) -> Option<&Path> {
+        self.archive_path.as_deref()
     }
 
     pub async fn system_status(&self) -> YtdlpSystemStatus {
@@ -1007,7 +1106,7 @@ impl YtdlpJobManager {
                     updated_active = Some(job.clone());
                     evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
                 }
-                JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled => {
+                JobStatus::Completed | JobStatus::Skipped | JobStatus::Failed | JobStatus::Cancelled => {
                     map.remove(job_id);
                     deleted_finished = true;
                 }
@@ -1031,10 +1130,7 @@ impl YtdlpJobManager {
         {
             let mut map = self.jobs.write().await;
             map.retain(|_, job| {
-                let is_finished = matches!(
-                    job.status,
-                    JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
-                );
+                let is_finished = is_finished_status(job.status);
                 let visible_owner = is_admin || job.owner_id == user_id;
                 if is_finished && visible_owner {
                     cleared += 1;
@@ -1117,6 +1213,7 @@ impl YtdlpJobManager {
         trimmed: &str,
         found_path: &mut Option<String>,
         channel_meta: &mut Option<CapturedChannelMeta>,
+        archive_skipped: &mut bool,
     ) {
         if let Some(rest) = trimmed.strip_prefix("PROGRESS|") {
             let mut parts = rest.split('|');
@@ -1176,6 +1273,8 @@ impl YtdlpJobManager {
             if parsed.channel_url.is_some() || parsed.uploader_url.is_some() {
                 *channel_meta = Some(parsed);
             }
+        } else if is_archive_skip_line(trimmed) {
+            *archive_skipped = true;
         } else if trimmed.contains("[ExtractAudio]") || trimmed.contains("[ffmpeg]") {
             self.update_job_if_active(job_id, |j| {
                 if j.status == JobStatus::Cancelled {
@@ -1312,12 +1411,23 @@ impl YtdlpJobManager {
             album_artist: Some(effective_album_artist.to_string()),
             track_number: job_snapshot.track_number,
         };
+        let effective_archive = if job_snapshot.options.skip_duplicates {
+            self.archive_path.as_deref()
+        } else {
+            None
+        };
+        if let Some(archive_path) = effective_archive {
+            if let Some(parent) = archive_path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+        }
         let args = build_ytdlp_args(
             &job_snapshot.url,
             &output_template,
             Some(&ffmpeg_bin),
             &job_snapshot.options,
             Some(&metadata),
+            effective_archive,
         );
 
         if !self
@@ -1389,6 +1499,7 @@ impl YtdlpJobManager {
 
         let mut detected_path: Option<String> = None;
         let mut detected_channel_meta: Option<CapturedChannelMeta> = None;
+        let mut detected_archive_skipped = false;
         let manager_for_lines = self.clone();
         let job_id_lines = job_id.clone();
 
@@ -1396,6 +1507,7 @@ impl YtdlpJobManager {
             let out = stdout?;
             let mut found_path: Option<String> = None;
             let mut channel_meta: Option<CapturedChannelMeta> = None;
+            let mut archive_skipped = false;
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -1403,18 +1515,25 @@ impl YtdlpJobManager {
                     continue;
                 }
                 manager_for_lines
-                    .apply_stdout_line(&job_id_lines, trimmed, &mut found_path, &mut channel_meta)
+                    .apply_stdout_line(
+                        &job_id_lines,
+                        trimmed,
+                        &mut found_path,
+                        &mut channel_meta,
+                        &mut archive_skipped,
+                    )
                     .await;
             }
-            Some((found_path, channel_meta))
+            Some((found_path, channel_meta, archive_skipped))
         };
 
         let mut cancelled_mid_run = false;
         tokio::select! {
             res = stdout_task => {
-                if let Some((p, cm)) = res {
+                if let Some((p, cm, skipped)) = res {
                     detected_path = p;
                     detected_channel_meta = cm;
+                    detected_archive_skipped = skipped;
                 }
             }
             _ = &mut cancel_rx => {
@@ -1463,6 +1582,21 @@ impl YtdlpJobManager {
                 j.status = JobStatus::Failed;
                 j.stage = "Failed".to_string();
                 j.error = Some(err_msg);
+            })
+            .await;
+            return;
+        }
+
+        if detected_path.is_none() && detected_archive_skipped {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            self.update_job_if_active(&job_id, |j| {
+                j.status = JobStatus::Skipped;
+                j.stage = "Already downloaded (skipped)".to_string();
+                j.percent = 100.0;
+                j.speed = None;
+                j.eta = None;
+                j.output_path = None;
+                j.error = None;
             })
             .await;
             return;
@@ -1791,11 +1925,13 @@ mod tests {
 
         let mut found_path = None;
         let mut channel_meta = None;
+        let mut archive_skipped = false;
         mgr.apply_stdout_line(
             "job-cancelled-1",
             "PROGRESS|55.0%|1.2MiB/s|00:05",
             &mut found_path,
             &mut channel_meta,
+            &mut archive_skipped,
         )
         .await;
         mgr.apply_stdout_line(
@@ -1803,6 +1939,7 @@ mod tests {
             "[ExtractAudio] Destination: x.opus",
             &mut found_path,
             &mut channel_meta,
+            &mut archive_skipped,
         )
         .await;
         mgr.apply_stdout_line(
@@ -1810,6 +1947,7 @@ mod tests {
             "[EmbedThumbnail] Adding thumbnail",
             &mut found_path,
             &mut channel_meta,
+            &mut archive_skipped,
         )
         .await;
         mgr.apply_stdout_line(
@@ -1817,6 +1955,7 @@ mod tests {
             "[Metadata] Adding metadata",
             &mut found_path,
             &mut channel_meta,
+            &mut archive_skipped,
         )
         .await;
         let updated = mgr
@@ -1965,6 +2104,7 @@ mod tests {
             album: album.to_string(),
             title: title.to_string(),
             track_number: None,
+            already_imported: false,
         }
     }
 
@@ -2038,6 +2178,9 @@ mod tests {
     ) -> RawYtdlpItem {
         RawYtdlpItem {
             id: Some(id.to_string()),
+            ie_key: Some("Youtube".to_string()),
+            extractor_key: Some("Youtube".to_string()),
+            extractor: Some("youtube".to_string()),
             url: None,
             webpage_url: Some(format!("https://music.youtube.com/watch?v={id}")),
             title: Some(title.to_string()),
@@ -2067,7 +2210,7 @@ mod tests {
             make_raw_item("v2", "Song 2", Some("Uploader 2 - Topic"), Some("Album A"), 2),
             make_raw_item("v3", "Song 3", Some("Uploader 3 - Topic"), Some("Album A"), 3),
         ];
-        let pl_res = build_inspect_result(pl_items, pl_url, "playlist", &pl_info);
+        let pl_res = build_inspect_result(pl_items, pl_url, "playlist", &pl_info, &HashSet::new());
         assert_eq!(pl_res.album_artist.as_deref(), Some("Various Artists"));
         assert_eq!(pl_res.items.len(), 3);
         assert_eq!(pl_res.items[0].artist, "Uploader 1");
@@ -2086,7 +2229,7 @@ mod tests {
             make_raw_item("a2", "Main Song", Some("Artist A - Topic"), Some("Album - Album A"), 2),
             make_raw_item("a3", "Collab Song", Some("Artist A & Guest - Topic"), Some("Album - Album A"), 3),
         ];
-        let olak_res = build_inspect_result(olak_items, olak_url, "playlist", &olak_info);
+        let olak_res = build_inspect_result(olak_items, olak_url, "playlist", &olak_info, &HashSet::new());
         assert_eq!(olak_res.album_artist.as_deref(), Some("Artist A"));
         assert_eq!(olak_res.items[0].artist, "Artist A");
         assert_eq!(olak_res.items[0].title, "Intro - Instrumental");
@@ -2103,7 +2246,7 @@ mod tests {
             make_raw_item("m1", "Track One", Some("Artist One - Topic"), Some("Mix - Track One"), 1),
             make_raw_item("m2", "Track Two", Some("Artist Two - Topic"), Some("Mix - Track One"), 2),
         ];
-        let mix_res = build_inspect_result(mix_items, mix_url, "playlist", &mix_info);
+        let mix_res = build_inspect_result(mix_items, mix_url, "playlist", &mix_info, &HashSet::new());
         assert_eq!(mix_res.album_artist, None);
         assert_eq!(mix_res.items[0].album_artist, "Artist One");
         assert_eq!(mix_res.items[1].album_artist, "Artist Two");
@@ -2149,11 +2292,13 @@ mod tests {
 
         let mut found_path = None;
         let mut channel_meta = None;
+        let mut archive_skipped = false;
         mgr.apply_stdout_line(
             "job-cmeta",
             "CHANNEL_META|https://www.youtube.com/@Djo|NA|Djo Music|None",
             &mut found_path,
             &mut channel_meta,
+            &mut archive_skipped,
         )
         .await;
 
@@ -2162,6 +2307,312 @@ mod tests {
         assert_eq!(parsed.uploader_url, None);
         assert_eq!(parsed.channel.as_deref(), Some("Djo Music"));
         assert_eq!(parsed.uploader, None);
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn load_download_archive_handles_missing_file_comments_crlf_and_case() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-arch-{}", Uuid::new_v4()));
+        let missing = tmp.join("does-not-exist.txt");
+        assert!(load_download_archive(&missing).is_empty());
+
+        std::fs::create_dir_all(&tmp).unwrap();
+        let archive_path = tmp.join("ytdlp-archive.txt");
+        std::fs::write(
+            &archive_path,
+            "\r\n# comment line\r\nYouTube  dQw4w9WgXcQ \r\nsoundcloud 12345\nmalformed_single_token\n",
+        )
+        .unwrap();
+
+        let entries = load_download_archive(&archive_path);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&("youtube".to_string(), "dQw4w9WgXcQ".to_string())));
+        assert!(entries.contains(&("soundcloud".to_string(), "12345".to_string())));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn load_download_archive_async_reads_without_blocking_and_handles_missing() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-arch-async-{}", Uuid::new_v4()));
+        assert!(load_download_archive_async(&tmp.join("missing.txt"))
+            .await
+            .is_empty());
+
+        tokio::fs::create_dir_all(&tmp).await.unwrap();
+        let archive_path = tmp.join("ytdlp-archive.txt");
+        tokio::fs::write(&archive_path, "youtube abc123\n")
+            .await
+            .unwrap();
+        let entries = load_download_archive_async(&archive_path).await;
+        assert!(entries.contains(&("youtube".to_string(), "abc123".to_string())));
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn resolve_archive_entry_key_prefers_ie_key_ignores_youtubetab_and_falls_back_to_url() {
+        assert_eq!(
+            resolve_archive_entry_key(
+                Some("Youtube"),
+                Some("YoutubeTab"),
+                None,
+                Some("abc"),
+                "https://www.youtube.com/watch?v=abc",
+            ),
+            Some(("youtube".to_string(), "abc".to_string()))
+        );
+        assert_eq!(
+            resolve_archive_entry_key(
+                None,
+                Some("Youtube"),
+                None,
+                Some("xyz"),
+                "https://www.youtube.com/watch?v=xyz",
+            ),
+            Some(("youtube".to_string(), "xyz".to_string()))
+        );
+        assert_eq!(
+            resolve_archive_entry_key(
+                None,
+                Some("Soundcloud"),
+                None,
+                Some("999"),
+                "https://soundcloud.com/artist/track",
+            ),
+            Some(("soundcloud".to_string(), "999".to_string()))
+        );
+        assert_eq!(
+            resolve_archive_entry_key(
+                None,
+                Some("YoutubeTab"),
+                None,
+                Some("abc"),
+                "https://music.youtube.com/watch?v=abc",
+            ),
+            Some(("youtube".to_string(), "abc".to_string()))
+        );
+        assert_eq!(
+            resolve_archive_entry_key(
+                Some("Youtube"),
+                None,
+                None,
+                None,
+                "https://www.youtube.com/watch?v=abc",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn build_inspect_result_marks_already_imported_candidates_from_archive() {
+        let pl_url = "https://www.youtube.com/playlist?list=PLarchive";
+        let pl_info = classify_youtube_url(pl_url);
+        let pl_items = vec![
+            make_raw_item("v1", "Song 1", Some("Artist 1 - Topic"), Some("Album A"), 1),
+            make_raw_item("v2", "Song 2", Some("Artist 1 - Topic"), Some("Album A"), 2),
+        ];
+        let mut archive = HashSet::new();
+        archive.insert(("youtube".to_string(), "v1".to_string()));
+
+        let res = build_inspect_result(pl_items, pl_url, "playlist", &pl_info, &archive);
+        assert_eq!(res.items.len(), 2);
+        assert!(res.items[0].already_imported);
+        assert!(!res.items[1].already_imported);
+    }
+
+    #[tokio::test]
+    async fn apply_stdout_line_detects_archive_skip_and_skipped_status_is_finished() {
+        assert!(is_archive_skip_line(
+            "[download] dQw4w9WgXcQ has already been recorded in the archive"
+        ));
+        assert!(!is_archive_skip_line("PROGRESS|50.0%|1.2MiB/s|00:02"));
+        assert!(!is_archive_skip_line(
+            "FINAL_PATH|/music/has already been recorded in the archive.opus"
+        ));
+
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-skip-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "yt-dlp".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        );
+
+        let make_job = |id: &str, status: JobStatus| DownloadJob {
+            id: id.to_string(),
+            owner_id: "u1".to_string(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: None,
+            album: "Album".to_string(),
+            title: "Song".to_string(),
+            track_number: None,
+            custom_subfolder: None,
+            thumbnail: None,
+            options: serde_json::from_str("{}").unwrap(),
+            status,
+            stage: "Downloading".to_string(),
+            percent: 0.0,
+            speed: None,
+            eta: None,
+            output_path: None,
+            error: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        mgr.insert_test_job(make_job("job-active", JobStatus::Downloading))
+            .await;
+        let mut found_path = None;
+        let mut channel_meta = None;
+        let mut archive_skipped = false;
+        mgr.apply_stdout_line(
+            "job-active",
+            "FINAL_PATH|/music/has already been recorded in the archive.opus",
+            &mut found_path,
+            &mut channel_meta,
+            &mut archive_skipped,
+        )
+        .await;
+        assert_eq!(
+            found_path.as_deref(),
+            Some("/music/has already been recorded in the archive.opus")
+        );
+        assert!(!archive_skipped);
+
+        mgr.apply_stdout_line(
+            "job-active",
+            "[download] dQw4w9WgXcQ has already been recorded in the archive",
+            &mut found_path,
+            &mut channel_meta,
+            &mut archive_skipped,
+        )
+        .await;
+        assert!(archive_skipped);
+
+        mgr.insert_test_job(make_job("job-skip-clear", JobStatus::Skipped))
+            .await;
+        mgr.insert_test_job(make_job("job-skip-dismiss", JobStatus::Skipped))
+            .await;
+
+        assert!(mgr.cancel_for_user("job-skip-dismiss", "u1", false).await);
+        assert!(!mgr
+            .list_jobs()
+            .await
+            .iter()
+            .any(|j| j.id == "job-skip-dismiss"));
+
+        let cleared = mgr.clear_finished_for_user("u1", false).await;
+        assert_eq!(cleared, 1);
+        assert!(!mgr
+            .list_jobs()
+            .await
+            .iter()
+            .any(|j| j.id == "job-skip-clear"));
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_job_task_marks_archived_item_skipped_without_emitting_track_imported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-runskip-{}", Uuid::new_v4()));
+        let music_dir = tmp.join("music");
+        let data_dir = tmp.join("data");
+        tokio::fs::create_dir_all(&music_dir).await.unwrap();
+        tokio::fs::create_dir_all(&data_dir).await.unwrap();
+
+        let fake_ytdlp = tmp.join("fake-ytdlp.sh");
+        tokio::fs::write(
+            &fake_ytdlp,
+            "#!/bin/sh\necho \"[download] dQw4w9WgXcQ has already been recorded in the archive\"\nexit 0\n",
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&fake_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = crate::db::Database::open(&data_dir).unwrap();
+        let bus = EventBus::new();
+        let mut bus_rx = bus.subscribe();
+        let scanner = LibraryScanner::new(db, music_dir.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            music_dir.clone(),
+            fake_ytdlp.to_string_lossy().into_owned(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus,
+        )
+        .with_archive_path(data_dir.join("ytdlp-archive.txt"));
+
+        let job = mgr
+            .enqueue(
+                EnqueueDownloadInput {
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                    artist: "Rick Astley".to_string(),
+                    album_artist: None,
+                    album: "Whenever You Need Somebody".to_string(),
+                    title: "Never Gonna Give You Up".to_string(),
+                    track_number: None,
+                    custom_subfolder: None,
+                    thumbnail: None,
+                    options: serde_json::from_str("{}").unwrap(),
+                },
+                "u1".to_string(),
+            )
+            .await
+            .unwrap();
+
+        let mut final_job = None;
+        for _ in 0..40 {
+            let list = mgr.list_jobs().await;
+            if let Some(j) = list.into_iter().find(|j| j.id == job.id) {
+                if !matches!(
+                    j.status,
+                    JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
+                ) {
+                    final_job = Some(j);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let finished = final_job.expect("job should finish within timeout");
+        assert_eq!(finished.status, JobStatus::Skipped);
+        assert_eq!(finished.stage, "Already downloaded (skipped)");
+        assert_eq!(finished.percent, 100.0);
+        assert_eq!(finished.output_path, None);
+        assert_eq!(finished.error, None);
+
+        let target_dir = music_dir
+            .join("Rick Astley")
+            .join("Whenever You Need Somebody");
+        if target_dir.exists() {
+            for entry in std::fs::read_dir(&target_dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with(".nr-tmp-"),
+                    "staging directory leaked: {name}"
+                );
+            }
+        }
+
+        while let Ok(ev) = bus_rx.try_recv() {
+            assert!(
+                !matches!(ev, ServerEvent::TrackImported { .. }),
+                "unexpected TrackImported event for archived skip"
+            );
+        }
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

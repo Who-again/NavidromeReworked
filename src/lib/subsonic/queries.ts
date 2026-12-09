@@ -1,9 +1,16 @@
 import { useRef } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
-import type { AlbumListType, SubsonicPlaylist, SubsonicSong } from './types';
+import type {
+  AlbumListType,
+  SearchResult3,
+  SubsonicAlbum,
+  SubsonicArtist,
+  SubsonicPlaylist,
+  SubsonicSong,
+} from './types';
 
 function useSubsonicClient() {
   const session = useAuthStore((s) => s.getActiveSession());
@@ -288,6 +295,91 @@ function findStoredTrack(id: string): SubsonicSong | undefined {
   return store.queue.find((t) => t.id === id) ?? store.originalQueue.find((t) => t.id === id);
 }
 
+function patchArrayItem<T extends { id: string }>(
+  items: T[] | undefined,
+  targetId: string,
+  patch: Partial<T>,
+): T[] | undefined {
+  if (!items || !items.some((item) => item.id === targetId)) return items;
+  return items.map((item) => (item.id === targetId ? { ...item, ...patch } : item));
+}
+
+function patchSongInQueryCaches(
+  qc: QueryClient,
+  songId: string,
+  patch: Partial<Pick<SubsonicSong, 'starred' | 'userRating'>>,
+) {
+  for (const key of [['songs'], ['topSongs']] as const) {
+    qc.setQueriesData<SubsonicSong[]>({ queryKey: key }, (old) =>
+      patchArrayItem<SubsonicSong>(old, songId, patch),
+    );
+  }
+  qc.setQueriesData<SubsonicAlbum | null>({ queryKey: ['album'] }, (old) => {
+    if (!old?.song) return old;
+    const next = patchArrayItem<SubsonicSong>(old.song, songId, patch);
+    return next === old.song ? old : { ...old, song: next };
+  });
+  qc.setQueriesData<SubsonicPlaylist | null>({ queryKey: ['playlist'] }, (old) => {
+    if (!old?.entry) return old;
+    const next = patchArrayItem<SubsonicSong>(old.entry, songId, patch);
+    return next === old.entry ? old : { ...old, entry: next };
+  });
+  for (const key of [['search3'], ['starred']] as const) {
+    qc.setQueriesData<SearchResult3>({ queryKey: key }, (old) => {
+      if (!old?.song) return old;
+      const next = patchArrayItem<SubsonicSong>(old.song, songId, patch);
+      return next === old.song ? old : { ...old, song: next };
+    });
+  }
+}
+
+function patchAlbumInQueryCaches(
+  qc: QueryClient,
+  albumId: string,
+  patch: Partial<Pick<SubsonicAlbum, 'starred' | 'userRating'>>,
+) {
+  qc.setQueriesData<SubsonicAlbum | null>({ queryKey: ['album'] }, (old) =>
+    old && old.id === albumId ? { ...old, ...patch } : old,
+  );
+  for (const key of [['albums'], ['allAlbums']] as const) {
+    qc.setQueriesData<SubsonicAlbum[]>({ queryKey: key }, (old) =>
+      patchArrayItem<SubsonicAlbum>(old, albumId, patch),
+    );
+  }
+  qc.setQueriesData<SubsonicArtist | null>({ queryKey: ['artist'] }, (old) => {
+    if (!old?.album) return old;
+    const next = patchArrayItem<SubsonicAlbum>(old.album, albumId, patch);
+    return next === old.album ? old : { ...old, album: next };
+  });
+  for (const key of [['search3'], ['starred']] as const) {
+    qc.setQueriesData<SearchResult3>({ queryKey: key }, (old) => {
+      if (!old?.album) return old;
+      const next = patchArrayItem<SubsonicAlbum>(old.album, albumId, patch);
+      return next === old.album ? old : { ...old, album: next };
+    });
+  }
+}
+
+function patchArtistInQueryCaches(
+  qc: QueryClient,
+  artistId: string,
+  patch: Partial<Pick<SubsonicArtist, 'starred' | 'userRating'>>,
+) {
+  qc.setQueriesData<SubsonicArtist | null>({ queryKey: ['artist'] }, (old) =>
+    old && old.id === artistId ? { ...old, ...patch } : old,
+  );
+  qc.setQueriesData<SubsonicArtist[]>({ queryKey: ['artists'] }, (old) =>
+    patchArrayItem<SubsonicArtist>(old, artistId, patch),
+  );
+  for (const key of [['search3'], ['starred']] as const) {
+    qc.setQueriesData<SearchResult3>({ queryKey: key }, (old) => {
+      if (!old?.artist) return old;
+      const next = patchArrayItem<SubsonicArtist>(old.artist, artistId, patch);
+      return next === old.artist ? old : { ...old, artist: next };
+    });
+  }
+}
+
 export function useToggleStarMutation() {
   const { client } = useSubsonicClient();
   const qc = useQueryClient();
@@ -319,18 +411,28 @@ export function useToggleStarMutation() {
       }
       return !opts.currentlyStarred;
     },
-    onSuccess: (isNowStarred) => {
+    onSuccess: (isNowStarred, vars) => {
       toast.success(isNowStarred ? 'Added to Favorites' : 'Removed from Favorites');
+      const nextStarred = isNowStarred ? new Date().toISOString() : undefined;
+      if (vars.id) {
+        patchSongInQueryCaches(qc, vars.id, { starred: nextStarred });
+        for (const key of [['album'], ['songs'], ['playlist'], ['topSongs'], ['search3']] as const) {
+          qc.invalidateQueries({ queryKey: key, refetchType: 'none' });
+        }
+      }
+      if (vars.albumId) {
+        patchAlbumInQueryCaches(qc, vars.albumId, { starred: nextStarred });
+        for (const key of [['album'], ['albums'], ['allAlbums'], ['artist'], ['search3']] as const) {
+          qc.invalidateQueries({ queryKey: key, refetchType: 'none' });
+        }
+      }
+      if (vars.artistId) {
+        patchArtistInQueryCaches(qc, vars.artistId, { starred: nextStarred });
+        for (const key of [['artist'], ['artists'], ['search3']] as const) {
+          qc.invalidateQueries({ queryKey: key, refetchType: 'none' });
+        }
+      }
       qc.invalidateQueries({ queryKey: ['starred'] });
-      qc.invalidateQueries({ queryKey: ['album'] });
-      qc.invalidateQueries({ queryKey: ['albums'] });
-      qc.invalidateQueries({ queryKey: ['allAlbums'] });
-      qc.invalidateQueries({ queryKey: ['songs'] });
-      qc.invalidateQueries({ queryKey: ['playlist'] });
-      qc.invalidateQueries({ queryKey: ['artist'] });
-      qc.invalidateQueries({ queryKey: ['artists'] });
-      qc.invalidateQueries({ queryKey: ['topSongs'] });
-      qc.invalidateQueries({ queryKey: ['search3'] });
     },
     onError: (err: Error, vars, ctx) => {
       if (vars.id) {
@@ -353,11 +455,12 @@ export function useSetRatingMutation() {
     mutationFn: ({ id, rating }: { id: string; rating: number }) => client!.setRating(id, rating),
     onSuccess: (_data, vars) => {
       toast.success(vars.rating > 0 ? `Rated ${vars.rating}★` : 'Rating cleared');
-      qc.invalidateQueries({ queryKey: ['album'] });
-      qc.invalidateQueries({ queryKey: ['songs'] });
-      qc.invalidateQueries({ queryKey: ['playlist'] });
-      qc.invalidateQueries({ queryKey: ['starred'] });
-      qc.invalidateQueries({ queryKey: ['topSongs'] });
+      patchSongInQueryCaches(qc, vars.id, {
+        userRating: vars.rating > 0 ? vars.rating : undefined,
+      });
+      for (const key of [['album'], ['songs'], ['playlist'], ['starred'], ['topSongs']] as const) {
+        qc.invalidateQueries({ queryKey: key, refetchType: 'none' });
+      }
     },
     onError: (err: Error, vars, ctx) => {
       usePlayerStore.getState().patchTrackMetadata(vars.id, { userRating: ctx?.prevRating });

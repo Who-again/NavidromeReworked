@@ -850,6 +850,7 @@ describe('Task 18: Remaining Routes & Shared Component Polish', () => {
           sponsorBlock: false,
           organizeByArtistAlbum: true,
           autoScan: true,
+          skipDuplicates: true,
         },
       }),
     );
@@ -907,6 +908,7 @@ describe('Task 18: Remaining Routes & Shared Component Polish', () => {
           sponsorBlock: false,
           organizeByArtistAlbum: true,
           autoScan: true,
+          skipDuplicates: true,
         },
       }),
     );

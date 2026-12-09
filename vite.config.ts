@@ -16,6 +16,33 @@ export default defineConfig({
   build: {
     outDir: 'dist/client',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/scheduler/')
+          ) {
+            return 'react-vendor';
+          }
+          if (id.includes('/@tanstack/')) {
+            return 'tanstack-vendor';
+          }
+          if (
+            id.includes('/radix-ui/') ||
+            id.includes('/@radix-ui/') ||
+            id.includes('/cmdk/') ||
+            id.includes('/sonner/') ||
+            id.includes('/lucide-react/')
+          ) {
+            return 'radix-vendor';
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

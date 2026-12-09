@@ -1,5 +1,5 @@
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Outlet } from '@tanstack/react-router';
 import { cn } from '@/lib/utils';
 import { useGlobalShortcuts } from '@/hooks/useGlobalShortcuts';
@@ -8,12 +8,15 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { SidebarInset, SidebarProvider, useSidebar } from '@/components/ui/sidebar';
 import { CommandPalette } from './CommandPalette';
-import { FullscreenPlayer } from './FullscreenPlayer';
 import { PlayerBar } from './PlayerBar';
 import { RightDrawer } from './RightDrawer';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
+
+const LazyFullscreenPlayer = lazy(() =>
+  import('./FullscreenPlayer').then((m) => ({ default: m.FullscreenPlayer })),
+);
 
 const LEFT_WIDTH_KEY = 'nr-left-sidebar-width';
 const RIGHT_WIDTH_KEY = 'nr-right-sidebar-width';
@@ -312,6 +315,7 @@ function WorkspaceLayout({
 export function AppShell() {
   const rightPanelTab = usePlayerStore((s) => s.rightPanelTab);
   const setRightPanelTab = usePlayerStore((s) => s.setRightPanelTab);
+  const fullscreenOpen = usePlayerStore((s) => s.fullscreenOpen);
   const isDesktopLarge = useIsDesktopLarge();
   const [commandOpen, setCommandOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -380,7 +384,11 @@ export function AppShell() {
       <PlayerBar />
       <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
-      <FullscreenPlayer />
+      {fullscreenOpen && (
+        <Suspense fallback={null}>
+          <LazyFullscreenPlayer />
+        </Suspense>
+      )}
     </div>
   );
 }

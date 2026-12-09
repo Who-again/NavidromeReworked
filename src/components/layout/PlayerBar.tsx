@@ -39,13 +39,36 @@ import { SoundwaveCanvas } from './SoundwaveCanvas';
 
 const AUTO_HIDE_DELAY_MS = 4000;
 
+function PlayerScrubber({ disabled, isLive }: { disabled: boolean; isLive: boolean }) {
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const duration = usePlayerStore((s) => s.duration);
+  const seek = usePlayerStore((s) => s.seek);
+
+  return (
+    <div className="hidden w-full items-center gap-2.5 sm:flex">
+      <span className="w-10 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
+        {formatDuration(currentTime)}
+      </span>
+      <Slider
+        value={[currentTime]}
+        max={Math.max(duration, 1)}
+        step={0.5}
+        disabled={disabled}
+        onValueChange={([v]) => seek(v)}
+        className="group flex-1 cursor-pointer"
+      />
+      <span className="w-10 font-mono text-[11px] tabular-nums text-muted-foreground">
+        {isLive ? 'LIVE' : formatDuration(duration)}
+      </span>
+    </div>
+  );
+}
+
 export function PlayerBar() {
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const radioStation = usePlayerStore((s) => s.radioStation);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const isBuffering = usePlayerStore((s) => s.isBuffering);
-  const currentTime = usePlayerStore((s) => s.currentTime);
-  const duration = usePlayerStore((s) => s.duration);
   const volume = usePlayerStore((s) => s.volume);
   const muted = usePlayerStore((s) => s.muted);
   const shuffle = usePlayerStore((s) => s.shuffle);
@@ -58,7 +81,6 @@ export function PlayerBar() {
   const togglePlay = usePlayerStore((s) => s.togglePlay);
   const next = usePlayerStore((s) => s.next);
   const previous = usePlayerStore((s) => s.previous);
-  const seek = usePlayerStore((s) => s.seek);
   const setVolume = usePlayerStore((s) => s.setVolume);
   const toggleMute = usePlayerStore((s) => s.toggleMute);
   const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
@@ -372,22 +394,7 @@ export function PlayerBar() {
                 </Button>
               </div>
 
-              <div className="hidden w-full items-center gap-2.5 sm:flex">
-                <span className="w-10 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {formatDuration(currentTime)}
-                </span>
-                <Slider
-                  value={[currentTime]}
-                  max={Math.max(duration, 1)}
-                  step={0.5}
-                  disabled={!currentTrack || Boolean(radioStation)}
-                  onValueChange={([v]) => seek(v)}
-                  className="group flex-1 cursor-pointer"
-                />
-                <span className="w-10 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {radioStation ? 'LIVE' : formatDuration(duration)}
-                </span>
-              </div>
+              <PlayerScrubber disabled={!currentTrack || Boolean(radioStation)} isLive={Boolean(radioStation)} />
             </div>
 
             {/* Right: Quality, Drawers, Volume, Pin, Fullscreen */}

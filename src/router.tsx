@@ -1,20 +1,21 @@
-import { createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent } from '@tanstack/react-router';
 import { AppShell } from '@/components/layout/AppShell';
 import { parseAlbumsSearch, type AlbumsSearchParams } from '@/lib/subsonic/albumsFilter';
 import { HomeView } from '@/routes/HomeView';
-import { AlbumsView } from '@/routes/AlbumsView';
-import { AlbumDetailView } from '@/routes/AlbumDetailView';
-import { ArtistsView } from '@/routes/ArtistsView';
-import { ArtistDetailView } from '@/routes/ArtistDetailView';
-import { SongsView } from '@/routes/SongsView';
-import { PlaylistsView } from '@/routes/PlaylistsView';
-import { PlaylistDetailView } from '@/routes/PlaylistDetailView';
-import { FavoritesView } from '@/routes/FavoritesView';
-import { GenresView } from '@/routes/GenresView';
-import { RadioView } from '@/routes/RadioView';
-import { SharesView } from '@/routes/SharesView';
-import { ImporterView } from '@/routes/ImporterView';
-import { SettingsView } from '@/routes/SettingsView';
+
+const AlbumsView = lazyRouteComponent(() => import('@/routes/AlbumsView'), 'AlbumsView');
+const AlbumDetailView = lazyRouteComponent(() => import('@/routes/AlbumDetailView'), 'AlbumDetailView');
+const ArtistsView = lazyRouteComponent(() => import('@/routes/ArtistsView'), 'ArtistsView');
+const ArtistDetailView = lazyRouteComponent(() => import('@/routes/ArtistDetailView'), 'ArtistDetailView');
+const SongsView = lazyRouteComponent(() => import('@/routes/SongsView'), 'SongsView');
+const PlaylistsView = lazyRouteComponent(() => import('@/routes/PlaylistsView'), 'PlaylistsView');
+const PlaylistDetailView = lazyRouteComponent(() => import('@/routes/PlaylistDetailView'), 'PlaylistDetailView');
+const FavoritesView = lazyRouteComponent(() => import('@/routes/FavoritesView'), 'FavoritesView');
+const GenresView = lazyRouteComponent(() => import('@/routes/GenresView'), 'GenresView');
+const RadioView = lazyRouteComponent(() => import('@/routes/RadioView'), 'RadioView');
+const SharesView = lazyRouteComponent(() => import('@/routes/SharesView'), 'SharesView');
+const ImporterView = lazyRouteComponent(() => import('@/routes/ImporterView'), 'ImporterView');
+const SettingsView = lazyRouteComponent(() => import('@/routes/SettingsView'), 'SettingsView');
 
 const rootRoute = createRootRoute({
   component: AppShell,
@@ -92,7 +93,7 @@ const routeTree = rootRoute.addChildren([
   settingsRoute,
 ]);
 
-export const router = createRouter({ routeTree });
+export const router = createRouter({ routeTree, defaultPreload: 'intent' });
 
 declare module '@tanstack/react-router' {
   interface Register {

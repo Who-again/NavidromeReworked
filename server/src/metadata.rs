@@ -50,6 +50,8 @@ pub struct YtdlpPresetOptions {
     pub organize_by_artist_album: bool,
     #[serde(default = "default_true")]
     pub auto_scan: bool,
+    #[serde(default = "default_true")]
+    pub skip_duplicates: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,11 +421,13 @@ pub fn build_ytdlp_args(
     ffmpeg_path: Option<&str>,
     options: &YtdlpPresetOptions,
     metadata: Option<&YtdlpMetadataOverrides>,
+    archive_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--no-warnings".to_string(),
+        "--no-quiet".to_string(),
         "--progress-template".to_string(),
         "download:PROGRESS|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".to_string(),
         "--print".to_string(),
@@ -508,6 +512,13 @@ pub fn build_ytdlp_args(
     if options.sponsor_block {
         args.push("--sponsorblock-remove".to_string());
         args.push("music_offtopic,sponsor,intro,outro,selfpromo".to_string());
+    }
+
+    if options.skip_duplicates {
+        if let Some(path) = archive_path {
+            args.push("--download-archive".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
     }
 
     args.push("-o".to_string());
@@ -642,6 +653,7 @@ mod tests {
             sponsor_block: true,
             organize_by_artist_album: true,
             auto_scan: true,
+            skip_duplicates: true,
         };
         let meta = YtdlpMetadataOverrides {
             title: "Flower In A Hurricane [100%: Test]".to_string(),
@@ -657,6 +669,7 @@ mod tests {
             Some("ffmpeg"),
             &opts,
             Some(&meta),
+            None,
         );
 
         assert!(!args.iter().any(|a| a == "--ffmpeg-location"));
@@ -683,6 +696,7 @@ mod tests {
             "/music/Track.%(ext)s",
             Some("/usr/bin/ffmpeg"),
             &opts,
+            None,
             None,
         );
         assert!(explicit.iter().any(|a| a == "--ffmpeg-location"));
@@ -722,6 +736,7 @@ mod tests {
             sponsor_block: false,
             organize_by_artist_album: true,
             auto_scan: true,
+            skip_duplicates: true,
         };
 
         let va_meta = YtdlpMetadataOverrides {
@@ -737,6 +752,7 @@ mod tests {
             None,
             &opts,
             Some(&va_meta),
+            None,
         );
         let va_ppa = va_args.iter().find(|a| a.starts_with("Metadata:")).unwrap();
         assert!(va_ppa.contains("'-map_metadata:s:a' '-1'"), "got {va_ppa}");
@@ -756,10 +772,61 @@ mod tests {
             None,
             &opts,
             Some(&single_meta),
+            None,
         );
         let single_ppa = single_args.iter().find(|a| a.starts_with("Metadata:")).unwrap();
         assert!(single_ppa.contains("'-map_metadata:s:a' '-1'"));
         assert!(single_ppa.contains("'album_artist=Artist A'"));
         assert!(!single_ppa.contains("compilation=1"));
+    }
+
+    #[test]
+    fn skip_duplicates_defaults_true_and_toggles_download_archive_arg() {
+        let default_opts: YtdlpPresetOptions = serde_json::from_str("{}").unwrap();
+        assert!(default_opts.skip_duplicates);
+
+        let disabled_opts: YtdlpPresetOptions =
+            serde_json::from_str(r#"{"skipDuplicates":false}"#).unwrap();
+        assert!(!disabled_opts.skip_duplicates);
+
+        let archive = Path::new("/tmp/test-data/ytdlp-archive.txt");
+
+        let with_archive = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/music/Track.%(ext)s",
+            None,
+            &default_opts,
+            None,
+            Some(archive),
+        );
+        let idx = with_archive
+            .iter()
+            .position(|a| a == "--download-archive")
+            .expect("expected --download-archive flag when skip_duplicates is true");
+        assert_eq!(with_archive[idx + 1], archive.to_string_lossy());
+        assert!(
+            with_archive.iter().any(|a| a == "--no-quiet"),
+            "expected --no-quiet so --print does not silence archive skip lines"
+        );
+
+        let without_archive_flag = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/music/Track.%(ext)s",
+            None,
+            &disabled_opts,
+            None,
+            Some(archive),
+        );
+        assert!(!without_archive_flag.iter().any(|a| a == "--download-archive"));
+
+        let no_path = build_ytdlp_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/music/Track.%(ext)s",
+            None,
+            &default_opts,
+            None,
+            None,
+        );
+        assert!(!no_path.iter().any(|a| a == "--download-archive"));
     }
 }

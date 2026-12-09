@@ -1,5 +1,6 @@
 services:
   navidrome-reworked:
+  
     build: .
     container_name: navidrome-reworked
     init: true

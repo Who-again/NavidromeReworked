@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  SkipForward,
   Tags,
   Trash2,
   X,
@@ -57,6 +58,7 @@ const DEFAULT_PRESETS: YtdlpPresetOptions = {
   sponsorBlock: false,
   organizeByArtistAlbum: true,
   autoScan: true,
+  skipDuplicates: true,
 };
 
 interface EditableCandidate extends YtdlpSearchCandidate {
@@ -80,6 +82,29 @@ function urlHasVideoId(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function extractCandidateMatchKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'youtube.com' ||
+      host === 'www.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'm.youtube.com'
+    ) {
+      const v = parsed.searchParams.get('v')?.trim();
+      if (v) return `youtube:${v}`;
+    } else if (host === 'youtu.be') {
+      const seg = parsed.pathname.split('/').find((s) => s.trim().length > 0);
+      if (seg) return `youtube:${seg.trim()}`;
+    }
+  } catch {
+    // Fall back to trimmed raw URL
+  }
+  return trimmed;
 }
 
 function getJobOptionPills(opts: YtdlpPresetOptions): string[] {
@@ -130,6 +155,11 @@ const CHECKBOX_OPTIONS: {
     key: 'autoScan',
     label: 'Auto-Scan Navidrome on Finish',
     hint: 'Automatically triggers Subsonic startScan.view when imports complete',
+  },
+  {
+    key: 'skipDuplicates',
+    label: 'Skip Already Downloaded (Archive)',
+    hint: 'Uses yt-dlp download archive to skip previously imported tracks. Turn off to re-download.',
   },
 ];
 
@@ -230,6 +260,15 @@ export function ImporterView() {
           const exists = prev.some((j) => j.id === updated.id);
           return exists ? prev.map((j) => (j.id === updated.id ? updated : j)) : [updated, ...prev];
         });
+
+        if (updated.status === 'completed' && updated.options.skipDuplicates) {
+          const completedKey = extractCandidateMatchKey(updated.url);
+          setCandidates((prev) =>
+            prev.map((c) =>
+              extractCandidateMatchKey(c.url) === completedKey ? { ...c, alreadyImported: true } : c,
+            ),
+          );
+        }
 
         if (
           updated.status === 'completed' &&
@@ -385,10 +424,17 @@ export function ImporterView() {
     }
   };
 
+  const alreadyImportedCount = candidates.filter((c) => c.alreadyImported).length;
+  const importableCandidates = presets.skipDuplicates
+    ? candidates.filter((c) => !c.alreadyImported)
+    : candidates;
+  const isFilteringDuplicates = presets.skipDuplicates && alreadyImportedCount > 0;
+
   const handleImportAll = async () => {
     if (importingAllRef.current) return;
     const gen = importAllGenRef.current;
-    const items = candidates.slice();
+    const items = importableCandidates.slice();
+    if (items.length === 0) return;
     importingAllRef.current = true;
     setImportingAll(true);
     let queued = 0;
@@ -454,7 +500,11 @@ export function ImporterView() {
   };
 
   const hasFinishedJobs = jobs.some(
-    (j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled',
+    (j) =>
+      j.status === 'completed' ||
+      j.status === 'skipped' ||
+      j.status === 'failed' ||
+      j.status === 'cancelled',
   );
 
   return (
@@ -595,16 +645,24 @@ export function ImporterView() {
                   <Badge variant="secondary" className="shrink-0 text-[10px]">
                     <Tags className="mr-1 h-3 w-3" /> Auto-Cleaned Tags
                   </Badge>
+                  {alreadyImportedCount > 0 && (
+                    <Badge variant="outline" className="shrink-0 text-[10px] text-muted-foreground">
+                      {alreadyImportedCount} already imported
+                    </Badge>
+                  )}
                 </div>
                 {candidates.length > 1 && (
                   <Button
                     size="sm"
                     variant="outline"
                     className="shrink-0"
-                    disabled={importingAll}
+                    disabled={importingAll || (isFilteringDuplicates && importableCandidates.length === 0)}
                     onClick={handleImportAll}
                   >
-                    <Download className="h-3.5 w-3.5" /> Import All ({candidates.length})
+                    <Download className="h-3.5 w-3.5" />{' '}
+                    {isFilteringDuplicates
+                      ? `Import New (${importableCandidates.length})`
+                      : `Import All (${candidates.length})`}
                   </Button>
                 )}
               </div>
@@ -681,17 +739,35 @@ export function ImporterView() {
 
                         <div className="min-w-0 flex-1 space-y-2.5">
                           <div className="flex items-start justify-between gap-2">
-                            <p className="truncate text-[11px] text-muted-foreground" title={item.rawTitle}>
-                              Source: {item.rawTitle}
-                            </p>
-                            <Button
-                              size="sm"
-                              className="h-7 shrink-0"
-                              disabled={importingAll || importingKeys.has(item.clientKey)}
-                              onClick={() => handleImportOne(item)}
-                            >
-                              <Download className="h-3 w-3" /> Import
-                            </Button>
+                            <div className="flex min-w-0 items-center gap-2">
+                              <p className="truncate text-[11px] text-muted-foreground" title={item.rawTitle}>
+                                Source: {item.rawTitle}
+                              </p>
+                              {item.alreadyImported && (
+                                <Badge variant="secondary" className="shrink-0 text-[10px]">
+                                  Already Imported
+                                </Badge>
+                              )}
+                            </div>
+                            {item.alreadyImported && presets.skipDuplicates ? (
+                              <span
+                                className="shrink-0"
+                                title="Already in download archive — turn off 'Skip Already Downloaded' to re-download"
+                              >
+                                <Button size="sm" variant="secondary" className="h-7" disabled>
+                                  <CheckCircle2 className="h-3 w-3" /> Imported
+                                </Button>
+                              </span>
+                            ) : (
+                              <Button
+                                size="sm"
+                                className="h-7 shrink-0"
+                                disabled={importingAll || importingKeys.has(item.clientKey)}
+                                onClick={() => handleImportOne(item)}
+                              >
+                                <Download className="h-3 w-3" /> Import
+                              </Button>
+                            )}
                           </div>
 
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -837,7 +913,9 @@ export function ImporterView() {
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {(job.status === 'failed' || job.status === 'cancelled') && (
+                        {(job.status === 'failed' ||
+                          job.status === 'cancelled' ||
+                          job.status === 'skipped') && (
                           <button
                             type="button"
                             disabled={retryingIds.has(job.id)}
@@ -851,6 +929,8 @@ export function ImporterView() {
                         )}
                         {job.status === 'completed' ? (
                           <CheckCircle2 className="size-4 text-success" />
+                        ) : job.status === 'skipped' ? (
+                          <SkipForward className="size-4 text-muted-foreground" />
                         ) : job.status === 'failed' || job.status === 'cancelled' ? (
                           <XCircle className="size-4 text-danger" />
                         ) : (
@@ -875,9 +955,11 @@ export function ImporterView() {
                           'h-1.5',
                           job.status === 'completed'
                             ? '[&_[data-slot=progress-indicator]]:bg-brand'
-                            : job.status === 'failed'
-                              ? '[&_[data-slot=progress-indicator]]:bg-destructive'
-                              : '[&_[data-slot=progress-indicator]]:bg-foreground',
+                            : job.status === 'skipped'
+                              ? '[&_[data-slot=progress-indicator]]:bg-muted-foreground'
+                              : job.status === 'failed'
+                                ? '[&_[data-slot=progress-indicator]]:bg-destructive'
+                                : '[&_[data-slot=progress-indicator]]:bg-foreground',
                         )}
                       />
                       <div className="flex items-center justify-between font-mono text-[10px] tabular-nums text-muted-foreground">

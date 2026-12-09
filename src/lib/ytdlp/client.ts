@@ -12,6 +12,7 @@ export interface YtdlpPresetOptions {
   sponsorBlock: boolean;
   organizeByArtistAlbum: boolean;
   autoScan: boolean;
+  skipDuplicates: boolean;
 }
 
 export type YtdlpInspectMode = 'auto' | 'single' | 'playlist';
@@ -28,6 +29,7 @@ export interface YtdlpSearchCandidate {
   album: string;
   title: string;
   trackNumber?: number;
+  alreadyImported?: boolean;
 }
 
 export interface YtdlpInspectResult {
@@ -41,7 +43,14 @@ export interface YtdlpInspectResult {
   items: YtdlpSearchCandidate[];
 }
 
-export type YtdlpJobStatus = 'queued' | 'downloading' | 'processing' | 'completed' | 'failed' | 'cancelled';
+export type YtdlpJobStatus =
+  | 'queued'
+  | 'downloading'
+  | 'processing'
+  | 'completed'
+  | 'skipped'
+  | 'failed'
+  | 'cancelled';
 
 export interface YtdlpDownloadJob {
   id: string;

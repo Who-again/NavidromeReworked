@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Version};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -13,6 +13,8 @@ use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -110,7 +112,7 @@ async fn search_handler(
         return api_error(StatusCode::BAD_REQUEST, "Invalid search query");
     }
     let limit = body.limit.unwrap_or(10).clamp(1, 20);
-    match search_youtube(state.jobs.ytdlp_bin(), q, limit).await {
+    match search_youtube(state.jobs.ytdlp_bin(), q, limit, state.jobs.archive_path()).await {
         Ok(items) => Json(json!({ "items": items })).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
@@ -126,7 +128,7 @@ async fn inspect_handler(
     if let Err(err) = validate_safe_remote_url(&body.url).await {
         return api_error(StatusCode::BAD_REQUEST, err);
     }
-    match inspect_url(state.jobs.ytdlp_bin(), &body.url, body.mode).await {
+    match inspect_url(state.jobs.ytdlp_bin(), &body.url, body.mode, state.jobs.archive_path()).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
@@ -300,7 +302,8 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         scanner.clone(),
         event_bus.clone(),
     )
-    .with_artist_art(artist_art.clone());
+    .with_artist_art(artist_art.clone())
+    .with_archive_path(config.data_dir.join("ytdlp-archive.txt"));
 
     let state = AppState {
         config: config.clone(),
@@ -407,11 +410,64 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
 
     if config.serve_static && config.static_dir.exists() {
         let index_html = config.static_dir.join("index.html");
-        let serve_spa = ServeDir::new(&config.static_dir).fallback(ServeFile::new(index_html));
+        let serve_spa = Router::new()
+            .fallback_service(ServeDir::new(&config.static_dir).fallback(ServeFile::new(index_html)))
+            .layer(middleware::from_fn(static_cache_headers_middleware));
         app = app.fallback_service(serve_spa);
     }
 
+    let compression = CompressionLayer::new().compress_when(
+        DefaultPredicate::new().and(
+            |status: StatusCode, _version: Version, headers: &HeaderMap, _ext: &Extensions| {
+                if status == StatusCode::PARTIAL_CONTENT || status == StatusCode::NOT_MODIFIED {
+                    return false;
+                }
+                if headers.contains_key(header::CONTENT_RANGE)
+                    || headers.contains_key(header::CONTENT_DISPOSITION)
+                {
+                    return false;
+                }
+                if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                    let ct_l = ct.trim().to_ascii_lowercase();
+                    if ct_l.starts_with("audio/")
+                        || ct_l.starts_with("video/")
+                        || ct_l.starts_with("image/")
+                        || ct_l.starts_with("font/")
+                        || ct_l.starts_with("application/octet-stream")
+                        || ct_l.starts_with("text/event-stream")
+                    {
+                        return false;
+                    }
+                }
+                true
+            },
+        ),
+    );
+    app = app.layer(compression);
+
     Ok((app, state))
+}
+
+async fn static_cache_headers_middleware(req: Request, next: Next) -> Response {
+    let is_hashed_asset = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    if res.status() == StatusCode::OK {
+        if is_hashed_asset {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        } else if res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"))
+        {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+    }
+    res
 }
 
 #[cfg(test)]
@@ -509,6 +565,21 @@ mod tests {
         );
         assert!(resync_text.contains("alice-job-1"));
         assert!(!resync_text.contains("bob-job-1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn build_app_wires_ytdlp_archive_inside_data_dir() {
+        let tmp = std::env::temp_dir().join(format!("nd-app-arch-{}", Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let music_dir = tmp.join("music");
+        let config = AppConfig::for_test(data_dir.clone(), music_dir.clone()).unwrap();
+        let (_router, state) = build_app(config).unwrap();
+
+        let expected = data_dir.join("ytdlp-archive.txt");
+        assert_eq!(state.jobs.archive_path(), Some(expected.as_path()));
+        assert!(!state.jobs.archive_path().unwrap().starts_with(&music_dir));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

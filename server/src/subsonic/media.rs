@@ -3,6 +3,7 @@ use std::io::{Cursor, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
@@ -26,6 +27,17 @@ use crate::subsonic::response::{subsonic_error, ResponseFormat};
 
 const MAX_CONCURRENT_TRANSCODES: usize = 4;
 const MAX_COVER_CACHE_FILES: usize = 4000;
+const COVER_PRUNE_INTERVAL_WRITES: u64 = 50;
+
+static COVER_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+static COVER_PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct PruneFlagGuard;
+impl Drop for PruneFlagGuard {
+    fn drop(&mut self) {
+        COVER_PRUNE_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
 const RFC5987_ATTR_CHAR: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'!')
@@ -125,6 +137,9 @@ pub async fn serve_raw_audio_file(
         Ok(m) if m.is_file() => m,
         _ => return (StatusCode::NOT_FOUND, "Audio file not found").into_response(),
     };
+    if download_filename.is_none() && etag_matches_if_none_match(headers, etag) {
+        return not_modified_response(etag, "private, max-age=3600");
+    }
     let total = meta.len();
 
     let mut file = match tokio::fs::File::open(abs_path).await {
@@ -395,11 +410,67 @@ async fn write_cover_cache_atomic(
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return;
     }
-    let dir_owned = cache_dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        prune_cover_cache_to_limit(&dir_owned, MAX_COVER_CACHE_FILES);
-    })
-    .await;
+    let count = COVER_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if (count + 1).is_multiple_of(COVER_PRUNE_INTERVAL_WRITES)
+        && COVER_PRUNE_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        let dir_owned = cache_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _guard = PruneFlagGuard;
+            prune_cover_cache_to_limit(&dir_owned, MAX_COVER_CACHE_FILES);
+        });
+    }
+}
+
+pub(crate) fn etag_matches_if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let clean_target = etag.trim().trim_matches('"');
+    if clean_target.is_empty() {
+        return false;
+    }
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token == "*" {
+            return true;
+        }
+        let unweak = token
+            .strip_prefix("W/")
+            .or_else(|| token.strip_prefix("w/"))
+            .unwrap_or(token)
+            .trim();
+        if unweak.trim_matches('"') == clean_target {
+            return true;
+        }
+    }
+    false
+}
+
+fn not_modified_response(etag: &str, cache_control: &'static str) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    let trimmed = etag.trim();
+    let quoted = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed.to_string()
+    } else {
+        format!("\"{trimmed}\"")
+    };
+    if let Ok(et) = HeaderValue::from_str(&quoted) {
+        h.insert(header::ETAG, et);
+    }
+    response
+}
+
+fn cache_control_for(short_cache: bool) -> &'static str {
+    if short_cache {
+        "private, max-age=300"
+    } else {
+        "public, max-age=604800"
+    }
 }
 
 fn prune_cover_cache_to_limit(cache_dir: &Path, max_files: usize) {
@@ -439,6 +510,7 @@ pub async fn handle_get_cover_art(
     data_dir: &Path,
     cover_id: &str,
     size: Option<u32>,
+    headers: &HeaderMap,
     user_id: &str,
     is_admin: bool,
     resp_format: &ResponseFormat,
@@ -460,6 +532,7 @@ pub async fn handle_get_cover_art(
             clean_trimmed,
             clamped_size,
             &size_suffix,
+            headers,
             user_id,
             is_admin,
             resp_format,
@@ -477,6 +550,7 @@ pub async fn handle_get_cover_art(
                     &songs,
                     clamped_size,
                     &size_suffix,
+                    headers,
                     is_private,
                     resp_format,
                 )
@@ -507,6 +581,7 @@ pub async fn handle_get_cover_art(
                             &songs,
                             clamped_size,
                             &size_suffix,
+                            headers,
                             is_private,
                             resp_format,
                         )
@@ -523,11 +598,15 @@ pub async fn handle_get_cover_art(
         };
 
     let cache_key = format!("{}_{}_{}", info.id, info.mtime_ms, size_suffix);
+    let short_cache = is_private_playlist || clean_trimmed.starts_with("ar-");
+    if etag_matches_if_none_match(headers, &cache_key) {
+        return not_modified_response(&cache_key, cache_control_for(short_cache));
+    }
     let cache_path = cache_dir.join(&cache_key);
 
     if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
         let mime = sniff_image_mime(&cached_bytes);
-        return image_response(cached_bytes, mime, &cache_key, is_private_playlist);
+        return image_response(cached_bytes, mime, &cache_key, short_cache);
     }
 
     let root_owned = music_root.to_path_buf();
@@ -541,7 +620,6 @@ pub async fn handle_get_cover_art(
         return subsonic_error(resp_format, 70, "Cover art not found");
     };
 
-    let short_cache = is_private_playlist || clean_trimmed.starts_with("ar-");
     let (final_bytes, final_mime) =
         resize_and_cache_cover(&cache_dir, &cache_key, raw_bytes, raw_mime, clamped_size).await;
 
@@ -582,6 +660,7 @@ async fn serve_artist_cover_art(
     artist_id: &str,
     clamped_size: Option<u32>,
     size_suffix: &str,
+    headers: &HeaderMap,
     user_id: &str,
     is_admin: bool,
     resp_format: &ResponseFormat,
@@ -602,6 +681,9 @@ async fn serve_artist_cover_art(
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
                     let cache_key = format!("arlocal_{artist_id}_{mtime_ms}_{size_suffix}");
+                    if etag_matches_if_none_match(headers, &cache_key) {
+                        return not_modified_response(&cache_key, cache_control_for(false));
+                    }
                     let cache_path = cache_dir.join(&cache_key);
                     if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
                         let mime = sniff_image_mime(&cached_bytes);
@@ -627,11 +709,25 @@ async fn serve_artist_cover_art(
     }
 
     // Priority 2 & 3: Saved YouTube/Deezer portrait or on-demand Deezer fetch
+    if let Some(mtime_ms) = artist_art.saved_artist_image_mtime_ms(&artist.id).await {
+        let cache_key = format!("arimg_{artist_id}_{mtime_ms}_{size_suffix}");
+        if etag_matches_if_none_match(headers, &cache_key) {
+            return not_modified_response(&cache_key, cache_control_for(false));
+        }
+        let cache_path = cache_dir.join(&cache_key);
+        if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
+            let mime = sniff_image_mime(&cached_bytes);
+            return image_response(cached_bytes, mime, &cache_key, false);
+        }
+    }
     if let Some((raw_bytes, mtime_ms)) = artist_art
         .get_or_fetch_artist_image(&artist.id, &artist.name, db)
         .await
     {
         let cache_key = format!("arimg_{artist_id}_{mtime_ms}_{size_suffix}");
+        if etag_matches_if_none_match(headers, &cache_key) {
+            return not_modified_response(&cache_key, cache_control_for(false));
+        }
         let cache_path = cache_dir.join(&cache_key);
         if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
             let mime = sniff_image_mime(&cached_bytes);
@@ -649,6 +745,9 @@ async fn serve_artist_cover_art(
         _ => return subsonic_error(resp_format, 70, "Cover art not found"),
     };
     let cache_key = format!("arfb_{}_{}_{}", song_info.id, song_info.mtime_ms, size_suffix);
+    if etag_matches_if_none_match(headers, &cache_key) {
+        return not_modified_response(&cache_key, cache_control_for(true));
+    }
     let cache_path = cache_dir.join(&cache_key);
     if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
         let mime = sniff_image_mime(&cached_bytes);
@@ -669,12 +768,14 @@ async fn serve_artist_cover_art(
     image_response(final_bytes, final_mime, &cache_key, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_playlist_cover_collage(
     music_root: &Path,
     cache_dir: &Path,
     songs: &[SongFileInfo],
     clamped_size: Option<u32>,
     size_suffix: &str,
+    headers: &HeaderMap,
     is_private_playlist: bool,
     resp_format: &ResponseFormat,
 ) -> Response {
@@ -691,6 +792,9 @@ async fn serve_playlist_cover_collage(
     }
     let digest = hex::encode(hasher.finalize());
     let cache_key = format!("plcollage_{}_{}", &digest[..16], size_suffix);
+    if etag_matches_if_none_match(headers, &cache_key) {
+        return not_modified_response(&cache_key, cache_control_for(is_private_playlist));
+    }
     let cache_path = cache_dir.join(&cache_key);
 
     if let Some(cached_bytes) = read_cover_cache(&cache_path).await {
@@ -893,11 +997,7 @@ fn image_response(
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if short_cache {
-            "private, max-age=300"
-        } else {
-            "public, max-age=604800"
-        }),
+        HeaderValue::from_static(cache_control_for(short_cache)),
     );
     if let Ok(et) = HeaderValue::from_str(&format!("\"{etag}\"")) {
         h.insert(header::ETAG, et);
@@ -1090,5 +1190,28 @@ mod tests {
         assert!(remaining.contains(&"entry_3".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_if_none_match_variants() {
+        let mut h = HeaderMap::new();
+        assert!(!etag_matches_if_none_match(&h, "so-1_100_128"));
+
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"so-1_100_128\""));
+        assert!(etag_matches_if_none_match(&h, "so-1_100_128"));
+        assert!(etag_matches_if_none_match(&h, "\"so-1_100_128\""));
+        assert!(!etag_matches_if_none_match(&h, "so-1_100_256"));
+
+        h.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"other\", \"so-1_100_128\""),
+        );
+        assert!(etag_matches_if_none_match(&h, "so-1_100_128"));
+
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"so-1_100_128\""));
+        assert!(etag_matches_if_none_match(&h, "so-1_100_128"));
+
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(etag_matches_if_none_match(&h, "anything"));
     }
 }

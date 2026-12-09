@@ -3479,3 +3479,182 @@ async fn artist_cover_art_priority_and_subsonic_compat_e2e() {
     assert!(medium.contains(&format!("id={cached_id}")) && medium.contains("size=300"), "medium={medium}");
     assert!(large.contains(&format!("id={cached_id}")) && large.contains("size=600"), "large={large}");
 }
+
+#[tokio::test]
+async fn compression_etag_304_and_static_cache_headers_e2e() {
+    assert!(ffmpeg_available(), "ffmpeg must be installed for E2E tests");
+    let sandbox = TempDirGuard::new("nd-rust-perf-e2e");
+    let data_dir = sandbox.path().join("data");
+    let music_dir = sandbox.path().join("music");
+    let static_dir = sandbox.path().join("static");
+    let assets_dir = static_dir.join("assets");
+    let album_dir = music_dir.join("Perf Artist").join("Perf Album");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    std::fs::write(static_dir.join("index.html"), "<!doctype html><html><body>OK</body></html>").unwrap();
+    std::fs::write(assets_dir.join("app-abc123.js"), "console.log('hello-world-asset-payload');".repeat(20)).unwrap();
+
+    let cover_png = sandbox.path().join("cover.png");
+    create_solid_color_png(&cover_png, 50, 120, 200);
+    generate_fixture_mp3(
+        &album_dir.join("01 - Perf Track.mp3"),
+        &cover_png,
+        "Perf Artist",
+        "Perf Album",
+        "Perf Track",
+        "1",
+    );
+
+    let mut cfg = AppConfig::for_test(data_dir, music_dir).unwrap();
+    cfg.serve_static = true;
+    cfg.static_dir = static_dir;
+    let (app, state) = build_app(cfg).unwrap();
+    state.scanner.run_full_scan().await.unwrap();
+
+    let songs = state.db.get_top_songs("admin", "Perf Artist", 5).unwrap();
+    let song_id = songs[0].id.clone();
+    let artist_id = navidrome_reworked_server::db::deterministic_id("ar", "perf artist");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base = format!("http://{addr}");
+    // reqwest client with gzip enabled can still inspect raw response if we use a no-auto-decompress or header check;
+    // Wait: reqwest defaults to auto-decompressing gzip unless configured, so let's build a raw client without gzip auto-decode
+    // OR check header via tokio TcpStream / reqwest no_gzip.
+    // Let's check reqwest's ClientBuilder: `no_gzip()` is only available when `gzip` feature is enabled (which isn't in Cargo.toml),
+    // so reqwest doesn't send Accept-Encoding: gzip unless we set it explicitly, and doesn't auto-decode it!
+    let http = reqwest::Client::new();
+
+    // 1. Gzip compression on /rest/getArtists.view when client sends Accept-Encoding: gzip
+    let gz_resp = http
+        .get(format!("{base}/rest/getArtists.view"))
+        .query(&subsonic_qs("admin", "admin123", "json"))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = gz_resp.bytes().await.unwrap();
+    let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+    let mut decompressed = String::new();
+    std::io::Read::read_to_string(&mut decoder, &mut decompressed).unwrap();
+    let parsed_json: Value = serde_json::from_str(&decompressed).unwrap();
+    assert_eq!(parsed_json["subsonic-response"]["status"], "ok");
+
+    // 2. No gzip on /rest/getCoverArt.view and /rest/stream.view, and 304 Not Modified on If-None-Match
+    for cover_target in [song_id.clone(), artist_id.clone()] {
+        let mut cov_qs = subsonic_qs("admin", "admin123", "json");
+        cov_qs.push(("id".into(), cover_target.clone()));
+        cov_qs.push(("size".into(), "128".into()));
+        let cov_resp = http
+            .get(format!("{base}/rest/getCoverArt.view"))
+            .query(&cov_qs)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cov_resp.status(), reqwest::StatusCode::OK);
+        assert!(cov_resp.headers().get(reqwest::header::CONTENT_ENCODING).is_none());
+        let etag = cov_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let not_mod = http
+            .get(format!("{base}/rest/getCoverArt.view"))
+            .query(&cov_qs)
+            .header(reqwest::header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert!(not_mod.bytes().await.unwrap().is_empty());
+
+        let mismatch = http
+            .get(format!("{base}/rest/getCoverArt.view"))
+            .query(&cov_qs)
+            .header(reqwest::header::IF_NONE_MATCH, "\"stale-etag\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), reqwest::StatusCode::OK);
+    }
+
+    let mut stream_qs = subsonic_qs("admin", "admin123", "json");
+    stream_qs.push(("id".into(), song_id));
+    let stream_resp = http
+        .get(format!("{base}/rest/stream.view"))
+        .query(&stream_qs)
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), reqwest::StatusCode::OK);
+    assert!(stream_resp.headers().get(reqwest::header::CONTENT_ENCODING).is_none());
+    let stream_etag = stream_resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let stream_304 = http
+        .get(format!("{base}/rest/stream.view"))
+        .query(&stream_qs)
+        .header(reqwest::header::IF_NONE_MATCH, &stream_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert!(stream_304.bytes().await.unwrap().is_empty());
+
+    // 3. Static asset Cache-Control headers + gzip
+    let asset_resp = http
+        .get(format!("{base}/assets/app-abc123.js"))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+
+    let html_resp = http.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(html_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+}
