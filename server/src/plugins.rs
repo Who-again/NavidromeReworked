@@ -159,6 +159,16 @@ struct LoadedExternalPlugin {
 }
 
 const MAX_CONCURRENT_PLUGIN_HOOKS: usize = 8;
+const MAX_PENDING_PLUGIN_DISPATCHES: usize = 64;
+const MAX_PLUGIN_STDERR_BYTES: usize = 16 * 1024;
+
+struct PendingDispatchGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for PendingDispatchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 pub struct PluginRegistry {
@@ -168,6 +178,7 @@ pub struct PluginRegistry {
     builtin_ytdlp_enabled: Arc<RwLock<bool>>,
     external: Arc<RwLock<HashMap<String, LoadedExternalPlugin>>>,
     hook_semaphore: Arc<Semaphore>,
+    pending_dispatches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl PluginRegistry {
@@ -176,6 +187,7 @@ impl PluginRegistry {
         let _ = std::fs::create_dir_all(&plugins_dir);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build plugin reqwest client");
 
@@ -192,6 +204,7 @@ impl PluginRegistry {
             builtin_ytdlp_enabled: Arc::new(RwLock::new(ytdlp_enabled)),
             external: Arc::new(RwLock::new(HashMap::new())),
             hook_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_HOOKS)),
+            pending_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         registry.reload_sync();
@@ -405,12 +418,25 @@ impl PluginRegistry {
         };
 
         for (plugin_id, hook, plugin_dir) in targets {
+            let prev = self
+                .pending_dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if prev >= MAX_PENDING_PLUGIN_DISPATCHES {
+                self.pending_dispatches
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+            let pending_guard = PendingDispatchGuard(self.pending_dispatches.clone());
             let reg = self.clone();
             let ev = event.clone();
             tokio::spawn(async move {
+                let _pending = pending_guard;
                 let Ok(_permit) = reg.hook_semaphore.acquire().await else {
                     return;
                 };
+                if !reg.is_enabled(&plugin_id).await {
+                    return;
+                }
                 let res = reg.execute_hook(&hook, &plugin_dir, &ev).await;
                 let mut ext = reg.external.write().await;
                 if let Some(p) = ext.get_mut(&plugin_id) {
@@ -474,24 +500,56 @@ impl PluginRegistry {
                     cmd.creation_flags(CREATE_NO_WINDOW);
                 }
 
+                let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
                 let mut child = cmd
                     .spawn()
                     .map_err(|e| format!("Failed to spawn plugin command: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-                    let _ = stdin.write_all(&bytes).await;
-                    let _ = stdin.shutdown().await;
-                }
-
+                let stdin = child.stdin.take();
+                let stderr = child.stderr.take();
                 let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 60_000));
-                let out = tokio::time::timeout(timeout, child.wait_with_output())
+
+                let run_fut = async {
+                    let write_fut = async {
+                        if let Some(mut s) = stdin {
+                            let _ = s.write_all(&bytes).await;
+                            let _ = s.shutdown().await;
+                        }
+                    };
+                    let stderr_fut = async {
+                        use tokio::io::AsyncReadExt;
+                        let mut captured = Vec::new();
+                        if let Some(mut err_pipe) = stderr {
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                match err_pipe.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let remaining =
+                                            MAX_PLUGIN_STDERR_BYTES.saturating_sub(captured.len());
+                                        if remaining > 0 {
+                                            captured.extend_from_slice(&buf[..n.min(remaining)]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        captured
+                    };
+                    let (_, stderr_bytes) = tokio::join!(write_fut, stderr_fut);
+                    let status = child
+                        .wait()
+                        .await
+                        .map_err(|e| format!("Plugin command failed: {e}"))?;
+                    Ok::<_, String>((status, stderr_bytes))
+                };
+
+                let (status, stderr_bytes) = tokio::time::timeout(timeout, run_fut)
                     .await
-                    .map_err(|_| "Plugin command timed out".to_string())?
-                    .map_err(|e| format!("Plugin command failed: {e}"))?;
-                if !out.status.success() {
-                    let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    .map_err(|_| "Plugin command timed out".to_string())??;
+                if !status.success() {
+                    let err_txt = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
                     return Err(if err_txt.is_empty() {
-                        format!("Plugin command exited with {:?}", out.status.code())
+                        format!("Plugin command exited with {:?}", status.code())
                     } else {
                         err_txt
                     });

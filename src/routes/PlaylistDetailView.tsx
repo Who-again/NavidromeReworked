@@ -9,6 +9,7 @@ import {
   useReorderPlaylistMutation,
   useUpdatePlaylistMutation,
 } from '@/lib/subsonic/queries';
+import { useCurrentUserQuery } from '@/lib/api/queries';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
 import { Artwork } from '@/components/shared/Artwork';
@@ -33,6 +34,8 @@ export function PlaylistDetailView() {
   const { playlistId } = useParams({ strict: false }) as { playlistId: string };
   const navigate = useNavigate();
   const activeSession = useAuthStore((s) => s.getActiveSession());
+  const { data: currentUserData } = useCurrentUserQuery();
+  const isAdmin = Boolean(currentUserData?.user?.isAdmin);
   const { data: playlist, isLoading } = usePlaylistQuery(playlistId);
   const updatePlaylist = useUpdatePlaylistMutation();
   const reorderPlaylist = useReorderPlaylistMutation();
@@ -44,6 +47,11 @@ export function PlaylistDetailView() {
   const [name, setName] = useState('');
   const [comment, setComment] = useState('');
   const [isPublic, setIsPublic] = useState(false);
+
+  useEffect(() => {
+    setEditing(false);
+    setDeleteDialogOpen(false);
+  }, [playlistId]);
 
   useEffect(() => {
     if (playlist && !editing) {
@@ -58,6 +66,7 @@ export function PlaylistDetailView() {
 
   const songs = playlist.entry ?? [];
   const canEdit =
+    isAdmin ||
     !playlist.owner ||
     !activeSession?.username ||
     playlist.owner.toLowerCase() === activeSession.username.toLowerCase();
@@ -121,7 +130,7 @@ export function PlaylistDetailView() {
       <div className="flex flex-col gap-5 rounded-xl border border-border bg-card/60 p-6 sm:flex-row sm:items-end">
         <Artwork coverArtId={playlist.coverArt} alt={playlist.name} size={400} className="h-40 w-40 shrink-0" />
         <div className="min-w-0 flex-1 space-y-3">
-          {editing ? (
+          {editing && canEdit ? (
             <div className="space-y-2.5 max-w-md">
               <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Playlist name" />
               <Input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Description" />

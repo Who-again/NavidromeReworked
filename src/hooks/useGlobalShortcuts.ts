@@ -44,16 +44,28 @@ function hasTextOrOverlayBlock(target: EventTarget | null, allowShortcutsDialog:
     }
     const dialog = el.closest('[role="dialog"]');
     if (dialog) {
-      if (!allowShortcutsDialog) return true;
-      const shortcutsDialog = el.closest('[data-shortcuts-dialog="true"]');
-      if (!shortcutsDialog) return true;
-      // Block if another dialog is nested inside ShortcutsDialog
-      if (
-        dialog !== shortcutsDialog &&
-        typeof (shortcutsDialog as { contains?: (other: unknown) => boolean }).contains === 'function' &&
-        (shortcutsDialog as { contains: (other: unknown) => boolean }).contains(dialog)
-      ) {
-        return true;
+      const fullscreenDialog = el.closest('[data-fullscreen-player="true"]');
+      if (fullscreenDialog && dialog === fullscreenDialog) {
+        const hasOtherOverlay =
+          typeof document !== 'undefined' &&
+          Boolean(
+            document.querySelector(
+              '[role="dialog"]:not([data-fullscreen-player="true"]), [role="alertdialog"]',
+            ),
+          );
+        if (hasOtherOverlay) return true;
+      } else {
+        if (!allowShortcutsDialog) return true;
+        const shortcutsDialog = el.closest('[data-shortcuts-dialog="true"]');
+        if (!shortcutsDialog) return true;
+        // Block if another dialog is nested inside ShortcutsDialog
+        if (
+          dialog !== shortcutsDialog &&
+          typeof (shortcutsDialog as { contains?: (other: unknown) => boolean }).contains === 'function' &&
+          (shortcutsDialog as { contains: (other: unknown) => boolean }).contains(dialog)
+        ) {
+          return true;
+        }
       }
     }
   }

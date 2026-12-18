@@ -40,21 +40,33 @@ import { SoundwaveCanvas } from './SoundwaveCanvas';
 const AUTO_HIDE_DELAY_MS = 4000;
 
 function PlayerScrubber({ disabled, isLive }: { disabled: boolean; isLive: boolean }) {
+  const currentTrackId = usePlayerStore((s) => s.currentTrack?.id);
   const currentTime = usePlayerStore((s) => s.currentTime);
   const duration = usePlayerStore((s) => s.duration);
   const seek = usePlayerStore((s) => s.seek);
+  const [dragTime, setDragTime] = useState<number | null>(null);
+
+  useEffect(() => {
+    setDragTime(null);
+  }, [currentTrackId]);
+
+  const displayedTime = dragTime ?? currentTime;
 
   return (
     <div className="hidden w-full items-center gap-2.5 sm:flex">
       <span className="w-10 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
-        {formatDuration(currentTime)}
+        {formatDuration(displayedTime)}
       </span>
       <Slider
-        value={[currentTime]}
+        value={[displayedTime]}
         max={Math.max(duration, 1)}
         step={0.5}
         disabled={disabled}
-        onValueChange={([v]) => seek(v)}
+        onValueChange={([v]) => setDragTime(v)}
+        onValueCommit={([v]) => {
+          setDragTime(null);
+          seek(v);
+        }}
         className="group flex-1 cursor-pointer"
       />
       <span className="w-10 font-mono text-[11px] tabular-nums text-muted-foreground">
@@ -178,7 +190,10 @@ export function PlayerBar() {
       <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex flex-col items-center px-3 pb-4 sm:px-6">
         <button
           type="button"
-          onClick={revealNow}
+          onClick={(e) => {
+            e.currentTarget.blur();
+            revealNow();
+          }}
           onMouseEnter={revealNow}
           tabIndex={isShown ? -1 : 0}
           aria-hidden={isShown}
@@ -218,7 +233,7 @@ export function PlayerBar() {
               : 'pointer-events-none translate-y-[calc(100%+28px)] opacity-0 scale-[0.98]',
           )}
         >
-          <SoundwaveCanvas />
+          <SoundwaveCanvas visible={isShown} />
 
           <div className="relative z-10 flex items-center justify-between gap-2 sm:gap-4">
             {/* Left: Now Playing */}

@@ -6,6 +6,7 @@ export type YtdlpAudioFormat = 'opus' | 'mp3' | 'm4a' | 'flac' | 'best';
 export interface YtdlpPresetOptions {
   audioFormat: YtdlpAudioFormat;
   embedMetadata: boolean;
+  preferSourceMetadata?: boolean;
   embedThumbnail: boolean;
   squareCropThumbnail: boolean;
   writeSyncedLyrics: boolean;
@@ -93,11 +94,18 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
       ...(init.headers ?? {}),
     },
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const errData = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errData.error || `Request failed (${res.status})`);
   }
-  return data;
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new Error('Invalid JSON response from server');
+  }
 }
 
 export function fetchYtdlpStatus(): Promise<YtdlpSystemStatus> {

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Mic2, Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward } from 'lucide-react';
 import { cn, formatAudioSpecs, formatDuration } from '@/lib/utils';
 import type { SubsonicSong } from '@/lib/subsonic/types';
@@ -56,6 +56,13 @@ function FullscreenPlayerContent({
 
   const client = useAuthStore((s) => s.getClient());
   const { data: lyrics } = useLyricsQuery(currentTrack.id, currentTrack.artist, currentTrack.title);
+  const [dragTime, setDragTime] = useState<number | null>(null);
+
+  useEffect(() => {
+    setDragTime(null);
+  }, [currentTrack.id]);
+
+  const displayedTime = dragTime ?? currentTime;
   const activeLineRef = useRef<HTMLButtonElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const exitButtonRef = useRef<HTMLButtonElement>(null);
@@ -166,7 +173,7 @@ function FullscreenPlayerContent({
           <Artwork
             coverArtId={currentTrack.coverArt ?? currentTrack.albumId}
             alt={currentTrack.title}
-            size={600}
+            size={512}
             className="w-full max-w-sm rounded-xl border border-border shadow-2xl"
           />
 
@@ -180,13 +187,17 @@ function FullscreenPlayerContent({
 
             <div className="flex items-center gap-3">
               <span className="w-10 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                {formatDuration(currentTime)}
+                {formatDuration(displayedTime)}
               </span>
               <Slider
-                value={[currentTime]}
+                value={[displayedTime]}
                 max={Math.max(duration, 1)}
                 step={0.5}
-                onValueChange={([v]) => seek(v)}
+                onValueChange={([v]) => setDragTime(v)}
+                onValueCommit={([v]) => {
+                  setDragTime(null);
+                  seek(v);
+                }}
                 className="group flex-1 cursor-pointer"
               />
               <span className="w-10 text-left font-mono text-xs tabular-nums text-muted-foreground">

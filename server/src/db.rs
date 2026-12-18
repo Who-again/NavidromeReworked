@@ -558,6 +558,7 @@ impl Database {
                 year INTEGER,
                 genre TEXT,
                 genres_json TEXT NOT NULL DEFAULT '[]',
+                is_compilation INTEGER NOT NULL DEFAULT 0,
                 cover_art_id TEXT,
                 has_embedded_art INTEGER NOT NULL DEFAULT 0,
                 folder_art_path TEXT,
@@ -733,6 +734,8 @@ impl Database {
         .map_err(|e| format!("Failed to migrate artists.cached_artist_art: {e}"))?;
         Self::ensure_column_exists(&tx, "songs", "artist_art_path", "TEXT")
             .map_err(|e| format!("Failed to migrate songs.artist_art_path: {e}"))?;
+        Self::ensure_column_exists(&tx, "songs", "is_compilation", "INTEGER NOT NULL DEFAULT 0")
+            .map_err(|e| format!("Failed to migrate songs.is_compilation: {e}"))?;
         tx.execute(
             "UPDATE artists
              SET cover_art_id = id
@@ -1615,7 +1618,7 @@ impl Database {
                 id, path, parent_dir, title, sort_title,
                 album_id, album_name, artist_id, artist_name,
                 display_artist, display_album_artist, artists_json, album_artists_json,
-                track, disc_number, year, genre, genres_json,
+                track, disc_number, year, genre, genres_json, is_compilation,
                 cover_art_id, has_embedded_art, folder_art_path, artist_art_path,
                 size, mtime_ms, content_type, suffix, duration,
                 bit_rate, bit_depth, sampling_rate, channel_count, bpm, comment,
@@ -1625,7 +1628,7 @@ impl Database {
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18,
+                ?14, ?15, ?16, ?17, ?18, ?39,
                 ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27,
                 ?28, ?29, ?30, ?31, ?32, ?33,
@@ -1649,6 +1652,7 @@ impl Database {
                 year = excluded.year,
                 genre = excluded.genre,
                 genres_json = excluded.genres_json,
+                is_compilation = excluded.is_compilation,
                 cover_art_id = excluded.cover_art_id,
                 has_embedded_art = excluded.has_embedded_art,
                 folder_art_path = excluded.folder_art_path,
@@ -1707,7 +1711,8 @@ impl Database {
                 t.rg_album_gain,
                 t.rg_track_peak,
                 t.rg_album_peak,
-                now
+                now,
+                t.is_compilation as i64
             ],
         )?;
         Ok(())
@@ -1733,6 +1738,8 @@ impl Database {
                 duration = COALESCE((SELECT SUM(s.duration) FROM songs s WHERE s.album_id = albums.id), 0),
                 year = (SELECT MAX(s.year) FROM songs s WHERE s.album_id = albums.id),
                 genre = (SELECT s.genre FROM songs s WHERE s.album_id = albums.id AND s.genre IS NOT NULL LIMIT 1),
+                genres_json = COALESCE((SELECT s.genres_json FROM songs s WHERE s.album_id = albums.id AND s.genres_json IS NOT NULL AND s.genres_json != '[]' LIMIT 1), '[]'),
+                is_compilation = EXISTS(SELECT 1 FROM songs s WHERE s.album_id = albums.id AND s.is_compilation = 1),
                 cover_art_id = (SELECT s.cover_art_id FROM songs s WHERE s.album_id = albums.id AND s.cover_art_id IS NOT NULL ORDER BY COALESCE(s.disc_number, 1), COALESCE(s.track, 999) LIMIT 1),
                 updated_at = ?1",
             params![now],
@@ -2014,9 +2021,10 @@ impl Database {
              )",
             "ORDER BY RANDOM() LIMIT ?3",
         );
+        let count = count.clamp(1, 200) as i64;
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![user_id, artist_id, count as i64], Self::map_artist_row)
+            .query_map(params![user_id, artist_id, count], Self::map_artist_row)
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
@@ -2610,17 +2618,46 @@ impl Database {
     ) -> Result<Vec<SubsonicSongDto>, String> {
         let conn = self.read_conn()?;
         let count = count.clamp(1, 200) as i64;
-        let seed_genre: Option<String> = conn
-            .query_row("SELECT genre FROM songs WHERE id = ?1", params![id], |r| r.get(0))
+        let seed_genre: Option<String> = if id.starts_with("ar-") {
+            conn.query_row(
+                "SELECT genre FROM songs WHERE artist_id = ?1 AND genre IS NOT NULL AND TRIM(genre) != '' LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| e.to_string())?
-            .flatten();
+        } else if id.starts_with("al-") {
+            conn.query_row(
+                "SELECT genre FROM songs WHERE album_id = ?1 AND genre IS NOT NULL AND TRIM(genre) != '' LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.query_row("SELECT genre FROM songs WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .flatten()
+        };
 
         if let Some(g) = seed_genre.filter(|s| !s.trim().is_empty()) {
-            let sql = Self::song_select_sql(
-                "WHERE s.id != ?2 AND LOWER(COALESCE(s.genre, '')) = LOWER(?3)",
-                "ORDER BY RANDOM() LIMIT ?4",
-            );
+            let sql = if id.starts_with("ar-") {
+                Self::song_select_sql(
+                    "WHERE s.artist_id != ?2 AND LOWER(COALESCE(s.genre, '')) = LOWER(?3)",
+                    "ORDER BY RANDOM() LIMIT ?4",
+                )
+            } else if id.starts_with("al-") {
+                Self::song_select_sql(
+                    "WHERE s.album_id != ?2 AND LOWER(COALESCE(s.genre, '')) = LOWER(?3)",
+                    "ORDER BY RANDOM() LIMIT ?4",
+                )
+            } else {
+                Self::song_select_sql(
+                    "WHERE s.id != ?2 AND LOWER(COALESCE(s.genre, '')) = LOWER(?3)",
+                    "ORDER BY RANDOM() LIMIT ?4",
+                )
+            };
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![user_id, id, g, count], Self::map_song_row)
@@ -3001,7 +3038,7 @@ impl Database {
             .prepare(
                 "SELECT
                     p.id, p.name, p.comment, COALESCE(u.username, 'admin'), p.is_public,
-                    COUNT(pt.song_id) AS song_count,
+                    COUNT(s.id) AS song_count,
                     COALESCE(SUM(s.duration), 0) AS total_duration,
                     p.created_at, p.updated_at
                  FROM playlists p
@@ -3170,13 +3207,25 @@ impl Database {
                 new_pid
             };
 
+            let mut exists_stmt = tx
+                .prepare("SELECT 1 FROM songs WHERE id = ?1")
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             let mut ins = tx
                 .prepare("INSERT INTO playlist_tracks (playlist_id, position, song_id) VALUES (?1, ?2, ?3)")
                 .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
-            for (idx, sid) in song_ids.iter().enumerate() {
-                ins.execute(params![pid, idx as i64, sid])
+            let mut next_pos: i64 = 0;
+            for sid in song_ids {
+                let exists: Option<i64> = exists_stmt
+                    .query_row(params![sid], |r| r.get(0))
+                    .optional()
                     .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+                if exists.is_some() {
+                    ins.execute(params![pid, next_pos, sid])
+                        .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+                    next_pos += 1;
+                }
             }
+            drop(exists_stmt);
             drop(ins);
             tx.commit()
                 .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
@@ -3244,7 +3293,12 @@ impl Database {
 
         if !song_indexes_to_remove.is_empty() || !song_ids_to_add.is_empty() {
             let mut stmt = tx
-                .prepare("SELECT song_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC")
+                .prepare(
+                    "SELECT pt.song_id FROM playlist_tracks pt
+                     INNER JOIN songs s ON s.id = pt.song_id
+                     WHERE pt.playlist_id = ?1
+                     ORDER BY pt.position ASC",
+                )
                 .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
             let current: Vec<String> = stmt
                 .query_map(params![playlist_id], |r| r.get(0))
@@ -3260,7 +3314,19 @@ impl Database {
                 .filter(|(idx, _)| !remove_set.contains(idx))
                 .map(|(_, s)| s)
                 .collect();
-            updated.extend(song_ids_to_add.iter().cloned());
+            let mut exists_stmt = tx
+                .prepare("SELECT 1 FROM songs WHERE id = ?1")
+                .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+            for sid in song_ids_to_add {
+                let exists: Option<i64> = exists_stmt
+                    .query_row(params![sid], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
+                if exists.is_some() {
+                    updated.push(sid.clone());
+                }
+            }
+            drop(exists_stmt);
 
             tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![playlist_id])
                 .map_err(|e| PlaylistWriteError::Db(e.to_string()))?;
@@ -3479,25 +3545,49 @@ impl Database {
             return Ok(UpdateShareOutcome::Forbidden);
         }
 
-        match expires {
-            ExpiresUpdate::Keep => {
+        let desc_action: Option<Option<&str>> = description.map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+
+        match (desc_action, expires) {
+            (Some(new_desc), ExpiresUpdate::Keep) => {
                 tx.execute(
-                    "UPDATE shares SET description = COALESCE(?1, description) WHERE id = ?2",
-                    params![description, id],
+                    "UPDATE shares SET description = ?1 WHERE id = ?2",
+                    params![new_desc, id],
                 )
                 .map_err(|e| e.to_string())?;
             }
-            ExpiresUpdate::Clear => {
+            (Some(new_desc), ExpiresUpdate::Clear) => {
                 tx.execute(
-                    "UPDATE shares SET description = COALESCE(?1, description), expires_at = NULL WHERE id = ?2",
-                    params![description, id],
+                    "UPDATE shares SET description = ?1, expires_at = NULL WHERE id = ?2",
+                    params![new_desc, id],
                 )
                 .map_err(|e| e.to_string())?;
             }
-            ExpiresUpdate::Set(ref ts) => {
+            (Some(new_desc), ExpiresUpdate::Set(ref ts)) => {
                 tx.execute(
-                    "UPDATE shares SET description = COALESCE(?1, description), expires_at = ?2 WHERE id = ?3",
-                    params![description, ts, id],
+                    "UPDATE shares SET description = ?1, expires_at = ?2 WHERE id = ?3",
+                    params![new_desc, ts, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            (None, ExpiresUpdate::Keep) => {}
+            (None, ExpiresUpdate::Clear) => {
+                tx.execute(
+                    "UPDATE shares SET expires_at = NULL WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            (None, ExpiresUpdate::Set(ref ts)) => {
+                tx.execute(
+                    "UPDATE shares SET expires_at = ?1 WHERE id = ?2",
+                    params![ts, id],
                 )
                 .map_err(|e| e.to_string())?;
             }

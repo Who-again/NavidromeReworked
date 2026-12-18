@@ -269,6 +269,14 @@ fn extract_youtube_avatar_url_from_ytdlp_json_with_opts(
 #[derive(Debug, Deserialize)]
 struct DeezerSearchResponse {
     data: Option<Vec<DeezerArtistItem>>,
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug)]
+enum FetchImageOutcome {
+    Found(Vec<u8>),
+    NotFound,
+    TransientError,
 }
 
 #[derive(Debug, Deserialize)]
@@ -373,7 +381,7 @@ impl ArtistArtService {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
-            .redirect(Policy::limited(3))
+            .redirect(Policy::none())
             .user_agent("Mozilla/5.0 (compatible; NavidromeReworked/1.0)")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -475,34 +483,76 @@ impl ArtistArtService {
         validate_safe_remote_url(raw_url).await.ok()
     }
 
-    async fn download_and_validate_image(&self, raw_url: &str) -> Option<Vec<u8>> {
-        let safe_url = self.validate_url_if_needed(raw_url).await?;
-        let mut resp = self.http.get(&safe_url).send().await.ok()?;
+    async fn get_following_validated_redirects(
+        &self,
+        raw_url: &str,
+        extra_headers: &[(&str, &str)],
+        max_redirects: usize,
+    ) -> Result<reqwest::Response, ()> {
+        let mut current = self.validate_url_if_needed(raw_url).await.ok_or(())?;
+        for _ in 0..=max_redirects {
+            let mut req = self.http.get(&current);
+            for (k, v) in extra_headers {
+                req = req.header(*k, *v);
+            }
+            let resp = req.send().await.map_err(|_| ())?;
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(())?;
+                let base = Url::parse(&current).map_err(|_| ())?;
+                let next_url = base.join(loc).map_err(|_| ())?;
+                current = self.validate_url_if_needed(next_url.as_str()).await.ok_or(())?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(())
+    }
+
+    async fn download_and_validate_image(&self, raw_url: &str) -> FetchImageOutcome {
+        let Ok(mut resp) = self.get_following_validated_redirects(raw_url, &[], 3).await else {
+            return FetchImageOutcome::TransientError;
+        };
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::GONE
+        {
+            return FetchImageOutcome::NotFound;
+        }
         if !resp.status().is_success() {
-            return None;
+            return FetchImageOutcome::TransientError;
         }
         if let Some(len) = resp.content_length() {
             if len as usize > MAX_ARTIST_IMAGE_BYTES {
-                return None;
+                return FetchImageOutcome::NotFound;
             }
         }
 
         let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await.ok()? {
-            if buf.len().saturating_add(chunk.len()) > MAX_ARTIST_IMAGE_BYTES {
-                return None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_ARTIST_IMAGE_BYTES {
+                        return FetchImageOutcome::NotFound;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return FetchImageOutcome::TransientError,
             }
-            buf.extend_from_slice(&chunk);
         }
 
         let check_buf = buf.clone();
-        let valid = tokio::task::spawn_blocking(move || validate_image_bytes(&check_buf))
-            .await
-            .ok()?;
+        let Ok(valid) = tokio::task::spawn_blocking(move || validate_image_bytes(&check_buf)).await
+        else {
+            return FetchImageOutcome::TransientError;
+        };
         if valid {
-            Some(buf)
+            FetchImageOutcome::Found(buf)
         } else {
-            None
+            FetchImageOutcome::NotFound
         }
     }
 
@@ -524,18 +574,34 @@ impl ArtistArtService {
         }
     }
 
-    async fn fetch_deezer_bytes(&self, artist_name: &str) -> Option<Vec<u8>> {
-        let mut url = Url::parse(&format!("{}/search/artist", self.deezer_base_url)).ok()?;
+    async fn fetch_deezer_bytes(&self, artist_name: &str) -> FetchImageOutcome {
+        let Ok(mut url) = Url::parse(&format!("{}/search/artist", self.deezer_base_url)) else {
+            return FetchImageOutcome::TransientError;
+        };
         url.query_pairs_mut()
             .append_pair("q", artist_name.trim())
             .append_pair("limit", "5");
-        let safe_url = self.validate_url_if_needed(url.as_str()).await?;
-        let resp = self.http.get(&safe_url).send().await.ok()?;
+        let Ok(resp) = self
+            .get_following_validated_redirects(url.as_str(), &[], 3)
+            .await
+        else {
+            return FetchImageOutcome::TransientError;
+        };
         if !resp.status().is_success() {
-            return None;
+            return FetchImageOutcome::TransientError;
         }
-        let body = resp.text().await.ok()?;
-        let img_url = pick_best_deezer_artist_image(artist_name, &body)?;
+        let Ok(body) = resp.text().await else {
+            return FetchImageOutcome::TransientError;
+        };
+        let Ok(parsed) = serde_json::from_str::<DeezerSearchResponse>(&body) else {
+            return FetchImageOutcome::TransientError;
+        };
+        if parsed.error.is_some() || parsed.data.is_none() {
+            return FetchImageOutcome::TransientError;
+        }
+        let Some(img_url) = pick_best_deezer_artist_image(artist_name, &body) else {
+            return FetchImageOutcome::NotFound;
+        };
         self.download_and_validate_image(&img_url).await
     }
 
@@ -544,11 +610,14 @@ impl ArtistArtService {
         let allow_any_http = self.allow_private_urls_for_test;
 
         let avatar_url = if let Ok(resp) = self
-            .http
-            .get(&safe_url)
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Cookie", "SOCS=CAI")
-            .send()
+            .get_following_validated_redirects(
+                &safe_url,
+                &[
+                    ("Accept-Language", "en-US,en;q=0.9"),
+                    ("Cookie", "SOCS=CAI"),
+                ],
+                3,
+            )
             .await
         {
             if resp.status().is_success() {
@@ -566,7 +635,10 @@ impl ArtistArtService {
             None => self.fetch_yt_channel_avatar_via_ytdlp(&safe_url).await,
         }?;
 
-        self.download_and_validate_image(&resolved_avatar).await
+        match self.download_and_validate_image(&resolved_avatar).await {
+            FetchImageOutcome::Found(bytes) => Some(bytes),
+            FetchImageOutcome::NotFound | FetchImageOutcome::TransientError => None,
+        }
     }
 
     async fn fetch_yt_channel_avatar_via_ytdlp(&self, safe_channel_url: &str) -> Option<String> {
@@ -634,14 +706,15 @@ impl ArtistArtService {
 
         let _permit = self.fetch_semaphore.acquire().await.ok()?;
         match self.fetch_deezer_bytes(artist_name).await {
-            Some(bytes) => {
+            FetchImageOutcome::Found(bytes) => {
                 let mtime_ms = self.save_artist_image(artist_id, &bytes, db).await?;
                 Some((bytes, mtime_ms))
             }
-            None => {
+            FetchImageOutcome::NotFound => {
                 self.write_miss_marker(artist_id).await;
                 None
             }
+            FetchImageOutcome::TransientError => None,
         }
     }
 
@@ -681,8 +754,10 @@ impl ArtistArtService {
 
         let fetched = if prefer_deezer {
             match self.fetch_deezer_bytes(artist_name).await {
-                Some(b) => Some(b),
-                None => self.fetch_youtube_channel_bytes(&channel_url).await,
+                FetchImageOutcome::Found(b) => Some(b),
+                FetchImageOutcome::NotFound | FetchImageOutcome::TransientError => {
+                    self.fetch_youtube_channel_bytes(&channel_url).await
+                }
             }
         } else {
             self.fetch_youtube_channel_bytes(&channel_url).await

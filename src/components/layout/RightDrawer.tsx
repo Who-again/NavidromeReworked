@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ArrowUp, ListMusic, Mic2, Save, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { cn, formatAudioSpecs, formatDuration, formatFileSize } from '@/lib/utils';
 import { usePlayerStore, type RightPanelTab } from '@/stores/playerStore';
@@ -97,118 +98,15 @@ export function RightDrawer() {
       </div>
 
       {rightPanelTab === 'queue' && (
-        <>
-          <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
-            <span className="font-mono tabular-nums">
-              {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
-            </span>
-            <div className="flex items-center gap-1">
-              <Button
-                variant="ghost"
-                size="xs"
-                disabled={queue.length === 0}
-                onClick={() => setSaveOpen(true)}
-              >
-                <Save className="size-3" /> Save
-              </Button>
-              <Button
-                variant="ghost"
-                size="xs"
-                className="text-muted-foreground hover:text-danger"
-                disabled={queue.length === 0}
-                onClick={clearQueue}
-              >
-                <Trash2 className="size-3" /> Clear
-              </Button>
-            </div>
-          </div>
-
-          <ScrollArea className="min-h-0 flex-1">
-            <div className="p-2">
-              {queue.length === 0 ? (
-                <Empty className="border-0 py-10">
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      <ListMusic />
-                    </EmptyMedia>
-                    <EmptyTitle className="text-xs">Queue is empty</EmptyTitle>
-                    <EmptyDescription className="text-[11px]">
-                      Play an album, playlist, or track to populate the queue.
-                    </EmptyDescription>
-                  </EmptyHeader>
-                </Empty>
-              ) : (
-                <div className="space-y-0.5">
-                  {queue.map((song, idx) => {
-                    const active = idx === currentIndex;
-                    return (
-                      <div
-                        key={`${song.id}-${idx}`}
-                        className={cn(
-                          'group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-accent/60',
-                          active && 'bg-accent',
-                        )}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => jumpToQueueIndex(idx)}
-                          className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                        >
-                          <Artwork
-                            coverArtId={song.coverArt ?? song.albumId}
-                            alt={song.title}
-                            size={64}
-                            className="size-8 shrink-0 rounded"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className={cn('truncate font-medium', active ? 'text-brand' : 'text-foreground')}>
-                              {song.title}
-                            </p>
-                            <p className="truncate text-[11px] text-muted-foreground">
-                              {song.displayArtist ?? song.artist}
-                            </p>
-                          </div>
-                        </button>
-
-                        <div className="flex items-center gap-0.5 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => moveQueueItem(idx, idx - 1)}
-                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
-                            aria-label="Move up"
-                          >
-                            <ArrowUp className="size-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === queue.length - 1}
-                            onClick={() => moveQueueItem(idx, idx + 1)}
-                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
-                            aria-label="Move down"
-                          >
-                            <ArrowDown className="size-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeFromQueue(idx)}
-                            className="p-0.5 text-muted-foreground hover:text-danger cursor-pointer"
-                            aria-label="Remove from queue"
-                          >
-                            <X className="size-3" />
-                          </button>
-                        </div>
-                        <span className="hidden sm:inline font-mono text-[10px] tabular-nums text-muted-foreground md:group-hover:hidden md:group-focus-within:hidden">
-                          {formatDuration(song.duration)}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </ScrollArea>
-        </>
+        <QueueTabContent
+          queue={queue}
+          currentIndex={currentIndex}
+          onSaveOpen={() => setSaveOpen(true)}
+          onClearQueue={clearQueue}
+          onJumpToQueueIndex={jumpToQueueIndex}
+          onMoveQueueItem={moveQueueItem}
+          onRemoveFromQueue={removeFromQueue}
+        />
       )}
 
       {rightPanelTab === 'lyrics' && (
@@ -327,6 +225,185 @@ export function RightDrawer() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function QueueTabContent({
+  queue,
+  currentIndex,
+  onSaveOpen,
+  onClearQueue,
+  onJumpToQueueIndex,
+  onMoveQueueItem,
+  onRemoveFromQueue,
+}: {
+  queue: ReturnType<typeof usePlayerStore.getState>['queue'];
+  currentIndex: number;
+  onSaveOpen: () => void;
+  onClearQueue: () => void;
+  onJumpToQueueIndex: (index: number) => void;
+  onMoveQueueItem: (from: number, to: number) => void;
+  onRemoveFromQueue: (index: number) => void;
+}) {
+  const scrollWrapperRef = useRef<HTMLDivElement>(null);
+
+  const rowVirtualizer = useVirtualizer({
+    count: queue.length,
+    getScrollElement: () =>
+      scrollWrapperRef.current?.querySelector<HTMLElement>(
+        '[data-slot="scroll-area-viewport"], [data-radix-scroll-area-viewport]',
+      ) ?? null,
+    estimateSize: () => 46,
+    overscan: 6,
+    initialRect: { width: 320, height: 600 },
+  });
+
+  const measuredItems = rowVirtualizer.getVirtualItems();
+  const virtualItems =
+    measuredItems.length > 0 || queue.length === 0
+      ? measuredItems
+      : Array.from({ length: Math.min(queue.length, 20) }, (_, index) => ({
+          index,
+          start: index * 46,
+          size: 46,
+        }));
+
+  return (
+    <>
+      <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
+        <span className="font-mono tabular-nums">
+          {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
+        </span>
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={queue.length === 0}
+            onClick={onSaveOpen}
+          >
+            <Save className="size-3" /> Save
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            className="text-muted-foreground hover:text-danger"
+            disabled={queue.length === 0}
+            onClick={onClearQueue}
+          >
+            <Trash2 className="size-3" /> Clear
+          </Button>
+        </div>
+      </div>
+
+      <div ref={scrollWrapperRef} className="flex min-h-0 flex-1 flex-col">
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="p-2">
+            {queue.length === 0 ? (
+              <Empty className="border-0 py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <ListMusic />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-xs">Queue is empty</EmptyTitle>
+                  <EmptyDescription className="text-[11px]">
+                    Play an album, playlist, or track to populate the queue.
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div
+                style={{
+                  height: `${rowVirtualizer.getTotalSize()}px`,
+                  width: '100%',
+                  position: 'relative',
+                }}
+              >
+                {virtualItems.map((virtualRow) => {
+                  const idx = virtualRow.index;
+                  const song = queue[idx];
+                  if (!song) return null;
+                  const active = idx === currentIndex;
+                  return (
+                    <div
+                      key={`${song.id}-${idx}`}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${virtualRow.size}px`,
+                        transform: `translateY(${virtualRow.start}px)`,
+                      }}
+                      className="pb-0.5"
+                    >
+                      <div
+                        className={cn(
+                          'group flex h-full items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-accent/60',
+                          active && 'bg-accent',
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onJumpToQueueIndex(idx)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                        >
+                          <Artwork
+                            coverArtId={song.coverArt ?? song.albumId}
+                            alt={song.title}
+                            size={64}
+                            className="size-8 shrink-0 rounded"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className={cn('truncate font-medium', active ? 'text-brand' : 'text-foreground')}>
+                              {song.title}
+                            </p>
+                            <p className="truncate text-[11px] text-muted-foreground">
+                              {song.displayArtist ?? song.artist}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-0.5 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => onMoveQueueItem(idx, idx - 1)}
+                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            aria-label="Move up"
+                          >
+                            <ArrowUp className="size-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === queue.length - 1}
+                            onClick={() => onMoveQueueItem(idx, idx + 1)}
+                            className="p-0.5 text-muted-foreground hover:text-foreground disabled:opacity-30 cursor-pointer"
+                            aria-label="Move down"
+                          >
+                            <ArrowDown className="size-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveFromQueue(idx)}
+                            className="p-0.5 text-muted-foreground hover:text-danger cursor-pointer"
+                            aria-label="Remove from queue"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </div>
+                        <span className="hidden sm:inline font-mono text-[10px] tabular-nums text-muted-foreground md:group-hover:hidden md:group-focus-within:hidden">
+                          {formatDuration(song.duration)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </ScrollArea>
+      </div>
+    </>
   );
 }
 

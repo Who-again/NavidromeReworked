@@ -40,6 +40,7 @@ export function Artwork({
       src={url}
       alt={alt}
       loading="lazy"
+      decoding="async"
       onError={() => setFailed(true)}
       className={cn('aspect-square rounded-md border border-border/60 bg-zinc-900 object-cover', className)}
     />

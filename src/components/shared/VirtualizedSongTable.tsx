@@ -259,7 +259,7 @@ export function VirtualizedSongTable({
                       type="button"
                       onClick={() => (isCurrent ? togglePlay() : playTracks(songs, index))}
                       onDoubleClick={(e) => e.stopPropagation()}
-                      className="flex h-7 w-7 items-center justify-center rounded text-xs font-mono tabular-nums text-muted-foreground hover:text-zinc-100 cursor-pointer"
+                      className="flex h-7 w-7 items-center justify-center rounded text-xs font-mono tabular-nums text-muted-foreground hover:text-foreground cursor-pointer"
                     >
                       {isCurrent && isPlaying ? (
                         <Pause className="h-3.5 w-3.5 text-brand" />
@@ -273,7 +273,7 @@ export function VirtualizedSongTable({
                           >
                             {useRowIndex ? index + 1 : (song.track ?? index + 1)}
                           </span>
-                          <Play className="hidden h-3.5 w-3.5 fill-current text-zinc-100 group-hover:block" />
+                          <Play className="hidden h-3.5 w-3.5 fill-current text-foreground group-hover:block" />
                         </>
                       )}
                     </button>
@@ -289,7 +289,7 @@ export function VirtualizedSongTable({
                       />
                     )}
                     <div className="min-w-0">
-                      <p className={cn('truncate text-xs font-medium', isCurrent ? 'text-brand' : 'text-zinc-100')}>
+                      <p className={cn('truncate text-xs font-medium', isCurrent ? 'text-brand' : 'text-foreground')}>
                         {song.title}
                       </p>
                       <p className="truncate text-[11px] text-muted-foreground">
@@ -315,7 +315,7 @@ export function VirtualizedSongTable({
                         <Link
                           to="/albums/$albumId"
                           params={{ albumId: song.albumId }}
-                          className="block truncate text-xs text-muted-foreground hover:text-zinc-200 hover:underline"
+                          className="block truncate text-xs text-muted-foreground hover:text-foreground hover:underline"
                           onClick={(e) => e.stopPropagation()}
                         >
                           {song.album}
@@ -327,7 +327,7 @@ export function VirtualizedSongTable({
                   </div>
 
                   <div className="hidden md:block">
-                    <Badge variant="outline" className="font-mono text-[10px] text-zinc-400">
+                    <Badge variant="outline" className="font-mono text-[10px] text-muted-foreground">
                       {formatAudioSpecs(song)}
                     </Badge>
                   </div>

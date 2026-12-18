@@ -115,6 +115,7 @@ export function useAllAlbumsQuery(type: AlbumListType) {
     },
     enabled: Boolean(client),
     staleTime: 1000 * 60 * 2,
+    gcTime: 1000 * 60,
   });
 }
 
@@ -147,6 +148,7 @@ export function useGenreAlbumIdsQuery(genre?: string) {
     },
     enabled: Boolean(client && activeGenre),
     staleTime: 1000 * 60 * 2,
+    gcTime: 1000 * 60,
   });
 }
 
@@ -221,6 +223,7 @@ export function useSongsQuery(genre?: string) {
     },
     enabled: Boolean(client),
     staleTime: 1000 * 60 * 2,
+    gcTime: 1000 * 60,
   });
 }
 
@@ -383,6 +386,7 @@ function patchArtistInQueryCaches(
 export function useToggleStarMutation() {
   const { client } = useSubsonicClient();
   const qc = useQueryClient();
+  const seqByKeyRef = useRef(new Map<string, number>());
   return useMutation({
     onMutate: (opts: {
       id?: string;
@@ -390,13 +394,22 @@ export function useToggleStarMutation() {
       artistId?: string;
       currentlyStarred: boolean;
     }) => {
+      const entityKey = opts.id
+        ? `song:${opts.id}`
+        : opts.albumId
+          ? `album:${opts.albumId}`
+          : opts.artistId
+            ? `artist:${opts.artistId}`
+            : 'unknown';
+      const seq = (seqByKeyRef.current.get(entityKey) ?? 0) + 1;
+      seqByKeyRef.current.set(entityKey, seq);
       const prevStarred = opts.id ? findStoredTrack(opts.id)?.starred : undefined;
       if (opts.id) {
         usePlayerStore.getState().patchTrackMetadata(opts.id, {
           starred: opts.currentlyStarred ? undefined : new Date().toISOString(),
         });
       }
-      return { prevStarred };
+      return { prevStarred, entityKey, seq };
     },
     mutationFn: async (opts: {
       id?: string;
@@ -411,7 +424,8 @@ export function useToggleStarMutation() {
       }
       return !opts.currentlyStarred;
     },
-    onSuccess: (isNowStarred, vars) => {
+    onSuccess: (isNowStarred, vars, ctx) => {
+      if (ctx && seqByKeyRef.current.get(ctx.entityKey) !== ctx.seq) return;
       toast.success(isNowStarred ? 'Added to Favorites' : 'Removed from Favorites');
       const nextStarred = isNowStarred ? new Date().toISOString() : undefined;
       if (vars.id) {
@@ -435,6 +449,7 @@ export function useToggleStarMutation() {
       qc.invalidateQueries({ queryKey: ['starred'] });
     },
     onError: (err: Error, vars, ctx) => {
+      if (ctx && seqByKeyRef.current.get(ctx.entityKey) !== ctx.seq) return;
       if (vars.id) {
         usePlayerStore.getState().patchTrackMetadata(vars.id, { starred: ctx?.prevStarred });
       }
@@ -446,23 +461,30 @@ export function useToggleStarMutation() {
 export function useSetRatingMutation() {
   const { client } = useSubsonicClient();
   const qc = useQueryClient();
+  const seqByIdRef = useRef(new Map<string, number>());
   return useMutation({
     onMutate: (vars: { id: string; rating: number }) => {
+      const seq = (seqByIdRef.current.get(vars.id) ?? 0) + 1;
+      seqByIdRef.current.set(vars.id, seq);
       const prevRating = findStoredTrack(vars.id)?.userRating;
-      usePlayerStore.getState().patchTrackMetadata(vars.id, { userRating: vars.rating });
-      return { prevRating };
+      usePlayerStore.getState().patchTrackMetadata(vars.id, {
+        userRating: vars.rating > 0 ? vars.rating : undefined,
+      });
+      return { prevRating, seq };
     },
     mutationFn: ({ id, rating }: { id: string; rating: number }) => client!.setRating(id, rating),
-    onSuccess: (_data, vars) => {
+    onSuccess: (_data, vars, ctx) => {
+      if (ctx && seqByIdRef.current.get(vars.id) !== ctx.seq) return;
       toast.success(vars.rating > 0 ? `Rated ${vars.rating}★` : 'Rating cleared');
       patchSongInQueryCaches(qc, vars.id, {
         userRating: vars.rating > 0 ? vars.rating : undefined,
       });
-      for (const key of [['album'], ['songs'], ['playlist'], ['starred'], ['topSongs']] as const) {
+      for (const key of [['album'], ['songs'], ['playlist'], ['starred'], ['topSongs'], ['search3']] as const) {
         qc.invalidateQueries({ queryKey: key, refetchType: 'none' });
       }
     },
     onError: (err: Error, vars, ctx) => {
+      if (ctx && seqByIdRef.current.get(vars.id) !== ctx.seq) return;
       usePlayerStore.getState().patchTrackMetadata(vars.id, { userRating: ctx?.prevRating });
       toast.error(err.message);
     },
@@ -504,6 +526,8 @@ export function useReorderPlaylistMutation() {
   const { session, client } = useSubsonicClient();
   const qc = useQueryClient();
   const reorderSeqRef = useRef(0);
+  const inFlightRef = useRef(0);
+  const baselineRef = useRef<SubsonicPlaylist | null | undefined>(undefined);
   return useMutation({
     onMutate: async (vars: {
       playlistId: string;
@@ -514,33 +538,43 @@ export function useReorderPlaylistMutation() {
       const key = ['playlist', session?.id, vars.playlistId] as const;
       await qc.cancelQueries({ queryKey: key });
       const previous = qc.getQueryData<SubsonicPlaylist | null>(key);
+      if (inFlightRef.current === 0) {
+        baselineRef.current = previous;
+      }
+      inFlightRef.current += 1;
       if (previous) {
         qc.setQueryData<SubsonicPlaylist>(key, {
           ...previous,
           entry: vars.optimisticEntries,
         });
       }
-      return { previous, key, seq };
+      return { previous: baselineRef.current, key, seq };
     },
     mutationFn: (vars: {
       playlistId: string;
       songIds: string[];
       optimisticEntries: SubsonicSong[];
     }) => client!.replacePlaylistTracks(vars.playlistId, vars.songIds),
-    onSuccess: (updated, vars, ctx) => {
-      if (ctx?.seq !== reorderSeqRef.current) return;
+    onSuccess: (updated, _vars, ctx) => {
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      if (!ctx || ctx.seq !== reorderSeqRef.current) return;
+      baselineRef.current = undefined;
       if (updated) {
-        qc.setQueryData(['playlist', session?.id, vars.playlistId], updated);
+        qc.setQueryData(ctx.key, updated);
       } else {
-        qc.invalidateQueries({ queryKey: ['playlist', session?.id, vars.playlistId] });
+        qc.invalidateQueries({ queryKey: ctx.key });
       }
       qc.invalidateQueries({ queryKey: ['playlists'] });
     },
     onError: (err: Error, _vars, ctx) => {
-      if (ctx?.seq !== reorderSeqRef.current) return;
-      if (ctx?.previous !== undefined) {
-        qc.setQueryData(ctx.key, ctx.previous);
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      if (!ctx || ctx.seq !== reorderSeqRef.current) return;
+      const rollback = baselineRef.current ?? ctx.previous;
+      baselineRef.current = undefined;
+      if (rollback !== undefined) {
+        qc.setQueryData(ctx.key, rollback);
       }
+      void qc.invalidateQueries({ queryKey: ctx.key });
       toast.error(`Failed to reorder playlist: ${err.message}`);
     },
   });
@@ -570,7 +604,6 @@ export function useRadioMutations() {
       toast.success('Radio station added');
       qc.invalidateQueries({ queryKey: ['radioStations'] });
     },
-    onError: (err: Error) => toast.error(err.message),
   });
   const update = useMutation({
     mutationFn: (params: { id: string; name: string; streamUrl: string; homepageUrl?: string }) =>
@@ -602,7 +635,6 @@ export function useShareMutations() {
       toast.success('Share link created');
       qc.invalidateQueries({ queryKey: ['shares'] });
     },
-    onError: (err: Error) => toast.error(err.message),
   });
   const remove = useMutation({
     mutationFn: (id: string) => client!.deleteShare(id),

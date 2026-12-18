@@ -11,6 +11,7 @@ export interface ModuleVisibility {
   requiresAdmin?: boolean;
   requiresNativeApi?: boolean;
   pluginId?: string;
+  when?: (ctx: ModuleContext) => boolean;
 }
 
 export interface NavItemDefinition extends ModuleVisibility {
@@ -76,6 +77,9 @@ export function isVisibleInContext(
     return false;
   }
   if (item.requiresAdmin && !ctx.isAdmin) {
+    return false;
+  }
+  if (item.when && !item.when(ctx)) {
     return false;
   }
   if (item.pluginId && !ctx.enabledPlugins.has(item.pluginId)) {

@@ -98,32 +98,44 @@ fn parse_byte_range(range_header: &str, total: u64) -> Option<Result<(u64, u64),
     if spec.contains(',') {
         return None;
     }
-    if total == 0 {
-        return Some(Err(()));
-    }
     let (start_s, end_s) = spec.split_once('-')?;
     if start_s.is_empty() {
         let suffix_len: u64 = end_s.trim().parse().ok()?;
-        if suffix_len == 0 {
+        if total == 0 || suffix_len == 0 {
             return Some(Err(()));
         }
         let start = total.saturating_sub(suffix_len);
         return Some(Ok((start, total - 1)));
     }
     let start: u64 = start_s.trim().parse().ok()?;
-    if start >= total {
+    let parsed_end = if end_s.trim().is_empty() {
+        None
+    } else {
+        let end_val: u64 = end_s.trim().parse().ok()?;
+        if end_val < start {
+            return None;
+        }
+        Some(end_val)
+    };
+    if total == 0 || start >= total {
         return Some(Err(()));
     }
-    let end = if end_s.trim().is_empty() {
-        total - 1
-    } else {
-        let parsed_end: u64 = end_s.trim().parse().ok()?;
-        if parsed_end < start {
-            return Some(Err(()));
-        }
-        parsed_end.min(total - 1)
+    let end = match parsed_end {
+        Some(e) => e.min(total - 1),
+        None => total - 1,
     };
     Some(Ok((start, end)))
+}
+
+fn if_range_allows_partial(headers: &HeaderMap, strong_etag: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    trimmed == strong_etag.trim()
 }
 
 pub async fn serve_raw_audio_file(
@@ -147,9 +159,11 @@ pub async fn serve_raw_audio_file(
         Err(_) => return (StatusCode::NOT_FOUND, "Unable to open audio file").into_response(),
     };
 
-    let range_hdr = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
+    let range_hdr = if if_range_allows_partial(headers, etag) {
+        headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    } else {
+        None
+    };
 
     let (status, start, len) = if let Some(raw_range) = range_hdr {
         match parse_byte_range(raw_range, total) {
@@ -231,6 +245,7 @@ fn build_content_disposition(filename: &str) -> HeaderValue {
 fn transcode_target_spec(
     requested_format: Option<&str>,
     source_suffix: &str,
+    has_max_bitrate: bool,
 ) -> Option<(&'static str, &'static str, &'static str)> {
     let fmt = requested_format
         .map(str::trim)
@@ -246,7 +261,7 @@ fn transcode_target_spec(
         Some("flac") => Some(("flac", "flac", "audio/flac")),
         None => match source_suffix {
             "opus" => Some(("libopus", "opus", "audio/opus")),
-            "flac" => Some(("flac", "flac", "audio/flac")),
+            "flac" if !has_max_bitrate => Some(("flac", "flac", "audio/flac")),
             _ => Some(("libmp3lame", "mp3", "audio/mpeg")),
         },
         Some(_) => Some(("libmp3lame", "mp3", "audio/mpeg")),
@@ -295,7 +310,10 @@ pub async fn handle_stream_or_download(
         .await;
     }
 
-    let Some((codec, muxer, mime)) = transcode_target_spec(format, &info.suffix) else {
+    let has_max_bitrate = max_bitrate.is_some_and(|b| b > 0);
+    let Some((codec, muxer, mime)) =
+        transcode_target_spec(format, &info.suffix, has_max_bitrate)
+    else {
         return serve_raw_audio_file(&abs_path, &info.content_type, headers, None, &etag).await;
     };
 
@@ -597,7 +615,26 @@ pub async fn handle_get_cover_art(
             }
         };
 
-    let cache_key = format!("{}_{}_{}", info.id, info.mtime_ms, size_suffix);
+    if !info.has_embedded_art && info.folder_art_path.is_none() {
+        return subsonic_error(resp_format, 70, "Cover art not found");
+    }
+
+    let effective_mtime_ms = if !info.has_embedded_art {
+        let folder_mtime = info
+            .folder_art_path
+            .as_deref()
+            .and_then(|rel| safe_resolve_music_path(music_root, rel).ok())
+            .and_then(|abs| std::fs::metadata(abs).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        info.mtime_ms.max(folder_mtime)
+    } else {
+        info.mtime_ms
+    };
+
+    let cache_key = format!("{}_{}_{}", info.id, effective_mtime_ms, size_suffix);
     let short_cache = is_private_playlist || clean_trimmed.starts_with("ar-");
     if etag_matches_if_none_match(headers, &cache_key) {
         return not_modified_response(&cache_key, cache_control_for(short_cache));
@@ -942,8 +979,10 @@ fn extract_raw_cover_bytes(music_root: &Path, info: &SongFileInfo) -> Option<(Ve
                 if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
                     if let Some(pic) = tag.pictures().first() {
                         let bytes = pic.data().to_vec();
-                        let mime = sniff_image_mime(&bytes);
-                        return Some((bytes, mime));
+                        if !bytes.is_empty() {
+                            let mime = sniff_image_mime(&bytes);
+                            return Some((bytes, mime));
+                        }
                     }
                 }
             }
@@ -953,8 +992,10 @@ fn extract_raw_cover_bytes(music_root: &Path, info: &SongFileInfo) -> Option<(Ve
     if let Some(ref rel_art) = info.folder_art_path {
         if let Ok(abs_art) = safe_resolve_music_path(music_root, rel_art) {
             if let Ok(bytes) = std::fs::read(&abs_art) {
-                let mime = sniff_image_mime(&bytes);
-                return Some((bytes, mime));
+                if !bytes.is_empty() {
+                    let mime = sniff_image_mime(&bytes);
+                    return Some((bytes, mime));
+                }
             }
         }
     }
@@ -1213,5 +1254,37 @@ mod tests {
 
         h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         assert!(etag_matches_if_none_match(&h, "anything"));
+    }
+
+    #[test]
+    fn transcode_target_spec_transcodes_flac_to_mp3_when_max_bitrate_set() {
+        assert_eq!(
+            transcode_target_spec(None, "flac", false),
+            Some(("flac", "flac", "audio/flac"))
+        );
+        assert_eq!(
+            transcode_target_spec(None, "flac", true),
+            Some(("libmp3lame", "mp3", "audio/mpeg"))
+        );
+        assert_eq!(
+            transcode_target_spec(Some("flac"), "flac", true),
+            Some(("flac", "flac", "audio/flac"))
+        );
+    }
+
+    #[test]
+    fn parse_byte_range_and_if_range_validation() {
+        assert_eq!(parse_byte_range("bytes=500-100", 1000), None);
+        assert_eq!(parse_byte_range("bytes=garbage", 0), None);
+        assert_eq!(parse_byte_range("bytes=0-10", 0), Some(Err(())));
+
+        let mut h = HeaderMap::new();
+        assert!(if_range_allows_partial(&h, "\"so-1-100\""));
+        h.insert(header::IF_RANGE, HeaderValue::from_static("\"so-1-100\""));
+        assert!(if_range_allows_partial(&h, "\"so-1-100\""));
+        h.insert(header::IF_RANGE, HeaderValue::from_static("W/\"so-1-100\""));
+        assert!(!if_range_allows_partial(&h, "\"so-1-100\""));
+        h.insert(header::IF_RANGE, HeaderValue::from_static("\"so-1-200\""));
+        assert!(!if_range_allows_partial(&h, "\"so-1-100\""));
     }
 }

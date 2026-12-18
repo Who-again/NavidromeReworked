@@ -61,6 +61,7 @@ export const libraryModule: AppModule = {
       group: 'Quick Actions',
       order: 20,
       actionId: 'scanLibrary',
+      when: (ctx) => !ctx.isNativeApi || ctx.isAdmin,
     },
     {
       id: 'open-fullscreen',

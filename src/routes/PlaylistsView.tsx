@@ -3,6 +3,8 @@ import { Link } from '@tanstack/react-router';
 import { ListMusic, Plus, Trash2 } from 'lucide-react';
 import type { SubsonicPlaylist } from '@/lib/subsonic/types';
 import { formatDuration } from '@/lib/utils';
+import { useCurrentUserQuery } from '@/lib/api/queries';
+import { useAuthStore } from '@/stores/authStore';
 import {
   useCreatePlaylistMutation,
   useDeletePlaylistMutation,
@@ -23,6 +25,9 @@ import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 
 export function PlaylistsView() {
+  const activeSession = useAuthStore((s) => s.getActiveSession());
+  const { data: currentUserData } = useCurrentUserQuery();
+  const isAdmin = Boolean(currentUserData?.user?.isAdmin);
   const { data: playlists = [], isLoading } = usePlaylistsQuery();
   const createPlaylist = useCreatePlaylistMutation();
   const deletePlaylist = useDeletePlaylistMutation();
@@ -83,37 +88,46 @@ export function PlaylistsView() {
         </Empty>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {playlists.map((pl) => (
-            <div
-              key={pl.id}
-              className="group flex items-center justify-between rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-zinc-700 hover:bg-card"
-            >
-              <Link
-                to="/playlists/$playlistId"
-                params={{ playlistId: pl.id }}
-                className="flex min-w-0 flex-1 items-center gap-3"
+          {playlists.map((pl) => {
+            const canDelete =
+              isAdmin ||
+              !pl.owner ||
+              !activeSession?.username ||
+              pl.owner.toLowerCase() === activeSession.username.toLowerCase();
+            return (
+              <div
+                key={pl.id}
+                className="group flex items-center justify-between rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-ring/50 hover:bg-card"
               >
-                <Artwork coverArtId={pl.coverArt} alt={pl.name} size={120} className="h-14 w-14 shrink-0" />
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-zinc-100">{pl.name}</p>
-                  <p className="font-mono text-[11px] text-muted-foreground">
-                    {pl.songCount} tracks · {formatDuration(pl.duration)}
-                  </p>
-                </div>
-              </Link>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-zinc-500 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
-                onClick={() => setDeleteTarget(pl)}
-                disabled={deletePlaylist.isPending}
-                title="Delete playlist"
-                aria-label={`Delete ${pl.name}`}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          ))}
+                <Link
+                  to="/playlists/$playlistId"
+                  params={{ playlistId: pl.id }}
+                  className="flex min-w-0 flex-1 items-center gap-3"
+                >
+                  <Artwork coverArtId={pl.coverArt} alt={pl.name} size={120} className="h-14 w-14 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-foreground">{pl.name}</p>
+                    <p className="font-mono text-[11px] text-muted-foreground">
+                      {pl.songCount} tracks · {formatDuration(pl.duration)}
+                    </p>
+                  </div>
+                </Link>
+                {canDelete && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
+                    onClick={() => setDeleteTarget(pl)}
+                    disabled={deletePlaylist.isPending}
+                    title="Delete playlist"
+                    aria-label={`Delete ${pl.name}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

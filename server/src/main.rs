@@ -17,12 +17,21 @@ fn start_background_tasks(state: &AppState, scan_on_boot: bool, scan_interval_se
 
     if scan_interval_secs > 0 {
         let periodic_scanner = state.scanner.clone();
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(scan_interval_secs));
             interval.tick().await; // skip immediate tick
             loop {
-                interval.tick().await;
-                let _ = periodic_scanner.start_background_scan().await;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = periodic_scanner.start_background_scan().await;
+                    }
+                }
             }
         });
     }
@@ -85,8 +94,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("NavidromeReworked all-in-one Rust music server listening on http://{addr}");
 
+    let shutdown_tx = state.shutdown_tx.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await?;
 
     Ok(())

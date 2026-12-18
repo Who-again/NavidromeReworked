@@ -128,6 +128,9 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   }
 
+  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const host = activeEl?.closest('[role="dialog"], [role="alertdialog"]') ?? document.body;
+
   const textarea = document.createElement('textarea');
   textarea.value = text;
   textarea.setAttribute('readonly', '');
@@ -135,7 +138,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   textarea.style.top = '-9999px';
   textarea.style.left = '-9999px';
   textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
+  host.appendChild(textarea);
 
   try {
     textarea.select();
@@ -145,5 +148,6 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   } finally {
     textarea.remove();
+    activeEl?.focus({ preventScroll: true });
   }
 }

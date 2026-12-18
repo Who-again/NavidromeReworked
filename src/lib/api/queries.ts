@@ -80,7 +80,10 @@ export function useUpdateCurrentUserMutation() {
       currentPassword?: string;
       newPassword?: string;
     }) => updateCurrentUser(payload),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
+      if (vars.newPassword) {
+        useAuthStore.getState().refreshActiveSessionPassword(vars.newPassword);
+      }
       qc.setQueryData<CurrentUserState>(['api', sessionId, 'me'], {
         user: res.user,
         isNativeApi: true,
@@ -128,7 +131,19 @@ export function useUpdateAdminUserMutation() {
       email?: string;
       isAdmin?: boolean;
     }) => updateAdminUser(id, payload),
-    onSuccess: () => {
+    onSuccess: (res, vars) => {
+      if (vars.password) {
+        const me = qc.getQueryData<CurrentUserState>(['api', sessionId, 'me'])?.user;
+        const activeUsername = useAuthStore.getState().getActiveSession()?.username;
+        const isSelf =
+          (me?.id && res.user?.id === me.id) ||
+          (activeUsername &&
+            res.user?.username &&
+            res.user.username.toLowerCase() === activeUsername.toLowerCase());
+        if (isSelf) {
+          useAuthStore.getState().refreshActiveSessionPassword(vars.password);
+        }
+      }
       void qc.invalidateQueries({ queryKey: ['api', sessionId, 'admin', 'users'] });
       void qc.invalidateQueries({ queryKey: ['api', sessionId, 'me'] });
     },

@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{watch, Semaphore};
 use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
@@ -47,6 +47,8 @@ pub struct AppState {
     pub event_bus: EventBus,
     pub plugins: PluginRegistry,
     pub jobs: YtdlpJobManager,
+    pub ytdlp_lookup_sem: Arc<Semaphore>,
+    pub shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +114,9 @@ async fn search_handler(
         return api_error(StatusCode::BAD_REQUEST, "Invalid search query");
     }
     let limit = body.limit.unwrap_or(10).clamp(1, 20);
+    let Ok(_permit) = state.ytdlp_lookup_sem.acquire().await else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "Search service shutting down");
+    };
     match search_youtube(state.jobs.ytdlp_bin(), q, limit, state.jobs.archive_path()).await {
         Ok(items) => Json(json!({ "items": items })).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -128,6 +133,9 @@ async fn inspect_handler(
     if let Err(err) = validate_safe_remote_url(&body.url).await {
         return api_error(StatusCode::BAD_REQUEST, err);
     }
+    let Ok(_permit) = state.ytdlp_lookup_sem.acquire().await else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "Inspect service shutting down");
+    };
     match inspect_url(state.jobs.ytdlp_bin(), &body.url, body.mode, state.jobs.archive_path()).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -161,6 +169,16 @@ async fn download_handler(
     axum::Extension(authed): axum::Extension<AuthenticatedUser>,
     Json(body): Json<EnqueueDownloadInput>,
 ) -> Response {
+    let bad_subfolder = body.custom_subfolder.as_deref().is_some_and(|sub| {
+        let trimmed = sub.trim();
+        trimmed.len() > 200 || trimmed.split(['/', '\\']).filter(|s| !s.is_empty()).count() > 5
+    });
+    let bad_thumbnail = body.thumbnail.as_deref().is_some_and(|thumb| {
+        let trimmed = thumb.trim();
+        !trimmed.is_empty()
+            && (trimmed.len() > 2048
+                || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://")))
+    });
     if body.url.trim().is_empty()
         || body.artist.trim().is_empty()
         || body.artist.len() > 200
@@ -172,6 +190,8 @@ async fn download_handler(
         || body.album.len() > 200
         || body.title.trim().is_empty()
         || body.title.len() > 200
+        || bad_subfolder
+        || bad_thumbnail
     {
         return api_error(StatusCode::BAD_REQUEST, "Invalid download payload");
     }
@@ -214,40 +234,62 @@ async fn events_handler(
     let user_id = authed.id;
     let is_admin = authed.is_admin;
     let jobs_mgr = state.jobs.clone();
-    let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
-        let user_id = user_id.clone();
-        let jobs_mgr = jobs_mgr.clone();
-        async move {
-            match msg {
-                Ok(JobEvent::Job(job)) => {
-                    if !is_admin && job.owner_id != user_id {
+    let shutdown_rx = state.shutdown_tx.subscribe();
+    let live_stream = stream::unfold(
+        (rx, shutdown_rx, user_id, jobs_mgr),
+        move |(mut rx, mut shutdown_rx, user_id, jobs_mgr)| async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                let recv_res = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    res = rx.recv() => res,
+                };
+                match recv_res {
+                    Ok(JobEvent::Job(job)) => {
+                        if !is_admin && job.owner_id != user_id {
+                            continue;
+                        }
+                        if let Ok(data) = serde_json::to_string(&job) {
+                            let ev = Ok::<Event, Infallible>(
+                                Event::default().event("job").data(data),
+                            );
+                            return Some((ev, (rx, shutdown_rx, user_id, jobs_mgr)));
+                        }
+                    }
+                    Ok(JobEvent::Snapshot(jobs)) => {
+                        let filtered: Vec<_> = jobs
+                            .into_iter()
+                            .filter(|j| is_admin || j.owner_id == user_id)
+                            .collect();
+                        let data = json!({ "jobs": filtered }).to_string();
+                        let ev = Ok::<Event, Infallible>(
+                            Event::default().event("snapshot").data(data),
+                        );
+                        return Some((ev, (rx, shutdown_rx, user_id, jobs_mgr)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let fresh_jobs = jobs_mgr.list_jobs_for_user(&user_id, is_admin).await;
+                        let data = json!({ "jobs": fresh_jobs }).to_string();
+                        let ev = Ok::<Event, Infallible>(
+                            Event::default().event("snapshot").data(data),
+                        );
+                        return Some((ev, (rx, shutdown_rx, user_id, jobs_mgr)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         return None;
                     }
-                    let data = serde_json::to_string(&job).ok()?;
-                    Some(Ok::<Event, Infallible>(
-                        Event::default().event("job").data(data),
-                    ))
-                }
-                Ok(JobEvent::Snapshot(jobs)) => {
-                    let filtered: Vec<_> = jobs
-                        .into_iter()
-                        .filter(|j| is_admin || j.owner_id == user_id)
-                        .collect();
-                    let data = json!({ "jobs": filtered }).to_string();
-                    Some(Ok::<Event, Infallible>(
-                        Event::default().event("snapshot").data(data),
-                    ))
-                }
-                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
-                    let fresh_jobs = jobs_mgr.list_jobs_for_user(&user_id, is_admin).await;
-                    let data = json!({ "jobs": fresh_jobs }).to_string();
-                    Some(Ok::<Event, Infallible>(
-                        Event::default().event("snapshot").data(data),
-                    ))
                 }
             }
-        }
-    });
+        },
+    );
 
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
         Box::pin(stream::once(async move { initial_event }).chain(live_stream));
@@ -305,6 +347,7 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
     .with_artist_art(artist_art.clone())
     .with_archive_path(config.data_dir.join("ytdlp-archive.txt"));
 
+    let (shutdown_tx, _) = watch::channel(false);
     let state = AppState {
         config: config.clone(),
         db: db.clone(),
@@ -313,6 +356,8 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         event_bus: event_bus.clone(),
         plugins: plugins.clone(),
         jobs,
+        ytdlp_lookup_sem: Arc::new(Semaphore::new(4)),
+        shutdown_tx: Arc::new(shutdown_tx),
     };
 
     let subsonic_state = SubsonicState::new(
@@ -410,7 +455,9 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
 
     if config.serve_static && config.static_dir.exists() {
         let index_html = config.static_dir.join("index.html");
+        let assets_dir = config.static_dir.join("assets");
         let serve_spa = Router::new()
+            .nest_service("/assets", ServeDir::new(assets_dir))
             .fallback_service(ServeDir::new(&config.static_dir).fallback(ServeFile::new(index_html)))
             .layer(middleware::from_fn(static_cache_headers_middleware));
         app = app.fallback_service(serve_spa);
@@ -452,19 +499,19 @@ async fn static_cache_headers_middleware(req: Request, next: Next) -> Response {
     let is_hashed_asset = req.uri().path().starts_with("/assets/");
     let mut res = next.run(req).await;
     if res.status() == StatusCode::OK {
-        if is_hashed_asset {
+        let is_html = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"));
+        if is_html {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        } else if is_hashed_asset {
             res.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=31536000, immutable"),
             );
-        } else if res
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"))
-        {
-            res.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         }
     }
     res

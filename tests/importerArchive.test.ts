@@ -411,4 +411,61 @@ describe('ImporterView download archive & duplicate prevention', () => {
     const retryBtn = container.querySelector('button[aria-label="Retry Old Track 1"]');
     expect(retryBtn).not.toBeNull();
   });
+
+  it('paginates rendered cards at 50 for large playlists while Import All queues all 60 tracks', async () => {
+    const items = Array.from({ length: 60 }, (_, idx) => ({
+      id: `big-${idx + 1}`,
+      url: `https://www.youtube.com/watch?v=big-${idx + 1}`,
+      rawTitle: `Track ${idx + 1}`,
+      artist: 'Artist A',
+      albumArtist: 'Artist A',
+      album: 'Mega Playlist',
+      title: `Track ${idx + 1}`,
+      trackNumber: idx + 1,
+      alreadyImported: false,
+    }));
+    mockInspectYtdlpUrl.mockResolvedValue({
+      isPlaylist: true,
+      playlistTitle: 'Mega Playlist',
+      albumArtist: 'Artist A',
+      mode: 'playlist',
+      hasPlaylist: true,
+      isAutoMix: false,
+      isAlbumPlaylist: false,
+      items,
+    });
+
+    await renderImporter();
+    await submitLookup('https://www.youtube.com/playlist?list=PLmega60');
+
+    expect(container.querySelectorAll('input[name="title"]')).toHaveLength(50);
+
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const importAllBtn = buttons.find((b) =>
+      b.textContent?.includes('Import All (60)'),
+    ) as HTMLButtonElement;
+    expect(importAllBtn).toBeDefined();
+
+    const showMoreBtn = buttons.find((b) =>
+      b.textContent?.includes('10 remaining'),
+    ) as HTMLButtonElement;
+    expect(showMoreBtn).toBeDefined();
+    expect(buttons.some((b) => b.textContent?.includes('Show All (60)'))).toBe(true);
+
+    await act(async () => {
+      importAllBtn.click();
+      await Promise.resolve();
+    });
+    expect(mockEnqueueYtdlpDownload).toHaveBeenCalledTimes(60);
+
+    await act(async () => {
+      showMoreBtn.click();
+    });
+    expect(container.querySelectorAll('input[name="title"]')).toHaveLength(60);
+    expect(
+      Array.from(container.querySelectorAll('button')).some((b) =>
+        b.textContent?.includes('remaining'),
+      ),
+    ).toBe(false);
+  });
 });

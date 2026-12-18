@@ -162,15 +162,20 @@ fn album_to_v1_child(al: SubsonicAlbumDto) -> Value {
 }
 
 fn parse_expires_update(params: &SubsonicParams) -> Result<ExpiresUpdate, &'static str> {
-    match params.get_u64("expires") {
-        Some(0) => Ok(ExpiresUpdate::Clear),
-        Some(ms) => i64::try_from(ms)
-            .ok()
-            .and_then(DateTime::from_timestamp_millis)
-            .map(|dt| ExpiresUpdate::Set(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
-            .ok_or("Invalid 'expires' timestamp"),
-        None => Ok(ExpiresUpdate::Keep),
+    let Some(raw) = params.get_non_empty("expires") else {
+        return Ok(ExpiresUpdate::Keep);
+    };
+    let ms = raw
+        .parse::<u64>()
+        .map_err(|_| "Invalid 'expires' timestamp")?;
+    if ms == 0 {
+        return Ok(ExpiresUpdate::Clear);
     }
+    i64::try_from(ms)
+        .ok()
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|dt| ExpiresUpdate::Set(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
+        .ok_or("Invalid 'expires' timestamp")
 }
 
 fn share_to_json(share: &ShareRecord, base_url: &str, entry: Option<Vec<SubsonicSongDto>>) -> Value {
@@ -846,7 +851,7 @@ pub async fn handle_endpoint(
 
             let mut entries = Vec::new();
             for item in active {
-                if let Ok(Some(song)) = state.db.get_song(&item.user_id, &item.song_id) {
+                if let Ok(Some(song)) = state.db.get_song(&user.id, &item.song_id) {
                     if let Ok(mut val) = serde_json::to_value(&song) {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("username".to_string(), json!(item.username));
@@ -1075,7 +1080,7 @@ pub async fn handle_endpoint(
             let Some(id) = params.get_non_empty("id") else {
                 return subsonic_error(format, 10, "Missing required parameter 'id'");
             };
-            let description = params.get_non_empty("description");
+            let description = params.get("description");
             let expires = match parse_expires_update(params) {
                 Ok(exp) => exp,
                 Err(msg) => return subsonic_error(format, 10, msg),
@@ -1401,5 +1406,23 @@ mod tests {
         assert_eq!(super::resolve_public_base(&state, &valid_xfh), "https://music.example.com");
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn parse_expires_update_rejects_malformed_values() {
+        use crate::db::ExpiresUpdate;
+        use crate::subsonic::SubsonicParams;
+
+        let p_empty = SubsonicParams::from_request(None, b"", None);
+        assert_eq!(super::parse_expires_update(&p_empty), Ok(ExpiresUpdate::Keep));
+
+        let p_bad = SubsonicParams::from_request(Some("expires=abc"), b"", None);
+        assert!(super::parse_expires_update(&p_bad).is_err());
+
+        let p_neg = SubsonicParams::from_request(Some("expires=-1"), b"", None);
+        assert!(super::parse_expires_update(&p_neg).is_err());
+
+        let p_zero = SubsonicParams::from_request(Some("expires=0"), b"", None);
+        assert_eq!(super::parse_expires_update(&p_zero), Ok(ExpiresUpdate::Clear));
     }
 }

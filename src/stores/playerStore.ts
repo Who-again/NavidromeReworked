@@ -113,6 +113,8 @@ function removeOccurrenceFromOriginal(
   return originalQueue.filter((_, i) => i !== targetOrigIdx);
 }
 
+let lastNonZeroVolume = 0.85;
+
 export const usePlayerStore = create<PlayerState>()(
   persist(
     (set, get) => ({
@@ -185,7 +187,14 @@ export const usePlayerStore = create<PlayerState>()(
       playNext: (tracks) => {
         const items = Array.isArray(tracks) ? tracks : [tracks];
         if (items.length === 0) return;
-        const { queue, originalQueue, currentIndex, shuffle } = get();
+        const { queue, originalQueue, currentIndex, shuffle, radioStation } = get();
+        if (radioStation && queue.length > 0 && currentIndex < 0) {
+          set({
+            queue: [...items, ...queue],
+            originalQueue: [...items, ...originalQueue],
+          });
+          return;
+        }
         if (queue.length === 0 || currentIndex < 0) {
           get().playTracks(items, 0);
           return;
@@ -221,9 +230,21 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       removeFromQueue: (index) => {
-        const { queue, originalQueue, currentIndex, currentTrack, isPlaying, shuffle } = get();
+        const { queue, originalQueue, currentIndex, currentTrack, radioStation, isPlaying, shuffle } = get();
         if (index < 0 || index >= queue.length) return;
         const updated = queue.filter((_, i) => i !== index);
+        if (radioStation) {
+          const nextOriginal = shuffle
+            ? removeOccurrenceFromOriginal(originalQueue, queue, index, -1, null)
+            : updated;
+          set({
+            queue: updated,
+            originalQueue: nextOriginal,
+            currentIndex: -1,
+            currentTrack: null,
+          });
+          return;
+        }
         if (updated.length === 0) {
           get().clearQueue();
           return;
@@ -295,6 +316,7 @@ export const usePlayerStore = create<PlayerState>()(
           currentIndex: -1,
           currentTrack: null,
           radioStation: null,
+          fullscreenOpen: false,
           isPlaying: false,
           currentTime: 0,
           duration: 0,
@@ -304,7 +326,9 @@ export const usePlayerStore = create<PlayerState>()(
       playRadio: (station) => {
         set((state) => ({
           radioStation: station,
+          currentIndex: -1,
           currentTrack: null,
+          fullscreenOpen: false,
           currentTime: 0,
           duration: 0,
           playerPeekNonce: state.playerPeekNonce + 1,
@@ -369,14 +393,24 @@ export const usePlayerStore = create<PlayerState>()(
 
       setVolume: (volume) => {
         const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.85;
+        if (clamped > 0) {
+          lastNonZeroVolume = clamped;
+        }
         set({ volume: clamped, muted: clamped === 0 });
         playerEngine.setVolume(clamped, clamped === 0);
       },
 
       toggleMute: () => {
-        const nextMuted = !get().muted;
+        const { muted, volume } = get();
+        const nextMuted = !muted;
+        if (!nextMuted && volume === 0) {
+          const restored = lastNonZeroVolume > 0 ? lastNonZeroVolume : 0.5;
+          set({ volume: restored, muted: false });
+          playerEngine.setVolume(restored, false);
+          return;
+        }
         set({ muted: nextMuted });
-        playerEngine.setVolume(get().volume, nextMuted);
+        playerEngine.setVolume(volume, nextMuted);
       },
 
       toggleShuffle: () => {

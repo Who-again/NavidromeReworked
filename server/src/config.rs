@@ -77,7 +77,7 @@ pub fn resolve_secret_key(data_dir: &PathBuf) -> Result<[u8; 32], String> {
         .map_err(|e| format!("Failed to create DATA_DIR {}: {e}", data_dir.display()))?;
 
     let key_path = data_dir.join(".secret_key");
-    if key_path.exists() {
+    let read_existing = || -> Result<[u8; 32], String> {
         let raw_hex = std::fs::read_to_string(&key_path)
             .map_err(|e| format!("Failed to read {}: {e}", key_path.display()))?;
         let trimmed = raw_hex.trim();
@@ -88,25 +88,39 @@ pub fn resolve_secret_key(data_dir: &PathBuf) -> Result<[u8; 32], String> {
                 return Ok(out);
             }
         }
-        return Err(format!(
+        Err(format!(
             "Invalid .secret_key in {}: expected 64 hex chars (32 bytes)",
             key_path.display()
-        ));
+        ))
+    };
+
+    if key_path.exists() {
+        return read_existing();
     }
 
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
     let encoded = hex::encode(key);
-    std::fs::write(&key_path, encoded)
-        .map_err(|e| format!("Failed to write {}: {e}", key_path.display()))?;
 
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
 
-    Ok(key)
+    match opts.open(&key_path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(encoded.as_bytes())
+                .map_err(|e| format!("Failed to write {}: {e}", key_path.display()))?;
+            let _ = file.sync_all();
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_existing(),
+        Err(e) => Err(format!("Failed to write {}: {e}", key_path.display())),
+    }
 }
 
 impl AppConfig {

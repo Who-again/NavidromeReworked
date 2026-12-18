@@ -107,6 +107,8 @@ impl AuthService {
             return Err((10, "Required parameter 'u' is missing".to_string()));
         };
 
+        let token = token.map(str::trim).filter(|s| !s.is_empty());
+        let salt = salt.map(str::trim).filter(|s| !s.is_empty());
         let has_token = token.is_some() && salt.is_some();
         let has_pass = password.is_some();
         if !has_token && !has_pass {
@@ -125,7 +127,7 @@ impl AuthService {
 
         let valid = if let (Some(tok), Some(slt)) = (token, salt) {
             let expected = md5_hex(format!("{stored_plain}{slt}").as_bytes());
-            constant_time_eq_ascii_ignore_case(tok.trim().as_bytes(), expected.as_bytes())
+            constant_time_eq_ascii_ignore_case(tok.as_bytes(), expected.as_bytes())
         } else if let Some(raw_p) = password {
             let decoded = decode_subsonic_p_param(raw_p)
                 .map_err(|_| (40, "Wrong username or password".to_string()))?;
@@ -282,25 +284,25 @@ pub fn md5_hex(input: &[u8]) -> String {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff = if a.len() == b.len() { 0u8 } else { 1u8 };
+    for i in 0..max_len {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= std::hint::black_box(x ^ y);
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn constant_time_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff = if a.len() == b.len() { 0u8 } else { 1u8 };
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+        let y = b.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+        diff |= std::hint::black_box(x ^ y);
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 pub fn normalize_base(raw: &str) -> String {
@@ -367,7 +369,8 @@ pub async fn api_auth_middleware(
         }
         Err((_code, msg)) => {
             // Optional legacy fallback when NAVIDROME_INTERNAL_URL is explicitly set and user isn't local
-            if auth.internal_navidrome_url.is_some() {
+            let is_missing_locally = matches!(auth.db.find_user_by_username(&uname), Ok(None));
+            if auth.internal_navidrome_url.is_some() && is_missing_locally {
                 if let (Some(tok), Some(slt)) = (token.as_deref(), salt.as_deref()) {
                     match auth
                         .verify_remote_fallback(server_header.as_deref(), &uname, tok, slt)
@@ -375,7 +378,7 @@ pub async fn api_auth_middleware(
                     {
                         Ok(true) => {
                             req.extensions_mut().insert(AuthenticatedUser {
-                                id: format!("remote:{uname}"),
+                                id: format!("remote:{}", uname.to_ascii_lowercase()),
                                 username: uname,
                                 email: None,
                                 is_admin: false,
@@ -995,6 +998,29 @@ mod tests {
             assert!(!cache.contains_key("live-0"));
             assert!(cache.contains_key("live-1"));
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_credentials_rejects_empty_salt_and_allows_password_when_token_empty() {
+        let tmp = std::env::temp_dir().join(format!("nd-auth-salt-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let auth = AuthService::new(db, [7u8; 32], None);
+        auth.bootstrap_admin_if_empty(Some("admin"), Some("s3cr3t!"))
+            .unwrap();
+
+        // Empty salt with unsalted MD5(password) must be rejected
+        let unsalted_md5 = md5_hex(b"s3cr3t!");
+        assert!(auth
+            .verify_credentials(Some("admin"), Some(&unsalted_md5), Some(""), None)
+            .is_err());
+
+        // Empty t/s alongside valid p must fall through to p and succeed
+        let ok = auth
+            .verify_credentials(Some("admin"), Some(""), Some(""), Some("s3cr3t!"))
+            .expect("expected valid password auth when t and s are empty");
+        assert_eq!(ok.username, "admin");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

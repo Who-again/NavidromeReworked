@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ExternalLink, Pause, Play, Plus, Radio, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { safeExternalUrl } from '@/lib/utils';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useRadioMutations, useRadioStationsQuery } from '@/lib/subsonic/queries';
 import { usePlayerStore } from '@/stores/playerStore';
 import { Button } from '@/components/ui/button';
@@ -18,6 +19,8 @@ import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 
 export function RadioView() {
+  const { ctx: moduleCtx } = useModuleContext();
+  const canManageStations = !moduleCtx.isNativeApi || moduleCtx.isAdmin;
   const { data: stations = [], isLoading } = useRadioStationsQuery();
   const { create, remove } = useRadioMutations();
   const radioStation = usePlayerStore((s) => s.radioStation);
@@ -55,9 +58,11 @@ export function RadioView() {
           <h1 className="text-xl font-semibold tracking-tight">Internet Radio</h1>
           <p className="text-xs text-muted-foreground">Manage and stream live radio URLs saved on Navidrome</p>
         </div>
-        <Button size="sm" onClick={() => setOpen(true)}>
-          <Plus className="h-3.5 w-3.5" /> Add Station
-        </Button>
+        {canManageStations && (
+          <Button size="sm" onClick={() => setOpen(true)}>
+            <Plus className="h-3.5 w-3.5" /> Add Station
+          </Button>
+        )}
       </div>
 
       {isLoading ? (
@@ -71,11 +76,13 @@ export function RadioView() {
             <EmptyTitle>No internet radio stations configured</EmptyTitle>
             <EmptyDescription>Add a stream URL to listen to live internet radio.</EmptyDescription>
           </EmptyHeader>
-          <EmptyContent>
-            <Button size="sm" onClick={() => setOpen(true)}>
-              <Plus className="size-3.5" /> Add Station
-            </Button>
-          </EmptyContent>
+          {canManageStations && (
+            <EmptyContent>
+              <Button size="sm" onClick={() => setOpen(true)}>
+                <Plus className="size-3.5" /> Add Station
+              </Button>
+            </EmptyContent>
+          )}
         </Empty>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -114,23 +121,25 @@ export function RadioView() {
                       href={safeHomepage}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-zinc-100"
+                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
                     >
                       Website <ExternalLink className="h-3 w-3" />
                     </a>
                   ) : (
-                    <span className="text-[11px] text-zinc-600">Live Stream</span>
+                    <span className="text-[11px] text-muted-foreground">Live Stream</span>
                   )}
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-zinc-500 hover:text-danger"
-                    aria-label={`Delete ${st.name}`}
-                    disabled={remove.isPending}
-                    onClick={() => remove.mutate(st.id)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  {canManageStations && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-muted-foreground hover:text-danger"
+                      aria-label={`Delete ${st.name}`}
+                      disabled={remove.isPending}
+                      onClick={() => remove.mutate(st.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
                 </CardContent>
               </Card>
             );
@@ -138,7 +147,8 @@ export function RadioView() {
         </div>
       )}
 
-      <Dialog open={open} onOpenChange={setOpen}>
+      {canManageStations && (
+        <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>Add Radio Station</DialogTitle>
@@ -167,6 +177,7 @@ export function RadioView() {
           </form>
         </DialogContent>
       </Dialog>
+      )}
     </div>
   );
 }

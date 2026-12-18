@@ -65,7 +65,7 @@ export function AlbumCard({ album }: { album: SubsonicAlbum }) {
                 <Artwork
                   coverArtId={album.coverArt ?? album.id}
                   alt={album.name}
-                  size={360}
+                  size={256}
                   className="w-full transition-transform duration-300 group-hover:scale-[1.03]"
                 />
               </Link>
@@ -85,7 +85,7 @@ export function AlbumCard({ album }: { album: SubsonicAlbum }) {
               params={{ albumId: album.id }}
               className="min-w-0 space-y-0.5 px-0.5"
             >
-              <p className="truncate text-sm font-medium text-zinc-100">{album.name}</p>
+              <p className="truncate text-sm font-medium text-foreground">{album.name}</p>
               <p className="truncate text-xs text-muted-foreground">
                 {album.displayArtist ?? album.artist ?? 'Unknown Artist'}
                 {album.year ? ` · ${album.year}` : ''}

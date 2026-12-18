@@ -91,6 +91,10 @@ vi.mock('@/lib/api/queries', () => ({
     data: { user: mockCurrentUser, isNativeApi: true },
     isPending: false,
   }),
+  usePluginsQuery: () => ({
+    data: [],
+    isPending: false,
+  }),
 }));
 
 const mockFetchYtdlpStatus = vi.fn();
@@ -844,6 +848,7 @@ describe('Task 18: Remaining Routes & Shared Component Polish', () => {
         options: {
           audioFormat: 'opus',
           embedMetadata: true,
+          preferSourceMetadata: true,
           embedThumbnail: true,
           squareCropThumbnail: true,
           writeSyncedLyrics: true,
@@ -902,6 +907,7 @@ describe('Task 18: Remaining Routes & Shared Component Polish', () => {
         options: {
           audioFormat: 'opus',
           embedMetadata: true,
+          preferSourceMetadata: true,
           embedThumbnail: true,
           squareCropThumbnail: true,
           writeSyncedLyrics: true,

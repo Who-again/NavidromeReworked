@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router';
 import { ArrowRight, Disc3, DownloadCloud, Shuffle } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAlbumsQuery, useStartScanMutation } from '@/lib/subsonic/queries';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
 import { AlbumCard } from '@/components/shared/AlbumCard';
@@ -25,12 +26,12 @@ function AlbumShelf({
   return (
     <section className="space-y-3">
       <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold tracking-tight text-zinc-100">{title}</h3>
+        <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
         {viewAllSort && (
           <Link
             to="/albums"
             search={{ sort: viewAllSort }}
-            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-zinc-100"
+            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
           >
             View all <ArrowRight className="h-3 w-3" />
           </Link>
@@ -74,6 +75,9 @@ export function HomeView() {
   const client = useAuthStore((s) => s.getClient());
   const playTracks = usePlayerStore((s) => s.playTracks);
   const startScan = useStartScanMutation();
+  const { ctx: moduleCtx } = useModuleContext();
+  const canScan = !moduleCtx.isNativeApi || moduleCtx.isAdmin;
+  const canImport = moduleCtx.isNativeApi && moduleCtx.enabledPlugins.has('builtin.ytdlp');
 
   const newest = useAlbumsQuery({ type: 'newest', size: 12 });
   const recent = useAlbumsQuery({ type: 'recent', size: 12 });
@@ -92,14 +96,14 @@ export function HomeView() {
 
   return (
     <div className="space-y-8">
-      <GradientBackground className="rounded-xl border border-zinc-800/80 shadow-lg">
+      <GradientBackground className="rounded-xl border border-border shadow-lg">
         <div className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center sm:justify-between">
           <div className="space-y-1">
             <p className="font-mono text-[11px] font-medium uppercase tracking-wider text-brand">
               Library Overview
             </p>
-            <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">Welcome back</h1>
-            <p className="text-xs text-zinc-300/90">
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">Welcome back</h1>
+            <p className="text-xs text-muted-foreground">
               Stream lossless or transcoded audio from Navidrome, or import new tracks directly with yt-dlp.
             </p>
           </div>
@@ -111,20 +115,24 @@ export function HomeView() {
             >
               <Shuffle className="h-3.5 w-3.5" /> Shuffle Mix
             </Button>
-            <Button size="sm" variant="outline" className="bg-zinc-950/60 backdrop-blur-sm" asChild>
-              <Link to="/importer">
-                <DownloadCloud className="h-3.5 w-3.5" /> Import Music
-              </Link>
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="hover:bg-zinc-900/60"
-              onClick={() => startScan.mutate()}
-              disabled={startScan.isPending}
-            >
-              Scan Library
-            </Button>
+            {canImport && (
+              <Button size="sm" variant="outline" className="bg-background/60 backdrop-blur-sm" asChild>
+                <Link to="/importer">
+                  <DownloadCloud className="h-3.5 w-3.5" /> Import Music
+                </Link>
+              </Button>
+            )}
+            {canScan && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="hover:bg-accent/60"
+                onClick={() => startScan.mutate()}
+                disabled={startScan.isPending}
+              >
+                Scan Library
+              </Button>
+            )}
           </div>
         </div>
       </GradientBackground>

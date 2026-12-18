@@ -39,6 +39,8 @@ pub struct YtdlpPresetOptions {
     #[serde(default = "default_true")]
     pub embed_metadata: bool,
     #[serde(default = "default_true")]
+    pub prefer_source_metadata: bool,
+    #[serde(default = "default_true")]
     pub embed_thumbnail: bool,
     #[serde(default = "default_true")]
     pub square_crop_thumbnail: bool,
@@ -344,7 +346,13 @@ pub fn sanitize_path_segment(segment: &str, fallback: &str) -> String {
         cleaned.to_string()
     };
 
-    let truncated: String = safe.chars().take(120).collect();
+    let mut truncated = String::new();
+    for ch in safe.chars().take(120) {
+        if truncated.len() + ch.len_utf8() > 180 {
+            break;
+        }
+        truncated.push(ch);
+    }
     let final_str = truncated
         .trim()
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
@@ -423,17 +431,51 @@ pub fn build_ytdlp_args(
     metadata: Option<&YtdlpMetadataOverrides>,
     archive_path: Option<&Path>,
 ) -> Vec<String> {
+    build_ytdlp_args_with_nonce(
+        url,
+        output_template,
+        ffmpeg_path,
+        options,
+        metadata,
+        archive_path,
+        None,
+    )
+}
+
+pub fn build_ytdlp_args_with_nonce(
+    url: &str,
+    output_template: &str,
+    ffmpeg_path: Option<&str>,
+    options: &YtdlpPresetOptions,
+    metadata: Option<&YtdlpMetadataOverrides>,
+    archive_path: Option<&Path>,
+    print_nonce: Option<&str>,
+) -> Vec<String> {
+    let prefix = match print_nonce {
+        Some(n) if !n.is_empty() => format!("{n}:"),
+        _ => String::new(),
+    };
     let mut args = vec![
         "--no-playlist".to_string(),
+        "--playlist-end".to_string(),
+        "1".to_string(),
+        "--max-downloads".to_string(),
+        "1".to_string(),
+        "--match-filters".to_string(),
+        "!is_live".to_string(),
+        "--socket-timeout".to_string(),
+        "30".to_string(),
         "--newline".to_string(),
         "--no-warnings".to_string(),
         "--no-quiet".to_string(),
         "--progress-template".to_string(),
         "download:PROGRESS|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".to_string(),
         "--print".to_string(),
-        "after_move:FINAL_PATH|%(filepath)s".to_string(),
+        format!("after_move:{prefix}FINAL_PATH|%(filepath)s"),
         "--print".to_string(),
-        "after_move:CHANNEL_META|%(channel_url)s|%(uploader_url)s|%(channel)s|%(uploader)s".to_string(),
+        format!("after_move:{prefix}CHANNEL_META|%(channel_url)j|%(uploader_url)j|%(channel)j|%(uploader)j"),
+        "--print".to_string(),
+        format!("after_move:{prefix}TRACK_META|%(track)j|%(artist)j|%(album)j|%(album_artist)j"),
         "-x".to_string(),
     ];
 
@@ -463,18 +505,20 @@ pub fn build_ytdlp_args(
                 "-1".to_string(),
                 "-metadata".to_string(),
                 format!("title={}", meta.title),
-                "-metadata".to_string(),
-                format!("artist={}", meta.artist),
-                "-metadata".to_string(),
-                format!("album_artist={album_artist}"),
-                "-metadata".to_string(),
-                format!("album={}", meta.album),
             ];
+            if !options.prefer_source_metadata {
+                tokens.push("-metadata".to_string());
+                tokens.push(format!("artist={}", meta.artist));
+                tokens.push("-metadata".to_string());
+                tokens.push(format!("album_artist={album_artist}"));
+                tokens.push("-metadata".to_string());
+                tokens.push(format!("album={}", meta.album));
+            }
             if let Some(track) = meta.track_number.filter(|&n| n > 0) {
                 tokens.push("-metadata".to_string());
                 tokens.push(format!("track={track}"));
             }
-            if album_artist.eq_ignore_ascii_case("Various Artists") {
+            if !options.prefer_source_metadata && album_artist.eq_ignore_ascii_case("Various Artists") {
                 tokens.push("-metadata".to_string());
                 tokens.push("compilation=1".to_string());
             }
@@ -647,6 +691,7 @@ mod tests {
         let opts = YtdlpPresetOptions {
             audio_format: YtdlpAudioFormat::Opus,
             embed_metadata: true,
+            prefer_source_metadata: false,
             embed_thumbnail: true,
             square_crop_thumbnail: true,
             write_synced_lyrics: true,
@@ -688,7 +733,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "after_move:FINAL_PATH|%(filepath)s"));
         assert!(args
             .iter()
-            .any(|a| a == "after_move:CHANNEL_META|%(channel_url)s|%(uploader_url)s|%(channel)s|%(uploader)s"));
+            .any(|a| a == "after_move:CHANNEL_META|%(channel_url)j|%(uploader_url)j|%(channel)j|%(uploader)j"));
         assert_eq!(args.last().unwrap(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
 
         let explicit = build_ytdlp_args(
@@ -730,6 +775,7 @@ mod tests {
         let opts = YtdlpPresetOptions {
             audio_format: YtdlpAudioFormat::Opus,
             embed_metadata: true,
+            prefer_source_metadata: false,
             embed_thumbnail: false,
             square_crop_thumbnail: false,
             write_synced_lyrics: false,
@@ -828,5 +874,39 @@ mod tests {
             None,
         );
         assert!(!no_path.iter().any(|a| a == "--download-archive"));
+    }
+
+    #[test]
+    fn prefer_source_metadata_defaults_true_and_omits_album_artist_overrides() {
+        let default_opts: YtdlpPresetOptions = serde_json::from_str("{}").unwrap();
+        assert!(default_opts.prefer_source_metadata);
+
+        let meta = YtdlpMetadataOverrides {
+            title: "Somewhere I Belong".to_string(),
+            artist: "Linkin Park".to_string(),
+            album: "Temproray".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            track_number: Some(3),
+        };
+        let args = build_ytdlp_args(
+            "https://music.youtube.com/watch?v=zsCD5XCu6CM",
+            "/music/Track.%(ext)s",
+            None,
+            &default_opts,
+            Some(&meta),
+            None,
+        );
+
+        assert!(args.iter().any(|a| {
+            a == "after_move:TRACK_META|%(track)j|%(artist)j|%(album)j|%(album_artist)j"
+        }));
+        let ppa = args.iter().find(|a| a.starts_with("Metadata:")).unwrap();
+        assert!(ppa.contains("'-map_metadata:s:a' '-1'"), "got {ppa}");
+        assert!(ppa.contains("'title=Somewhere I Belong'"), "got {ppa}");
+        assert!(ppa.contains("'track=3'"), "got {ppa}");
+        assert!(!ppa.contains("artist=Linkin Park"), "should not clobber artist: {ppa}");
+        assert!(!ppa.contains("album=Temproray"), "should not clobber album: {ppa}");
+        assert!(!ppa.contains("album_artist="), "should not clobber album_artist: {ppa}");
+        assert!(!ppa.contains("compilation=1"), "should not force compilation=1: {ppa}");
     }
 }

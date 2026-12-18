@@ -99,6 +99,11 @@ vi.mock('@/stores/authStore', () => ({
 }));
 
 vi.mock('@/lib/api/queries', () => ({
+  useCurrentUserQuery: () => ({
+    data: { user: { id: 'u-admin', username: 'admin', isAdmin: true }, isNativeApi: true },
+    isPending: false,
+  }),
+  usePluginsQuery: () => ({ data: [], isPending: false }),
   useAdminSettingsQuery: () => ({ data: { allowPublicSignup: false }, isPending: false }),
   useUpdateAdminSettingsMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useAdminInvitesQuery: () => ({ data: mockAdminInvitesData.value, isPending: false }),

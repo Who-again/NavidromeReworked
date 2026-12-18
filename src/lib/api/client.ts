@@ -52,11 +52,18 @@ export async function apiRequest<T>(
     headers,
   });
 
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
-    throw new ApiError(res.status, data.error || `Request failed (${res.status})`);
+    const errData = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new ApiError(res.status, errData.error || `Request failed (${res.status})`);
   }
-  return data;
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(res.status, 'Invalid JSON response from server');
+  }
 }
 
 export interface AuthStatusResponse {

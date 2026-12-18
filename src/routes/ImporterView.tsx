@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   CheckCircle2,
@@ -18,6 +19,8 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn, formatDuration } from '@/lib/utils';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
+import { useAuthStore } from '@/stores/authStore';
 import { useStartScanMutation } from '@/lib/subsonic/queries';
 import {
   cancelYtdlpJob,
@@ -48,10 +51,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner';
 
 const PRESET_STORAGE_KEY = 'navidrome-reworked-ytdlp-presets-v1';
+const VISIBLE_CANDIDATES_STEP = 50;
 
 const DEFAULT_PRESETS: YtdlpPresetOptions = {
   audioFormat: 'opus',
   embedMetadata: true,
+  preferSourceMetadata: true,
   embedThumbnail: true,
   squareCropThumbnail: true,
   writeSyncedLyrics: true,
@@ -127,6 +132,11 @@ const CHECKBOX_OPTIONS: {
     hint: 'Writes cleaned Artist, Album, and Title tags directly into the audio file',
   },
   {
+    key: 'preferSourceMetadata',
+    label: 'Keep Original Album & Artist',
+    hint: "Preserve YouTube Music's real album & artist tags (fixes LRCGET / lyrics matching)",
+  },
+  {
     key: 'embedThumbnail',
     label: 'Embed Cover Art Thumbnail',
     hint: 'Downloads and embeds the video thumbnail as album artwork',
@@ -192,6 +202,12 @@ export function parseSavedPresets(raw: string | null): YtdlpPresetOptions {
 }
 
 export function ImporterView() {
+  const qc = useQueryClient();
+  const activeSessionId = useAuthStore((s) => s.activeSessionId);
+  const { ctx: moduleCtx } = useModuleContext();
+  const canScan = !moduleCtx.isNativeApi || moduleCtx.isAdmin;
+  const canScanRef = useRef(canScan);
+  canScanRef.current = canScan;
   const startScan = useStartScanMutation();
   const startScanRef = useRef(startScan);
   startScanRef.current = startScan;
@@ -210,6 +226,7 @@ export function ImporterView() {
   const [queryInput, setQueryInput] = useState('');
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<EditableCandidate[]>([]);
+  const [visibleCount, setVisibleCount] = useState(VISIBLE_CANDIDATES_STEP);
   const [playlistTitle, setPlaylistTitle] = useState<string | null>(null);
   const [inspectMeta, setInspectMeta] = useState<InspectMetaState | null>(null);
   const [batchArtist, setBatchArtist] = useState('');
@@ -223,6 +240,7 @@ export function ImporterView() {
   const importingAllRef = useRef(false);
   const retryingIdsRef = useRef<Set<string>>(new Set());
   const importAllGenRef = useRef(0);
+  const lookupGenRef = useRef(0);
   const scannedJobIdsRef = useRef<Set<string>>(new Set());
   const scanDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -237,25 +255,44 @@ export function ImporterView() {
   useEffect(() => {
     return () => {
       importAllGenRef.current += 1;
+      lookupGenRef.current += 1;
     };
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    importAllGenRef.current += 1;
+    lookupGenRef.current += 1;
+    scannedJobIdsRef.current.clear();
+    setStatus(null);
+    setStatusError(null);
+    setJobs([]);
+    setCandidates([]);
+    setVisibleCount(VISIBLE_CANDIDATES_STEP);
+    setPlaylistTitle(null);
+    setInspectMeta(null);
+    setSearching(false);
+
     fetchYtdlpStatus()
       .then((s) => {
+        if (cancelled) return;
         setStatus(s);
         setStatusError(null);
       })
       .catch((err: Error) => {
+        if (cancelled) return;
         setStatusError(err.message);
       });
 
     const unsubscribe = subscribeYtdlpEvents({
-      onConnectionChange: setSseConnected,
+      onConnectionChange: (connected) => {
+        if (!cancelled) setSseConnected(connected);
+      },
       onSnapshot: (initialJobs) => {
-        setJobs(initialJobs);
+        if (!cancelled) setJobs(initialJobs);
       },
       onJobUpdate: (updated) => {
+        if (cancelled) return;
         setJobs((prev) => {
           const exists = prev.some((j) => j.id === updated.id);
           return exists ? prev.map((j) => (j.id === updated.id ? updated : j)) : [updated, ...prev];
@@ -279,8 +316,15 @@ export function ImporterView() {
           if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
           scanDebounceRef.current = setTimeout(() => {
             scanDebounceRef.current = null;
-            toast.success('Imports finished — triggering Navidrome scan');
-            startScanRef.current.mutate();
+            if (canScanRef.current) {
+              toast.success('Imports finished — triggering Navidrome scan');
+              startScanRef.current.mutate();
+            } else {
+              for (const key of [['albums'], ['allAlbums'], ['artists'], ['songs'], ['genres']] as const) {
+                void qc.invalidateQueries({ queryKey: key });
+              }
+              toast.success('Imports finished — library updated');
+            }
           }, 2500);
         } else if (updated.status === 'failed') {
           toast.error(`Failed "${updated.title}": ${updated.error ?? 'Unknown error'}`);
@@ -289,10 +333,14 @@ export function ImporterView() {
     });
 
     return () => {
+      cancelled = true;
       unsubscribe();
-      if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+      if (scanDebounceRef.current) {
+        clearTimeout(scanDebounceRef.current);
+        scanDebounceRef.current = null;
+      }
     };
-  }, []);
+  }, [activeSessionId, qc]);
 
   const cancelPendingImportAll = () => {
     importAllGenRef.current += 1;
@@ -302,11 +350,14 @@ export function ImporterView() {
 
   const runInspect = async (url: string, mode: YtdlpInspectMode = 'auto') => {
     cancelPendingImportAll();
+    const gen = ++lookupGenRef.current;
     setSearching(true);
     setPlaylistTitle(null);
     try {
       const res = await inspectYtdlpUrl(url, mode);
+      if (lookupGenRef.current !== gen) return;
       setCandidates(res.items.map((item, index) => ({ ...item, clientKey: `${item.id}-${index}` })));
+      setVisibleCount(VISIBLE_CANDIDATES_STEP);
       setPlaylistTitle(res.playlistTitle ?? null);
       setInspectMeta({
         url,
@@ -328,9 +379,12 @@ export function ImporterView() {
       }
       if (res.items.length === 0) toast.info('No media items found at URL');
     } catch (err) {
+      if (lookupGenRef.current !== gen) return;
       toast.error(err instanceof Error ? err.message : 'Lookup failed');
     } finally {
-      setSearching(false);
+      if (lookupGenRef.current === gen) {
+        setSearching(false);
+      }
     }
   };
 
@@ -344,20 +398,26 @@ export function ImporterView() {
     }
 
     cancelPendingImportAll();
+    const gen = ++lookupGenRef.current;
     setSearching(true);
     setPlaylistTitle(null);
     setInspectMeta(null);
     try {
       const res = await searchYtdlp(raw, 10);
+      if (lookupGenRef.current !== gen) return;
       setCandidates(res.items.map((item, index) => ({ ...item, clientKey: `${item.id}-${index}` })));
+      setVisibleCount(VISIBLE_CANDIDATES_STEP);
       setBatchArtist('');
       setBatchAlbumArtist('');
       setBatchAlbum('');
       if (res.items.length === 0) toast.info('No results found');
     } catch (err) {
+      if (lookupGenRef.current !== gen) return;
       toast.error(err instanceof Error ? err.message : 'Lookup failed');
     } finally {
-      setSearching(false);
+      if (lookupGenRef.current === gen) {
+        setSearching(false);
+      }
     }
   };
 
@@ -594,8 +654,8 @@ export function ImporterView() {
           </Card>
 
           {inspectMeta?.hasPlaylist && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2 text-xs">
-              <div className="flex items-center gap-2 text-zinc-300">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/60 px-3.5 py-2 text-xs">
+              <div className="flex items-center gap-2 text-muted-foreground">
                 <ListMusic className="h-3.5 w-3.5 text-brand shrink-0" />
                 {inspectMeta.mode === 'single' ? (
                   <span>
@@ -668,7 +728,7 @@ export function ImporterView() {
               </div>
 
               {candidates.length > 1 && (
-                <div className="grid grid-cols-1 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3 sm:grid-cols-12 sm:items-end">
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-border bg-background/60 p-3 sm:grid-cols-12 sm:items-end">
                   <div className="space-y-1 sm:col-span-3">
                     <Label htmlFor="batch-album-artist" className="text-[10px] text-muted-foreground">
                       Batch Album Artist
@@ -717,7 +777,7 @@ export function ImporterView() {
               )}
 
               <div className="space-y-3">
-                {candidates.map((item) => (
+                {candidates.slice(0, visibleCount).map((item) => (
                   <Card key={item.clientKey} className="bg-card/60">
                     <CardContent className="p-4">
                       <div className="flex flex-col gap-4 sm:flex-row">
@@ -852,6 +912,28 @@ export function ImporterView() {
                   </Card>
                 ))}
               </div>
+
+              {candidates.length > visibleCount && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    onClick={() => setVisibleCount((c) => c + VISIBLE_CANDIDATES_STEP)}
+                  >
+                    Show More ({Math.min(VISIBLE_CANDIDATES_STEP, candidates.length - visibleCount)} more ·{' '}
+                    {candidates.length - visibleCount} remaining)
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 text-xs text-muted-foreground"
+                    onClick={() => setVisibleCount(candidates.length)}
+                  >
+                    Show All ({candidates.length})
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
@@ -867,9 +949,11 @@ export function ImporterView() {
                     <Trash2 className="h-3 w-3" /> Clear Finished
                   </Button>
                 )}
-                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => startScan.mutate()}>
-                  <RefreshCw className="h-3 w-3" /> Scan Now
-                </Button>
+                {canScan && (
+                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => startScan.mutate()}>
+                    <RefreshCw className="h-3 w-3" /> Scan Now
+                  </Button>
+                )}
               </div>
             </CardHeader>
             <CardContent className="space-y-2.5">
@@ -1012,17 +1096,21 @@ export function ImporterView() {
               <div className="space-y-3 border-t border-border pt-3">
                 {CHECKBOX_OPTIONS.map((opt) => {
                   const isSquareCrop = opt.key === 'squareCropThumbnail';
-                  const isDisabled = isSquareCrop && !presets.embedThumbnail;
-                  const checked = presets[opt.key];
+                  const isPreferSource = opt.key === 'preferSourceMetadata';
+                  const isIndented = isSquareCrop || isPreferSource;
+                  const isDisabled =
+                    (isSquareCrop && !presets.embedThumbnail) ||
+                    (isPreferSource && !presets.embedMetadata);
+                  const checked = Boolean(presets[opt.key]);
                   return (
                     <label
                       key={opt.key}
                       className={cn(
                         'flex items-start gap-3 rounded-md border border-transparent p-1.5 transition-colors',
-                        isSquareCrop && 'border-l border-zinc-800/80 pl-3', //fixed margin for square crop option
+                        isIndented && 'border-l border-border pl-3',
                         isDisabled
                           ? 'opacity-45 cursor-not-allowed'
-                          : 'hover:border-border hover:bg-zinc-950/60 cursor-pointer',
+                          : 'hover:border-border hover:bg-accent/50 cursor-pointer',
                       )}
                     >
                       <Checkbox
@@ -1034,7 +1122,7 @@ export function ImporterView() {
                         className="mt-0.5"
                       />
                       <div className="space-y-0.5">
-                        <p className="text-xs font-medium leading-none text-zinc-100">{opt.label}</p>
+                        <p className="text-xs font-medium leading-none text-foreground">{opt.label}</p>
                         <p className="text-[11px] leading-snug text-muted-foreground">{opt.hint}</p>
                       </div>
                     </label>

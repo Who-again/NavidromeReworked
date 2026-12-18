@@ -76,7 +76,7 @@ export function SharesView() {
             >
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2">
-                  <p className="truncate text-sm font-medium text-zinc-100">
+                  <p className="truncate text-sm font-medium text-foreground">
                     {label}
                   </p>
                   <Badge variant="outline" className="font-mono text-[10px]">

@@ -102,7 +102,7 @@ export function AddToPlaylistDialog({
                 onClick={() => handleAdd(pl.id)}
                 className="flex w-full items-center justify-between rounded-md border border-transparent px-3 py-2 text-left text-xs hover:border-border hover:bg-accent cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <span className="flex items-center gap-2 font-medium text-zinc-100 truncate">
+                <span className="flex items-center gap-2 font-medium text-foreground truncate">
                   <ListPlus className="h-3.5 w-3.5 text-muted-foreground" />
                   {pl.name}
                 </span>

@@ -74,6 +74,8 @@ pub struct LibraryScanner {
     event_bus: EventBus,
     scanning_flag: Arc<AtomicBool>,
     status: Arc<RwLock<ScanStatusSnapshot>>,
+    recently_indexed_paths: Arc<std::sync::Mutex<HashSet<String>>>,
+    scan_commit_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl LibraryScanner {
@@ -90,6 +92,8 @@ impl LibraryScanner {
                 folder_count,
                 last_scan: None,
             })),
+            recently_indexed_paths: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            scan_commit_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -111,13 +115,14 @@ impl LibraryScanner {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
+            let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
             {
                 let mut guard = self.status.write().await;
                 guard.scanning = true;
             }
             let scanner = self.clone();
             tokio::spawn(async move {
-                let _ = scanner.execute_scan_internal().await;
+                let _ = scanner.execute_scan_internal_with_guard(flag_guard).await;
             });
         }
         self.status().await
@@ -131,31 +136,67 @@ impl LibraryScanner {
         {
             return Ok(self.status().await);
         }
+        let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
         {
             let mut guard = self.status.write().await;
             guard.scanning = true;
         }
-        self.execute_scan_internal().await
+        let scanner = self.clone();
+        let handle = tokio::spawn(async move {
+            scanner.execute_scan_internal_with_guard(flag_guard).await
+        });
+        handle
+            .await
+            .map_err(|e| format!("Scan task join error: {e}"))?
     }
 
+    #[cfg(test)]
     async fn execute_scan_internal(&self) -> Result<ScanStatusSnapshot, String> {
+        let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
+        self.execute_scan_internal_with_guard(flag_guard).await
+    }
+
+    async fn execute_scan_internal_with_guard(
+        &self,
+        flag_guard: ScanFlagGuard,
+    ) -> Result<ScanStatusSnapshot, String> {
+        if let Ok(mut recent) = self.recently_indexed_paths.lock() {
+            recent.clear();
+        }
         let db = self.db.clone();
         let root = self.music_library_path.clone();
-        self.execute_scan_with(move || scan_directory_blocking(&db, &root))
-            .await
+        let recently_indexed = self.recently_indexed_paths.clone();
+        let commit_lock = self.scan_commit_lock.clone();
+        self.execute_scan_with_guard(flag_guard, move || {
+            scan_directory_blocking(&db, &root, Some(&recently_indexed), Some(&commit_lock))
+        })
+        .await
     }
 
+    #[cfg(test)]
     async fn execute_scan_with<F>(&self, scan_fn: F) -> Result<ScanStatusSnapshot, String>
     where
         F: FnOnce() -> Result<(usize, usize, usize), String> + Send + 'static,
     {
         let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
+        self.execute_scan_with_guard(flag_guard, scan_fn).await
+    }
+
+    async fn execute_scan_with_guard<F>(
+        &self,
+        flag_guard: ScanFlagGuard,
+        scan_fn: F,
+    ) -> Result<ScanStatusSnapshot, String>
+    where
+        F: FnOnce() -> Result<(usize, usize, usize), String> + Send + 'static,
+    {
         let join_res = tokio::task::spawn_blocking(scan_fn).await;
         let res = match join_res {
             Ok(inner) => inner,
             Err(e) => {
                 let mut guard = self.status.write().await;
                 guard.scanning = false;
+                drop(flag_guard);
                 return Err(format!("Scan task join error: {e}"));
             }
         };
@@ -193,9 +234,17 @@ impl LibraryScanner {
         let db = self.db.clone();
         let root = self.music_library_path.clone();
         let path_owned = abs_path.to_path_buf();
+        let recently_indexed = self.recently_indexed_paths.clone();
+        let commit_lock = self.scan_commit_lock.clone();
 
         let (track, counts) = tokio::task::spawn_blocking(move || {
             let parsed = parse_audio_file(&root, &path_owned, None)?;
+            let _commit_guard = commit_lock
+                .lock()
+                .map_err(|e| format!("Scan commit lock poisoned: {e}"))?;
+            if let Ok(mut recent) = recently_indexed.lock() {
+                recent.insert(parsed.rel_path.clone());
+            }
             let counts = db.upsert_single_track(&parsed)?;
             Ok::<_, String>((parsed, counts))
         })
@@ -229,7 +278,12 @@ struct PendingScanFile {
     artist_art: Option<String>,
 }
 
-fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, usize), String> {
+fn scan_directory_blocking(
+    db: &Database,
+    root: &Path,
+    recently_indexed: Option<&std::sync::Mutex<HashSet<String>>>,
+    commit_lock: Option<&std::sync::Mutex<()>>,
+) -> Result<(usize, usize, usize), String> {
     if !root.exists() {
         return Ok(db.commit_scan_changes(&[], &HashSet::new(), false)?
             .into_with_changed(0));
@@ -338,6 +392,17 @@ fn scan_directory_blocking(db: &Database, root: &Path) -> Result<(usize, usize, 
         .collect();
 
     let changed = parsed.len();
+    let _commit_guard = match commit_lock {
+        Some(lock) => Some(lock.lock().map_err(|e| format!("Scan commit lock poisoned: {e}"))?),
+        None => None,
+    };
+    if let Some(recent_lock) = recently_indexed {
+        if let Ok(mut recent) = recent_lock.lock() {
+            for rel in recent.drain() {
+                seen_rel_paths.insert(rel);
+            }
+        }
+    }
     let (song_count, folder_count) = db.commit_scan_changes(&parsed, &seen_rel_paths, true)?;
     Ok((song_count, folder_count, changed))
 }
@@ -882,7 +947,7 @@ pub fn read_lyrics_for_song(
     music_root: &Path,
     info: &SongFileInfo,
 ) -> Option<(String, StructuredLyricsDto)> {
-    let abs_audio = music_root.join(&info.path);
+    let abs_audio = crate::subsonic::media::safe_resolve_music_path(music_root, &info.path).ok()?;
     let stem = abs_audio.file_stem()?.to_string_lossy().into_owned();
     let parent = abs_audio.parent()?;
 

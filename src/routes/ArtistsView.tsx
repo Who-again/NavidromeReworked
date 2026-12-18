@@ -1,21 +1,32 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { Search, User, Users } from 'lucide-react';
 import { useArtistsQuery } from '@/lib/subsonic/queries';
 import { Artwork } from '@/components/shared/Artwork';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Skeleton } from '@/components/ui/skeleton';
 
+const VISIBLE_ARTISTS_STEP = 60;
+
 export function ArtistsView() {
   const { data: artists = [], isLoading } = useArtistsQuery();
   const [filter, setFilter] = useState('');
+  const [visibleCount, setVisibleCount] = useState(VISIBLE_ARTISTS_STEP);
 
   const trimmedFilter = filter.trim().toLowerCase();
   const filtered = trimmedFilter
     ? artists.filter((a) => a.name.toLowerCase().includes(trimmedFilter))
     : artists;
+
+  useEffect(() => {
+    setVisibleCount(VISIBLE_ARTISTS_STEP);
+  }, [trimmedFilter]);
+
+  const visibleArtists = filtered.slice(0, visibleCount);
+  const remainingCount = Math.max(0, filtered.length - visibleCount);
 
   return (
     <div className="space-y-5">
@@ -57,39 +68,62 @@ export function ArtistsView() {
           </EmptyHeader>
         </Empty>
       ) : (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {filtered.map((artist) => {
-            const albumCount = artist.albumCount ?? 0;
-            return (
-              <Link
-                key={artist.id}
-                to="/artists/$artistId"
-                params={{ artistId: artist.id }}
-                className="flex items-center gap-3 rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-ring/60 hover:bg-card"
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {visibleArtists.map((artist) => {
+              const albumCount = artist.albumCount ?? 0;
+              return (
+                <Link
+                  key={artist.id}
+                  to="/artists/$artistId"
+                  params={{ artistId: artist.id }}
+                  className="flex items-center gap-3 rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-ring/60 hover:bg-card"
+                >
+                  {artist.coverArt ? (
+                    <Artwork
+                      coverArtId={artist.coverArt}
+                      alt={artist.name}
+                      size={120}
+                      className="size-10 shrink-0 rounded-full"
+                    />
+                  ) : (
+                    <Avatar className="size-10 shrink-0 border border-border">
+                      <AvatarFallback className="bg-secondary text-muted-foreground">
+                        <User className="size-4" />
+                      </AvatarFallback>
+                    </Avatar>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-foreground">{artist.name}</p>
+                    <p className="font-mono text-[11px] text-muted-foreground">
+                      {albumCount} {albumCount === 1 ? 'album' : 'albums'}
+                    </p>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+
+          {remainingCount > 0 && (
+            <div className="flex items-center justify-center gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setVisibleCount((c) => c + VISIBLE_ARTISTS_STEP)}
               >
-                {artist.coverArt ? (
-                  <Artwork
-                    coverArtId={artist.coverArt}
-                    alt={artist.name}
-                    size={120}
-                    className="size-10 shrink-0 rounded-full"
-                  />
-                ) : (
-                  <Avatar className="size-10 shrink-0 border border-border">
-                    <AvatarFallback className="bg-secondary text-muted-foreground">
-                      <User className="size-4" />
-                    </AvatarFallback>
-                  </Avatar>
-                )}
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-foreground">{artist.name}</p>
-                  <p className="font-mono text-[11px] text-muted-foreground">
-                    {albumCount} {albumCount === 1 ? 'album' : 'albums'}
-                  </p>
-                </div>
-              </Link>
-            );
-          })}
+                Show More ({Math.min(VISIBLE_ARTISTS_STEP, remainingCount)} more · {remainingCount} remaining)
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setVisibleCount(filtered.length)}
+              >
+                Show All ({filtered.length})
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </div>

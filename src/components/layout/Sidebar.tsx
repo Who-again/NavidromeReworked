@@ -154,19 +154,21 @@ export function Sidebar() {
                   </DropdownMenuContent>
                 </DropdownMenu>
 
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  className="shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden"
-                  title={scanStatus?.scanning ? 'Scanning library...' : 'Scan library'}
-                  aria-label="Scan library"
-                  onClick={() => startScan.mutate()}
-                  disabled={startScan.isPending || scanStatus?.scanning}
-                >
-                  <RefreshCw
-                    className={cn('size-3.5', scanStatus?.scanning && 'animate-spin text-brand')}
-                  />
-                </Button>
+                {(!ctx.isNativeApi || ctx.isAdmin) && (
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden"
+                    title={scanStatus?.scanning ? 'Scanning library...' : 'Scan library'}
+                    aria-label="Scan library"
+                    onClick={() => startScan.mutate()}
+                    disabled={startScan.isPending || scanStatus?.scanning}
+                  >
+                    <RefreshCw
+                      className={cn('size-3.5', scanStatus?.scanning && 'animate-spin text-brand')}
+                    />
+                  </Button>
+                )}
               </div>
             </SidebarMenuItem>
           </SidebarMenu>
