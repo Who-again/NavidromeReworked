@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Version};
@@ -27,15 +27,26 @@ use crate::auth::{
     update_user_handler, AuthService, AuthenticatedUser,
 };
 use crate::config::AppConfig;
+use crate::connect::{connect_router, ConnectHub, ConnectState};
 use crate::db::Database;
+use crate::jam::{jam_router, JamHub, JamState};
+use crate::lyrics_fetch::{lyrics_fetch_router, LyricsFetchState};
+use crate::maintenance::{
+    apply_persisted_runtime_settings, maintenance_router, MaintenanceState,
+};
 use crate::plugins::{
     list_plugins_handler, reload_plugins_handler, toggle_plugin_handler, EventBus, PluginRegistry,
 };
 use crate::scanner::LibraryScanner;
+use crate::scrobbler::{scrobbler_router, spawn_scrobbler_listener, ScrobblerState};
+use crate::smart_playlists::{smart_playlists_router, SmartPlaylistState};
+use crate::stats::{library_tools_router, stats_router, StatsState};
 use crate::subsonic::{rest_router, SubsonicState};
+use crate::tag_editor::{tag_editor_router, TagEditorState};
+use crate::waveform::{waveform_router, WaveformState};
 use crate::ytdlp::{
-    inspect_url, search_youtube, validate_safe_remote_url, EnqueueDownloadInput, InspectMode,
-    JobEvent, YtdlpJobManager, YtdlpSystemStatus,
+    validate_safe_remote_url, EnqueueDownloadInput, InspectMode, JobEvent, YtdlpJobManager,
+    YtdlpSystemStatus,
 };
 
 #[derive(Clone)]
@@ -44,10 +55,15 @@ pub struct AppState {
     pub db: Database,
     pub auth: AuthService,
     pub scanner: LibraryScanner,
+    pub artist_art: Arc<ArtistArtService>,
     pub event_bus: EventBus,
     pub plugins: PluginRegistry,
     pub jobs: YtdlpJobManager,
     pub ytdlp_lookup_sem: Arc<Semaphore>,
+    pub started_at: Instant,
+    pub scan_interval_tx: Arc<watch::Sender<u64>>,
+    pub connect: ConnectHub,
+    pub jam: JamHub,
     pub shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -117,7 +133,7 @@ async fn search_handler(
     let Ok(_permit) = state.ytdlp_lookup_sem.acquire().await else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "Search service shutting down");
     };
-    match search_youtube(state.jobs.ytdlp_bin(), q, limit, state.jobs.archive_path()).await {
+    match state.jobs.search_with_cookies(q, limit).await {
         Ok(items) => Json(json!({ "items": items })).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
@@ -136,7 +152,7 @@ async fn inspect_handler(
     let Ok(_permit) = state.ytdlp_lookup_sem.acquire().await else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "Inspect service shutting down");
     };
-    match inspect_url(state.jobs.ytdlp_bin(), &body.url, body.mode, state.jobs.archive_path()).await {
+    match state.jobs.inspect_with_cookies(&body.url, body.mode).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
@@ -325,7 +341,8 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
     )?;
 
     let event_bus = EventBus::new();
-    let plugins = PluginRegistry::new(db.clone(), &config.data_dir, &event_bus);
+    let plugins =
+        PluginRegistry::new(db.clone(), &config.data_dir, &event_bus).with_secret_key(config.secret_key);
     let scanner = LibraryScanner::new(
         db.clone(),
         config.music_library_path.clone(),
@@ -345,28 +362,62 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         event_bus.clone(),
     )
     .with_artist_art(artist_art.clone())
-    .with_archive_path(config.data_dir.join("ytdlp-archive.txt"));
+    .with_archive_path(config.data_dir.join("ytdlp-archive.txt"))
+    .with_cookies_paths(
+        config.data_dir.join("ytdlp-cookies.enc"),
+        config.ytdlp_cookies_path.clone(),
+        config.secret_key,
+    );
+
+    let persisted_scan_interval = apply_persisted_runtime_settings(&db, &jobs, &artist_art);
+    let initial_scan_interval = if persisted_scan_interval > 0 {
+        persisted_scan_interval
+    } else {
+        config.scan_interval_secs
+    };
+    let (scan_interval_tx, _) = watch::channel(initial_scan_interval);
+    let scan_interval_tx = Arc::new(scan_interval_tx);
 
     let (shutdown_tx, _) = watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
+
+    let started_at = Instant::now();
+    let connect = ConnectHub::new();
+    let jam = JamHub::new();
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        spawn_scrobbler_listener(
+            db.clone(),
+            config.secret_key,
+            event_bus.clone(),
+            shutdown_tx.subscribe(),
+        );
+    }
+
     let state = AppState {
         config: config.clone(),
         db: db.clone(),
         auth: auth.clone(),
         scanner: scanner.clone(),
+        artist_art: artist_art.clone(),
         event_bus: event_bus.clone(),
         plugins: plugins.clone(),
-        jobs,
+        jobs: jobs.clone(),
         ytdlp_lookup_sem: Arc::new(Semaphore::new(4)),
-        shutdown_tx: Arc::new(shutdown_tx),
+        started_at,
+        scan_interval_tx: scan_interval_tx.clone(),
+        connect: connect.clone(),
+        jam: jam.clone(),
+        shutdown_tx: shutdown_tx.clone(),
     };
 
     let subsonic_state = SubsonicState::new(
-        db,
+        db.clone(),
         auth.clone(),
-        scanner,
+        scanner.clone(),
         event_bus,
         config.clone(),
-        artist_art,
+        artist_art.clone(),
     );
 
     let protected_ytdlp = Router::new()
@@ -424,6 +475,93 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         ))
         .with_state(auth.clone());
 
+    let admin_maintenance = maintenance_router(MaintenanceState {
+        config: config.clone(),
+        db: db.clone(),
+        scanner: scanner.clone(),
+        jobs,
+        artist_art,
+        started_at,
+        scan_interval_tx,
+    })
+    .layer(middleware::from_fn(require_admin_middleware))
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
+    let protected_waveform = waveform_router(WaveformState {
+        db: db.clone(),
+        music_root: config.music_library_path.clone(),
+        ffmpeg_bin: config.ffmpeg_path.clone(),
+    })
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
+    let protected_smart_playlists = smart_playlists_router(SmartPlaylistState { db: db.clone() })
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            api_auth_middleware,
+        ));
+
+    let protected_tag_editor = tag_editor_router(TagEditorState {
+        db: db.clone(),
+        music_root: config.music_library_path.clone(),
+        scanner,
+    })
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
+    let protected_lyrics = lyrics_fetch_router(LyricsFetchState {
+        db: db.clone(),
+        music_root: config.music_library_path.clone(),
+    })
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
+    let stats_state = StatsState { db: db.clone() };
+    let protected_stats = stats_router(stats_state.clone()).layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+    let protected_library_tools = library_tools_router(stats_state).layer(
+        middleware::from_fn_with_state(auth.clone(), api_auth_middleware),
+    );
+
+    let protected_connect = connect_router(ConnectState {
+        hub: connect,
+        shutdown_tx: shutdown_tx.clone(),
+    })
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
+    let protected_jam = jam_router(JamState {
+        hub: jam,
+        db: db.clone(),
+        shutdown_tx,
+    })
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
+    let protected_scrobbler = scrobbler_router(ScrobblerState {
+        db,
+        secret_key: config.secret_key,
+    })
+    .layer(middleware::from_fn_with_state(
+        auth.clone(),
+        api_auth_middleware,
+    ));
+
     let public_auth = Router::new()
         .route("/api/auth/status", get(auth_status_handler))
         .route("/api/auth/setup", post(auth_setup_handler))
@@ -445,7 +583,17 @@ pub fn build_app(config: AppConfig) -> Result<(Router, AppState), String> {
         .merge(protected_auth)
         .nest("/api/ytdlp", protected_ytdlp)
         .nest("/api/plugins", protected_plugins)
+        .nest("/api/admin/maintenance", admin_maintenance)
         .nest("/api/admin", admin_routes)
+        .nest("/api/waveform", protected_waveform)
+        .nest("/api/smart-playlists", protected_smart_playlists)
+        .nest("/api/tracks", protected_tag_editor)
+        .nest("/api/lyrics", protected_lyrics)
+        .nest("/api/stats", protected_stats)
+        .nest("/api/library", protected_library_tools)
+        .nest("/api/connect", protected_connect)
+        .nest("/api/jam", protected_jam)
+        .nest("/api/scrobbler", protected_scrobbler)
         .route(
             "/api/{*rest}",
             any(|| async { api_error(StatusCode::NOT_FOUND, "API route not found") }),
@@ -538,6 +686,7 @@ mod tests {
             scan_on_boot: false,
             scan_interval_secs: 0,
             ytdlp_path: "yt-dlp".to_string(),
+            ytdlp_cookies_path: None,
             ffmpeg_path: "ffmpeg".to_string(),
             public_url: None,
             music_folder_name: "Music".to_string(),

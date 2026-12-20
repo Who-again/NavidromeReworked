@@ -1,37 +1,74 @@
+import { useMemo } from 'react';
 import { Link } from '@tanstack/react-router';
-import { ArrowRight, Disc3, DownloadCloud, Shuffle } from 'lucide-react';
+import {
+  ArrowRight,
+  BarChart3,
+  Clock,
+  Disc3,
+  DownloadCloud,
+  ListMusic,
+  Music2,
+  Shuffle,
+  Sliders,
+  Tags,
+  Users,
+} from 'lucide-react';
 import { toast } from 'sonner';
-import { useAlbumsQuery, useStartScanMutation } from '@/lib/subsonic/queries';
+import { useListeningStatsQuery } from '@/lib/api/features';
+import {
+  useAlbumsQuery,
+  useArtistsQuery,
+  useGenresQuery,
+  usePlaylistsQuery,
+  useScanStatusQuery,
+  useStartScanMutation,
+} from '@/lib/subsonic/queries';
 import { useModuleContext } from '@/lib/modules/useModuleContext';
+import { formatDuration } from '@/lib/utils';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
+import { useSettingsStore, type HomeShelfId } from '@/stores/settingsStore';
 import { AlbumCard } from '@/components/shared/AlbumCard';
+import { Artwork } from '@/components/shared/Artwork';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/components/ui/empty';
 import { GradientBackground } from '@/components/ui/gradient-background';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { AlbumListType, SubsonicAlbum } from '@/lib/subsonic/types';
 
 function AlbumShelf({
   title,
+  subtitle,
   albums,
   loading,
   viewAllSort,
 }: {
   title: string;
+  subtitle?: string;
   albums: SubsonicAlbum[];
   loading: boolean;
   viewAllSort?: AlbumListType;
 }) {
   return (
     <section className="space-y-3">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
+          {subtitle && <p className="text-[11px] text-muted-foreground">{subtitle}</p>}
+        </div>
         {viewAllSort && (
           <Link
             to="/albums"
             search={{ sort: viewAllSort }}
-            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+            className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
           >
             View all <ArrowRight className="h-3 w-3" />
           </Link>
@@ -71,18 +108,258 @@ function AlbumShelf({
   );
 }
 
+function RecentShelf() {
+  const recent = useAlbumsQuery({ type: 'recent', size: 12 });
+  return (
+    <AlbumShelf
+      title="Recently Played"
+      albums={recent.data ?? []}
+      loading={recent.isLoading}
+      viewAllSort="recent"
+    />
+  );
+}
+
+function NewestShelf() {
+  const newest = useAlbumsQuery({ type: 'newest', size: 12 });
+  return (
+    <AlbumShelf
+      title="Recently Added"
+      albums={newest.data ?? []}
+      loading={newest.isLoading}
+      viewAllSort="newest"
+    />
+  );
+}
+
+function RandomShelf() {
+  const random = useAlbumsQuery({ type: 'random', size: 12 });
+  return (
+    <AlbumShelf
+      title="Random Picks"
+      albums={random.data ?? []}
+      loading={random.isLoading}
+      viewAllSort="random"
+    />
+  );
+}
+
+function ForgottenShelf() {
+  const candidates = useAlbumsQuery({ type: 'random', size: 24 });
+  const forgotten = useMemo(() => {
+    const items = candidates.data ?? [];
+    return items.slice().sort((a, b) => {
+      const playsA = a.playCount ?? 0;
+      const playsB = b.playCount ?? 0;
+      if (playsA !== playsB) return playsA - playsB;
+      const createdA = a.created ? Date.parse(a.created) : Number.MAX_SAFE_INTEGER;
+      const createdB = b.created ? Date.parse(b.created) : Number.MAX_SAFE_INTEGER;
+      if (Number.isFinite(createdA) && Number.isFinite(createdB) && createdA !== createdB) {
+        return createdA - createdB;
+      }
+      return (a.year ?? 9999) - (b.year ?? 9999);
+    });
+  }, [candidates.data]);
+
+  return (
+    <AlbumShelf
+      title="Forgotten Gems"
+      subtitle="Unplayed or rarely revisited albums from your catalog"
+      albums={forgotten}
+      loading={candidates.isLoading}
+      viewAllSort="random"
+    />
+  );
+}
+
+function PinnedPlaylistsShelf() {
+  const playlistsQuery = usePlaylistsQuery();
+  const playlists = playlistsQuery.data ?? [];
+
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold tracking-tight text-foreground">Pinned Playlists</h3>
+          <p className="text-[11px] text-muted-foreground">Jump straight into your saved mixes</p>
+        </div>
+        <Link
+          to="/playlists"
+          className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+        >
+          View all <ArrowRight className="h-3 w-3" />
+        </Link>
+      </div>
+
+      {playlistsQuery.isLoading ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <Skeleton key={i} className="h-16 w-full rounded-lg" />
+          ))}
+        </div>
+      ) : playlists.length === 0 ? (
+        <Empty className="border border-dashed border-border py-6">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ListMusic />
+            </EmptyMedia>
+            <EmptyTitle className="text-xs">No playlists created yet</EmptyTitle>
+            <EmptyDescription className="text-[11px]">
+              Create a playlist from the sidebar to pin quick access here.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {playlists.slice(0, 6).map((pl) => (
+            <Link
+              key={pl.id}
+              to="/playlists/$playlistId"
+              params={{ playlistId: pl.id }}
+              className="group flex items-center gap-3 rounded-lg border border-border bg-card/50 p-3 transition-colors hover:border-ring/60 hover:bg-card"
+            >
+              {pl.coverArt ? (
+                <Artwork
+                  coverArtId={pl.coverArt}
+                  alt={pl.name}
+                  size={120}
+                  className="size-11 shrink-0 rounded-md"
+                />
+              ) : (
+                <div className="flex size-11 shrink-0 items-center justify-center rounded-md border border-border bg-secondary text-muted-foreground group-hover:text-brand">
+                  <ListMusic className="size-4" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-foreground">{pl.name}</p>
+                <p className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {pl.songCount} {pl.songCount === 1 ? 'track' : 'tracks'}
+                  {pl.duration > 0 ? ` · ${formatDuration(pl.duration)}` : ''}
+                </p>
+              </div>
+              <ArrowRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+            </Link>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function QuickStatsShelf() {
+  const { ctx: moduleCtx } = useModuleContext();
+  const scanStatus = useScanStatusQuery();
+  const artists = useArtistsQuery();
+  const genres = useGenresQuery();
+  const playlists = usePlaylistsQuery();
+  const listeningStats = useListeningStatsQuery('30d', moduleCtx.isNativeApi);
+
+  const trackCount = scanStatus.data?.count ?? listeningStats.data?.uniqueSongs;
+  const artistCount = artists.data?.length;
+  const genreCount = genres.data?.length;
+  const playlistCount = playlists.data?.length;
+
+  const tiles = [
+    {
+      label: 'Tracks',
+      value: trackCount !== undefined ? trackCount.toLocaleString() : '—',
+      icon: Music2,
+    },
+    {
+      label: 'Artists',
+      value: artistCount !== undefined ? artistCount.toLocaleString() : '—',
+      icon: Users,
+    },
+    {
+      label: 'Genres',
+      value: genreCount !== undefined ? genreCount.toLocaleString() : '—',
+      icon: Tags,
+    },
+    {
+      label: 'Playlists',
+      value: playlistCount !== undefined ? playlistCount.toLocaleString() : '—',
+      icon: ListMusic,
+    },
+  ];
+
+  const recentPlays = listeningStats.data?.totalPlays;
+
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-semibold tracking-tight text-foreground">Quick Stats</h3>
+          {typeof recentPlays === 'number' && recentPlays > 0 && (
+            <Badge variant="outline" className="gap-1 font-mono text-[10px] tabular-nums">
+              <Clock className="size-3 text-brand" />
+              {recentPlays.toLocaleString()} plays (30d)
+            </Badge>
+          )}
+        </div>
+        <Link
+          to={'/stats' as '/'}
+          className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <BarChart3 className="h-3 w-3 text-brand" /> View listening stats{' '}
+          <ArrowRight className="h-3 w-3" />
+        </Link>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {tiles.map((tile) => {
+          const Icon = tile.icon;
+          return (
+            <div
+              key={tile.label}
+              className="flex items-center justify-between rounded-lg border border-border bg-card/50 px-3.5 py-3"
+            >
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-muted-foreground">{tile.label}</p>
+                <p className="font-mono text-lg font-semibold tabular-nums text-foreground">
+                  {tile.value}
+                </p>
+              </div>
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-background/60 text-muted-foreground">
+                <Icon className="size-4" />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function renderShelf(id: HomeShelfId) {
+  switch (id) {
+    case 'recent':
+      return <RecentShelf key="recent" />;
+    case 'newest':
+      return <NewestShelf key="newest" />;
+    case 'forgotten':
+      return <ForgottenShelf key="forgotten" />;
+    case 'pinnedPlaylists':
+      return <PinnedPlaylistsShelf key="pinnedPlaylists" />;
+    case 'quickStats':
+      return <QuickStatsShelf key="quickStats" />;
+    case 'random':
+      return <RandomShelf key="random" />;
+  }
+}
+
 export function HomeView() {
   const client = useAuthStore((s) => s.getClient());
   const playTracks = usePlayerStore((s) => s.playTracks);
   const startScan = useStartScanMutation();
   const { ctx: moduleCtx } = useModuleContext();
+  const homeShelves = useSettingsStore((s) => s.homeShelves);
   const canScan = !moduleCtx.isNativeApi || moduleCtx.isAdmin;
   const canImport = moduleCtx.isNativeApi && moduleCtx.enabledPlugins.has('builtin.ytdlp');
 
-  const newest = useAlbumsQuery({ type: 'newest', size: 12 });
-  const recent = useAlbumsQuery({ type: 'recent', size: 12 });
-  const frequent = useAlbumsQuery({ type: 'frequent', size: 12 });
-  const random = useAlbumsQuery({ type: 'random', size: 12 });
+  const enabledShelves = useMemo(
+    () => homeShelves.filter((shelf) => shelf.enabled),
+    [homeShelves],
+  );
 
   const handleShuffleAll = async () => {
     if (!client) return;
@@ -137,10 +414,28 @@ export function HomeView() {
         </div>
       </GradientBackground>
 
-      <AlbumShelf title="Recently Added" albums={newest.data ?? []} loading={newest.isLoading} viewAllSort="newest" />
-      <AlbumShelf title="Recently Played" albums={recent.data ?? []} loading={recent.isLoading} viewAllSort="recent" />
-      <AlbumShelf title="Most Played" albums={frequent.data ?? []} loading={frequent.isLoading} viewAllSort="frequent" />
-      <AlbumShelf title="Random Picks" albums={random.data ?? []} loading={random.isLoading} viewAllSort="random" />
+      {enabledShelves.length === 0 ? (
+        <Empty className="border border-dashed border-border py-10">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Sliders />
+            </EmptyMedia>
+            <EmptyTitle className="text-sm">All Home shelves are hidden</EmptyTitle>
+            <EmptyDescription className="text-xs">
+              Enable or reorder shelves anytime from Appearance &amp; Workspace settings.
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button size="sm" variant="outline" asChild>
+              <Link to="/settings" search={{ section: 'appearance' }}>
+                Customize Home Shelves
+              </Link>
+            </Button>
+          </EmptyContent>
+        </Empty>
+      ) : (
+        enabledShelves.map((shelf) => renderShelf(shelf.id))
+      )}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useRouterState } from '@tanstack/react-router';
 import {
   ChevronsUpDown,
@@ -11,8 +11,10 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { getVisibleNavItems } from '@/lib/modules/registry';
+import type { NavItemDefinition } from '@/lib/modules/types';
 import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useAuthStore } from '@/stores/authStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 import {
   useCreatePlaylistMutation,
   useMusicFoldersQuery,
@@ -63,6 +65,32 @@ import {
   SidebarSeparator,
 } from '@/components/ui/sidebar';
 
+function applySidebarPreferences(
+  items: NavItemDefinition[],
+  order: readonly string[],
+  hidden: readonly string[],
+): NavItemDefinition[] {
+  const hiddenSet = new Set(hidden);
+  const rank = new Map<string, number>();
+  order.forEach((id, idx) => {
+    if (id && !rank.has(id)) {
+      rank.set(id, idx);
+    }
+  });
+
+  return items
+    .filter((item) => item.id === 'settings' || !hiddenSet.has(item.id))
+    .slice()
+    .sort((a, b) => {
+      const ra = rank.get(a.id);
+      const rb = rank.get(b.id);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return a.order - b.order;
+    });
+}
+
 export function Sidebar() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const sessions = useAuthStore((s) => s.sessions);
@@ -70,9 +98,17 @@ export function Sidebar() {
   const setMusicFolderId = useAuthStore((s) => s.setMusicFolderId);
   const switchSession = useAuthStore((s) => s.switchSession);
   const logout = useAuthStore((s) => s.logout);
+  const sidebarNavOrder = useSettingsStore((s) => s.sidebarNavOrder);
+  const hiddenSidebarItems = useSettingsStore((s) => s.hiddenSidebarItems);
   const { ctx, currentUser } = useModuleContext();
-  const libraryNavItems = getVisibleNavItems(ctx, 'library');
-  const toolNavItems = getVisibleNavItems(ctx, 'tools');
+  const libraryNavItems = useMemo(
+    () => applySidebarPreferences(getVisibleNavItems(ctx, 'library'), sidebarNavOrder, hiddenSidebarItems),
+    [ctx, sidebarNavOrder, hiddenSidebarItems],
+  );
+  const toolNavItems = useMemo(
+    () => applySidebarPreferences(getVisibleNavItems(ctx, 'tools'), sidebarNavOrder, hiddenSidebarItems),
+    [ctx, sidebarNavOrder, hiddenSidebarItems],
+  );
 
   const { data: folders = [] } = useMusicFoldersQuery();
   const { data: playlists = [] } = usePlaylistsQuery();

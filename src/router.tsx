@@ -16,6 +16,13 @@ const RadioView = lazyRouteComponent(() => import('@/routes/RadioView'), 'RadioV
 const SharesView = lazyRouteComponent(() => import('@/routes/SharesView'), 'SharesView');
 const ImporterView = lazyRouteComponent(() => import('@/routes/ImporterView'), 'ImporterView');
 const SettingsView = lazyRouteComponent(() => import('@/routes/SettingsView'), 'SettingsView');
+const StatsView = lazyRouteComponent(() => import('@/routes/StatsView'), 'StatsView');
+const DuplicatesView = lazyRouteComponent(() => import('@/routes/DuplicatesView'), 'DuplicatesView');
+const JamView = lazyRouteComponent(() => import('@/routes/JamView'), 'JamView');
+const SmartPlaylistDetailView = lazyRouteComponent(
+  () => import('@/routes/SmartPlaylistDetailView'),
+  'SmartPlaylistDetailView',
+);
 
 const rootRoute = createRootRoute({
   component: AppShell,
@@ -75,6 +82,26 @@ const settingsRoute = createRoute({
   }),
   component: SettingsView,
 });
+const statsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/stats',
+  component: StatsView,
+});
+const duplicatesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/duplicates',
+  component: DuplicatesView,
+});
+const jamRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/jam',
+  component: JamView,
+});
+const smartPlaylistDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/smart-playlists/$smartPlaylistId',
+  component: SmartPlaylistDetailView,
+});
 
 const routeTree = rootRoute.addChildren([
   indexRoute,
@@ -85,10 +112,14 @@ const routeTree = rootRoute.addChildren([
   songsRoute,
   playlistsRoute,
   playlistDetailRoute,
+  smartPlaylistDetailRoute,
   favoritesRoute,
   genresRoute,
   radioRoute,
   sharesRoute,
+  statsRoute,
+  duplicatesRoute,
+  jamRoute,
   importerRoute,
   settingsRoute,
 ]);

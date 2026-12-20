@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use reqwest::redirect::Policy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
@@ -364,11 +365,19 @@ fn mtime_ms_from_meta(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistCacheStats {
+    pub portraits: u64,
+    pub misses: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct ArtistArtService {
     artists_dir: PathBuf,
     ytdlp_bin: String,
-    external_lookup_enabled: bool,
+    external_lookup_enabled: Arc<AtomicBool>,
     deezer_base_url: String,
     allow_private_urls_for_test: bool,
     http: reqwest::Client,
@@ -389,7 +398,7 @@ impl ArtistArtService {
         Self {
             artists_dir: data_dir.join("artists"),
             ytdlp_bin,
-            external_lookup_enabled,
+            external_lookup_enabled: Arc::new(AtomicBool::new(external_lookup_enabled)),
             deezer_base_url: "https://api.deezer.com".to_string(),
             allow_private_urls_for_test: false,
             http,
@@ -402,6 +411,101 @@ impl ArtistArtService {
         self.deezer_base_url = deezer_base_url.trim_end_matches('/').to_string();
         self.allow_private_urls_for_test = allow_private_urls;
         self
+    }
+
+    pub fn is_external_lookup_enabled(&self) -> bool {
+        self.external_lookup_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_external_lookup_enabled(&self, enabled: bool) {
+        self.external_lookup_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn cache_stats(&self) -> ArtistCacheStats {
+        let mut stats = ArtistCacheStats {
+            portraits: 0,
+            misses: 0,
+            total_bytes: 0,
+        };
+        let Ok(read_dir) = std::fs::read_dir(&self.artists_dir) else {
+            return stats;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".tmp-") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if name_str.ends_with(".img") {
+                stats.portraits += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            } else if name_str.ends_with(".miss") {
+                stats.misses += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            }
+        }
+        stats
+    }
+
+    pub fn clear_negative_cache(&self) -> Result<u64, String> {
+        if !self.artists_dir.exists() {
+            return Ok(0);
+        }
+        let read_dir = std::fs::read_dir(&self.artists_dir)
+            .map_err(|e| format!("Failed to read artist cache directory: {e}"))?;
+        let mut removed = 0u64;
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().ends_with(".miss") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to remove artist miss marker: {e}")),
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn purge_all_cache(&self) -> Result<u64, String> {
+        if !self.artists_dir.exists() {
+            return Ok(0);
+        }
+        let read_dir = std::fs::read_dir(&self.artists_dir)
+            .map_err(|e| format!("Failed to read artist cache directory: {e}"))?;
+        let mut removed = 0u64;
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.ends_with(".img") && !name_str.ends_with(".miss") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to remove artist cache file: {e}")),
+            }
+        }
+        Ok(removed)
     }
 
     fn image_path(&self, artist_id: &str) -> Option<PathBuf> {
@@ -687,7 +791,7 @@ impl ArtistArtService {
         if let Some(existing) = self.read_saved_artist_image(artist_id).await {
             return Some(existing);
         }
-        if !self.external_lookup_enabled
+        if !self.is_external_lookup_enabled()
             || !is_eligible_for_artist_avatar(artist_name)
             || self.is_negatively_cached(artist_id)
         {
@@ -725,7 +829,7 @@ impl ArtistArtService {
         meta: &CapturedChannelMeta,
         db: &Database,
     ) {
-        if !validate_safe_artist_id(artist_id) || !self.external_lookup_enabled {
+        if !validate_safe_artist_id(artist_id) || !self.is_external_lookup_enabled() {
             return;
         }
         if self.read_saved_artist_image(artist_id).await.is_some() {

@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from '@tanstack/react-router';
-import { Check, Pencil, Play, Shuffle, Trash2 } from 'lucide-react';
+import { Check, Loader2, Pencil, Pin, Play, Shuffle, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { formatDuration } from '@/lib/utils';
+import { cn, formatDuration } from '@/lib/utils';
+import {
+  getPinnedCollections,
+  isOfflineCacheSupported,
+  pinCollectionOffline,
+  unpinCollectionOffline,
+} from '@/lib/audio/offlineCache';
 import {
   useDeletePlaylistMutation,
   usePlaylistQuery,
@@ -12,6 +18,7 @@ import {
 import { useCurrentUserQuery } from '@/lib/api/queries';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 import { Artwork } from '@/components/shared/Artwork';
 import { VirtualizedSongTable } from '@/components/shared/VirtualizedSongTable';
 import {
@@ -41,17 +48,25 @@ export function PlaylistDetailView() {
   const reorderPlaylist = useReorderPlaylistMutation();
   const deletePlaylist = useDeletePlaylistMutation();
   const playTracks = usePlayerStore((s) => s.playTracks);
+  const offlineCacheBudgetMb = useSettingsStore((s) => s.offlineCacheBudgetMb);
 
   const [editing, setEditing] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [name, setName] = useState('');
   const [comment, setComment] = useState('');
   const [isPublic, setIsPublic] = useState(false);
+  const collectionId = `playlist:${playlistId}`;
+  const offlineSupported = isOfflineCacheSupported();
+  const [isPinned, setIsPinned] = useState(() =>
+    getPinnedCollections().some((c) => c.id === collectionId),
+  );
+  const [pinPending, setPinPending] = useState(false);
 
   useEffect(() => {
     setEditing(false);
     setDeleteDialogOpen(false);
-  }, [playlistId]);
+    setIsPinned(getPinnedCollections().some((c) => c.id === collectionId));
+  }, [playlistId, collectionId]);
 
   useEffect(() => {
     if (playlist && !editing) {
@@ -125,6 +140,53 @@ export function PlaylistDetailView() {
     }
   };
 
+  const handleTogglePinOffline = async () => {
+    if (pinPending || !offlineSupported) return;
+    setPinPending(true);
+    try {
+      if (isPinned) {
+        await unpinCollectionOffline(collectionId);
+        setIsPinned(false);
+        toast.success('Removed playlist from offline cache');
+        return;
+      }
+      const client = useAuthStore.getState().getClient();
+      if (!client || songs.length === 0) return;
+      const result = await pinCollectionOffline(
+        collectionId,
+        playlist.name,
+        songs,
+        client,
+        offlineCacheBudgetMb,
+      );
+      if (result.cachedCount > 0) {
+        setIsPinned(true);
+        if (result.overBudget) {
+          toast.warning(
+            `Pinned ${result.cachedCount} of ${songs.length} tracks (offline budget reached)`,
+          );
+        } else if (result.skippedCount > 0) {
+          toast.warning(
+            `Pinned ${result.cachedCount} of ${songs.length} tracks (${result.skippedCount} skipped)`,
+          );
+        } else {
+          toast.success(`Pinned ${result.cachedCount} tracks for offline playback`);
+        }
+      } else {
+        setIsPinned(false);
+        toast.error(
+          result.overBudget
+            ? 'Offline cache budget reached — increase budget in Server settings'
+            : 'Could not cache tracks for offline playback',
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update offline cache');
+    } finally {
+      setPinPending(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-5 rounded-xl border border-border bg-card/60 p-6 sm:flex-row sm:items-end">
@@ -181,6 +243,30 @@ export function PlaylistDetailView() {
               onClick={() => playTracks(songs.slice().sort(() => Math.random() - 0.5), 0)}
             >
               <Shuffle className="h-3.5 w-3.5" /> Shuffle
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void handleTogglePinOffline()}
+              disabled={!offlineSupported || pinPending || (!isPinned && songs.length === 0)}
+              title={
+                offlineSupported
+                  ? isPinned
+                    ? 'Remove playlist from offline cache'
+                    : 'Cache playlist tracks for offline playback'
+                  : 'Offline caching requires HTTPS or localhost'
+              }
+              className={cn(
+                isPinned && 'border-brand/40 text-brand',
+                !offlineSupported && 'opacity-55',
+              )}
+            >
+              {pinPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Pin className={cn('h-3.5 w-3.5', isPinned && 'fill-current')} />
+              )}
+              {isPinned ? 'Pinned Offline' : 'Pin Offline'}
             </Button>
             {canEdit && (
               <>

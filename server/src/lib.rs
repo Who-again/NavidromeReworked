@@ -1,12 +1,22 @@
 pub mod app;
 pub mod artist_art;
 pub mod auth;
+pub mod concurrency;
 pub mod config;
+pub mod connect;
 pub mod db;
+pub mod jam;
+pub mod lyrics_fetch;
+pub mod maintenance;
 pub mod metadata;
 pub mod plugins;
 pub mod scanner;
+pub mod scrobbler;
+pub mod smart_playlists;
+pub mod stats;
 pub mod subsonic;
+pub mod tag_editor;
+pub mod waveform;
 pub mod ytdlp;
 
 pub use app::{build_app, AppState};

@@ -122,10 +122,55 @@ impl LibraryScanner {
             }
             let scanner = self.clone();
             tokio::spawn(async move {
-                let _ = scanner.execute_scan_internal_with_guard(flag_guard).await;
+                let _ = scanner.execute_scan_internal_with_guard(flag_guard, false).await;
             });
         }
         self.status().await
+    }
+
+    pub async fn start_background_force_scan(&self) -> Result<bool, String> {
+        if self
+            .scanning_flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
+            {
+                let mut guard = self.status.write().await;
+                guard.scanning = true;
+            }
+            let scanner = self.clone();
+            tokio::spawn(async move {
+                let _ = scanner.execute_scan_internal_with_guard(flag_guard, true).await;
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub async fn run_scan_with_options(&self, force: bool) -> Result<usize, String> {
+        if self
+            .scanning_flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(self.status().await.count);
+        }
+        let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
+        {
+            let mut guard = self.status.write().await;
+            guard.scanning = true;
+        }
+        let scanner = self.clone();
+        let snapshot = tokio::spawn(async move {
+            scanner
+                .execute_scan_internal_with_guard(flag_guard, force)
+                .await
+        })
+        .await
+        .map_err(|e| format!("Scan task join error: {e}"))??;
+        Ok(snapshot.count)
     }
 
     pub async fn run_full_scan(&self) -> Result<ScanStatusSnapshot, String> {
@@ -143,7 +188,7 @@ impl LibraryScanner {
         }
         let scanner = self.clone();
         let handle = tokio::spawn(async move {
-            scanner.execute_scan_internal_with_guard(flag_guard).await
+            scanner.execute_scan_internal_with_guard(flag_guard, false).await
         });
         handle
             .await
@@ -153,12 +198,13 @@ impl LibraryScanner {
     #[cfg(test)]
     async fn execute_scan_internal(&self) -> Result<ScanStatusSnapshot, String> {
         let flag_guard = ScanFlagGuard(self.scanning_flag.clone());
-        self.execute_scan_internal_with_guard(flag_guard).await
+        self.execute_scan_internal_with_guard(flag_guard, false).await
     }
 
     async fn execute_scan_internal_with_guard(
         &self,
         flag_guard: ScanFlagGuard,
+        force: bool,
     ) -> Result<ScanStatusSnapshot, String> {
         if let Ok(mut recent) = self.recently_indexed_paths.lock() {
             recent.clear();
@@ -168,7 +214,7 @@ impl LibraryScanner {
         let recently_indexed = self.recently_indexed_paths.clone();
         let commit_lock = self.scan_commit_lock.clone();
         self.execute_scan_with_guard(flag_guard, move || {
-            scan_directory_blocking(&db, &root, Some(&recently_indexed), Some(&commit_lock))
+            scan_directory_blocking(&db, &root, Some(&recently_indexed), Some(&commit_lock), force)
         })
         .await
     }
@@ -283,6 +329,7 @@ fn scan_directory_blocking(
     root: &Path,
     recently_indexed: Option<&std::sync::Mutex<HashSet<String>>>,
     commit_lock: Option<&std::sync::Mutex<()>>,
+    force: bool,
 ) -> Result<(usize, usize, usize), String> {
     if !root.exists() {
         return Ok(db.commit_scan_changes(&[], &HashSet::new(), false)?
@@ -362,7 +409,7 @@ fn scan_directory_blocking(
                     && prev.artist_art_path == artist_art
             })
             .unwrap_or(false);
-        if unchanged {
+        if !force && unchanged {
             continue;
         }
 

@@ -68,6 +68,67 @@ pub enum UpdateShareOutcome {
     Forbidden,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartPlaylistRecord {
+    pub id: String,
+    pub owner_id: String,
+    pub name: String,
+    pub comment: Option<String>,
+    pub match_mode: String,
+    pub rules_json: String,
+    pub sort_by: String,
+    pub sort_dir: String,
+    pub limit_count: Option<u32>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryRow {
+    pub id: String,
+    pub song: SubsonicSongDto,
+    pub played_at: String,
+    pub duration_secs: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserScrobblerRow {
+    pub user_id: String,
+    pub listenbrainz_enabled: bool,
+    pub listenbrainz_token_enc: Option<String>,
+    pub lastfm_enabled: bool,
+    pub lastfm_api_key_enc: Option<String>,
+    pub lastfm_api_secret_enc: Option<String>,
+    pub lastfm_session_key_enc: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbMaintenanceStats {
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub songs: u64,
+    pub albums: u64,
+    pub artists: u64,
+    pub users: u64,
+    pub playlists: u64,
+    pub shares: u64,
+    pub smart_playlists: u64,
+    pub play_history: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateSongGroup {
+    pub key: String,
+    pub artist: String,
+    pub title: String,
+    pub songs: Vec<SubsonicSongDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SongScanState {
     pub size: u64,
@@ -677,6 +738,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS invite_codes (
                 id TEXT PRIMARY KEY,
                 code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                code_enc TEXT,
                 label TEXT,
                 created_by TEXT NOT NULL,
                 max_uses INTEGER,
@@ -684,6 +746,58 @@ impl Database {
                 expires_at TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS song_waveforms (
+                song_id TEXT PRIMARY KEY,
+                mtime_ms INTEGER NOT NULL,
+                peaks BLOB NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS smart_playlists (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                comment TEXT,
+                match_mode TEXT NOT NULL DEFAULT 'all',
+                rules_json TEXT NOT NULL DEFAULT '[]',
+                sort_by TEXT NOT NULL DEFAULT 'title',
+                sort_dir TEXT NOT NULL DEFAULT 'asc',
+                limit_count INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS song_lyrics_offsets (
+                user_id TEXT NOT NULL,
+                song_id TEXT NOT NULL,
+                offset_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, song_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS play_history (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                song_id TEXT NOT NULL,
+                played_at TEXT NOT NULL,
+                duration_secs INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS user_scrobblers (
+                user_id TEXT PRIMARY KEY,
+                listenbrainz_enabled INTEGER NOT NULL DEFAULT 0,
+                listenbrainz_token_enc TEXT,
+                lastfm_enabled INTEGER NOT NULL DEFAULT 0,
+                lastfm_api_key_enc TEXT,
+                lastfm_api_secret_enc TEXT,
+                lastfm_session_key_enc TEXT,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS songs_fts USING fts5(
@@ -716,6 +830,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_albums_last_played ON albums(last_played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_user_stars_user ON user_stars(user_id, item_type);
             CREATE INDEX IF NOT EXISTS idx_invite_codes_code ON invite_codes(code);
+            CREATE INDEX IF NOT EXISTS idx_play_history_user_time ON play_history(user_id, played_at DESC);
             "#,
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -736,6 +851,8 @@ impl Database {
             .map_err(|e| format!("Failed to migrate songs.artist_art_path: {e}"))?;
         Self::ensure_column_exists(&tx, "songs", "is_compilation", "INTEGER NOT NULL DEFAULT 0")
             .map_err(|e| format!("Failed to migrate songs.is_compilation: {e}"))?;
+        Self::ensure_column_exists(&tx, "invite_codes", "code_enc", "TEXT")
+            .map_err(|e| format!("Failed to migrate invite_codes.code_enc: {e}"))?;
         tx.execute(
             "UPDATE artists
              SET cover_art_id = id
@@ -1149,6 +1266,14 @@ impl Database {
         self.set_setting(key, if value { "true" } else { "false" })
     }
 
+    pub fn get_server_setting(&self, key: &str) -> Result<Option<String>, String> {
+        self.get_setting(key)
+    }
+
+    pub fn set_server_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.set_setting(key, value)
+    }
+
     pub fn has_active_invite_codes(&self) -> Result<bool, String> {
         let now = now_iso();
         let conn = self.read_conn()?;
@@ -1166,11 +1291,43 @@ impl Database {
         Ok(exists != 0)
     }
 
-    pub fn list_invite_codes(&self) -> Result<Vec<InviteCodeRecord>, String> {
+    pub fn migrate_plaintext_invite_codes(&self, secret_key: &[u8; 32]) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let pending: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, code FROM invite_codes WHERE code_enc IS NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut migrated = 0usize;
+        for (id, raw_code) in pending {
+            let normalized = raw_code.trim().to_ascii_uppercase();
+            if normalized.is_empty() {
+                continue;
+            }
+            let code_hash = crate::auth::hash_invite_code(secret_key, &normalized);
+            let code_enc = crate::auth::encrypt_secret(secret_key, &normalized)?;
+            tx.execute(
+                "UPDATE invite_codes SET code = ?1, code_enc = ?2 WHERE id = ?3",
+                params![code_hash, code_enc, id],
+            )
+            .map_err(|e| e.to_string())?;
+            migrated += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(migrated)
+    }
+
+    pub fn list_invite_codes(&self, secret_key: &[u8; 32]) -> Result<Vec<InviteCodeRecord>, String> {
         let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT i.id, i.code, i.label, i.created_by, u.username, i.max_uses, i.use_count, i.expires_at, i.created_at
+                "SELECT i.id, i.code, i.code_enc, i.label, i.created_by, u.username, i.max_uses, i.use_count, i.expires_at, i.created_at
                  FROM invite_codes i
                  LEFT JOIN users u ON u.id = i.created_by
                  ORDER BY i.created_at DESC",
@@ -1178,16 +1335,23 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
+                let stored_code: String = r.get(1)?;
+                let code_enc: Option<String> = r.get(2)?;
+                let display_code = match code_enc.as_deref().filter(|s| !s.is_empty()) {
+                    Some(enc) => crate::auth::decrypt_secret(secret_key, enc)
+                        .unwrap_or_else(|_| "[encrypted]".to_string()),
+                    None => stored_code,
+                };
                 Ok(InviteCodeRecord {
                     id: r.get(0)?,
-                    code: r.get(1)?,
-                    label: r.get(2)?,
-                    created_by: r.get(3)?,
-                    created_by_username: r.get(4)?,
-                    max_uses: r.get(5)?,
-                    use_count: r.get(6)?,
-                    expires_at: r.get(7)?,
-                    created_at: r.get(8)?,
+                    code: display_code,
+                    label: r.get(3)?,
+                    created_by: r.get(4)?,
+                    created_by_username: r.get(5)?,
+                    max_uses: r.get(6)?,
+                    use_count: r.get(7)?,
+                    expires_at: r.get(8)?,
+                    created_at: r.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1196,6 +1360,7 @@ impl Database {
 
     pub fn create_invite_code(
         &self,
+        secret_key: &[u8; 32],
         created_by: &str,
         label: Option<&str>,
         max_uses: Option<i64>,
@@ -1230,6 +1395,9 @@ impl Database {
             }
         };
 
+        let code_hash = crate::auth::hash_invite_code(secret_key, &code);
+        let code_enc = crate::auth::encrypt_secret(secret_key, &code)?;
+
         let clean_label = label.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let id = format!("inv-{}", uuid::Uuid::new_v4());
         let now = now_iso();
@@ -1245,9 +1413,9 @@ impl Database {
             .map_err(|e| e.to_string())?;
 
         conn.execute(
-            "INSERT INTO invite_codes (id, code, label, created_by, max_uses, use_count, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
-            params![id, code, clean_label, created_by, max_uses, expires_at, now],
+            "INSERT INTO invite_codes (id, code, code_enc, label, created_by, max_uses, use_count, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+            params![id, code_hash, code_enc, clean_label, created_by, max_uses, expires_at, now],
         )
         .map_err(|e| {
             if e.to_string().contains("UNIQUE") {
@@ -1280,6 +1448,7 @@ impl Database {
 
     pub fn register_user_with_optional_invite(
         &self,
+        secret_key: &[u8; 32],
         username: &str,
         password_enc: &str,
         email: Option<&str>,
@@ -1327,10 +1496,13 @@ impl Database {
             .unwrap_or(false);
 
         if let Some(code) = clean_invite {
+            let code_hash = crate::auth::hash_invite_code(secret_key, code);
             let invite_row: Option<(String, Option<i64>, i64, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, max_uses, use_count, expires_at FROM invite_codes WHERE code = ?1 COLLATE NOCASE",
-                    params![code],
+                    "SELECT id, max_uses, use_count, expires_at
+                     FROM invite_codes
+                     WHERE code = ?1 OR (code_enc IS NULL AND code = ?2 COLLATE NOCASE)",
+                    params![code_hash, code],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
@@ -1806,9 +1978,7 @@ impl Database {
 
     // ==================== Queries ====================
 
-    fn song_select_sql(where_clause: &str, order_limit: &str) -> String {
-        format!(
-            "SELECT
+    const SONG_SELECT_COLUMNS: &'static str = "
                 s.id, s.album_id, s.title, s.album_name, s.artist_name, s.artist_id,
                 s.display_artist, s.display_album_artist, s.artists_json, s.album_artists_json,
                 s.track, s.disc_number, s.year, s.genre, s.genres_json, s.cover_art_id,
@@ -1817,13 +1987,19 @@ impl Database {
                 s.path, COALESCE(ups.play_count, 0), ups.last_played_at,
                 us.starred_at, ur.rating,
                 s.rg_track_gain, s.rg_album_gain, s.rg_track_peak, s.rg_album_peak,
-                s.comment, s.created_at
+                s.comment, s.created_at";
+
+    fn song_select_sql(where_clause: &str, order_limit: &str) -> String {
+        format!(
+            "SELECT
+                {}
              FROM songs s
              LEFT JOIN user_play_stats ups ON ups.user_id = ?1 AND ups.song_id = s.id
              LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'song' AND us.item_id = s.id
              LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'song' AND ur.item_id = s.id
              {where_clause}
-             {order_limit}"
+             {order_limit}",
+            Self::SONG_SELECT_COLUMNS
         )
     }
 
@@ -3672,6 +3848,518 @@ impl Database {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    // ==================== Waveforms ====================
+
+    pub fn get_waveform(&self, song_id: &str, expected_mtime_ms: i64) -> Result<Option<Vec<u8>>, String> {
+        let conn = self.read_conn()?;
+        conn.query_row(
+            "SELECT peaks FROM song_waveforms WHERE song_id = ?1 AND mtime_ms = ?2",
+            params![song_id, expected_mtime_ms],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_waveform(&self, song_id: &str, mtime_ms: i64, peaks: &[u8]) -> Result<(), String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO song_waveforms (song_id, mtime_ms, peaks, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(song_id) DO UPDATE SET
+                mtime_ms = excluded.mtime_ms,
+                peaks = excluded.peaks,
+                updated_at = excluded.updated_at",
+            params![song_id, mtime_ms, peaks, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ==================== Smart Playlists ====================
+
+    fn map_smart_playlist_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SmartPlaylistRecord> {
+        let limit_count = r
+            .get::<_, Option<i64>>(8)?
+            .and_then(|v| if v > 0 { u32::try_from(v).ok() } else { None });
+        Ok(SmartPlaylistRecord {
+            id: r.get(0)?,
+            owner_id: r.get(1)?,
+            name: r.get(2)?,
+            comment: r.get(3)?,
+            match_mode: r.get(4)?,
+            rules_json: r.get(5)?,
+            sort_by: r.get(6)?,
+            sort_dir: r.get(7)?,
+            limit_count,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    }
+
+    pub fn list_smart_playlists_for_user(&self, user_id: &str) -> Result<Vec<SmartPlaylistRecord>, String> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, owner_id, name, comment, match_mode, rules_json, sort_by, sort_dir,
+                        limit_count, created_at, updated_at
+                 FROM smart_playlists
+                 WHERE owner_id = ?1
+                 ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], Self::map_smart_playlist_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_smart_playlist(&self, id: &str) -> Result<Option<SmartPlaylistRecord>, String> {
+        let conn = self.read_conn()?;
+        conn.query_row(
+            "SELECT id, owner_id, name, comment, match_mode, rules_json, sort_by, sort_dir,
+                    limit_count, created_at, updated_at
+             FROM smart_playlists
+             WHERE id = ?1",
+            params![id],
+            Self::map_smart_playlist_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn create_smart_playlist(&self, record: &SmartPlaylistRecord) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO smart_playlists (
+                id, owner_id, name, comment, match_mode, rules_json, sort_by, sort_dir,
+                limit_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                record.id,
+                record.owner_id,
+                record.name,
+                record.comment,
+                record.match_mode,
+                record.rules_json,
+                record.sort_by,
+                record.sort_dir,
+                record.limit_count.map(i64::from),
+                record.created_at,
+                record.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_smart_playlist(&self, record: &SmartPlaylistRecord) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute(
+                "UPDATE smart_playlists
+                 SET name = ?1, comment = ?2, match_mode = ?3, rules_json = ?4,
+                     sort_by = ?5, sort_dir = ?6, limit_count = ?7, updated_at = ?8
+                 WHERE id = ?9 AND owner_id = ?10",
+                params![
+                    record.name,
+                    record.comment,
+                    record.match_mode,
+                    record.rules_json,
+                    record.sort_by,
+                    record.sort_dir,
+                    record.limit_count.map(i64::from),
+                    record.updated_at,
+                    record.id,
+                    record.owner_id,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_smart_playlist(
+        &self,
+        id: &str,
+        owner_id: &str,
+        is_admin: bool,
+    ) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let affected = if is_admin {
+            tx.execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])
+        } else {
+            tx.execute(
+                "DELETE FROM smart_playlists WHERE id = ?1 AND owner_id = ?2",
+                params![id, owner_id],
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
+    pub fn list_all_songs_for_user_rules(&self, user_id: &str) -> Result<Vec<SubsonicSongDto>, String> {
+        let conn = self.read_conn()?;
+        let sql = Self::song_select_sql(
+            "",
+            "ORDER BY s.artist_name COLLATE NOCASE ASC, s.album_name COLLATE NOCASE ASC, COALESCE(s.disc_number, 1) ASC, COALESCE(s.track, 0) ASC, s.title COLLATE NOCASE ASC",
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], Self::map_song_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    // ==================== Lyrics Offsets ====================
+
+    pub fn get_lyrics_offset(&self, user_id: &str, song_id: &str) -> Result<i32, String> {
+        let conn = self.read_conn()?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT offset_ms FROM song_lyrics_offsets WHERE user_id = ?1 AND song_id = ?2",
+                params![user_id, song_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(val
+            .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+            .unwrap_or(0))
+    }
+
+    pub fn set_lyrics_offset(&self, user_id: &str, song_id: &str, offset_ms: i32) -> Result<(), String> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO song_lyrics_offsets (user_id, song_id, offset_ms, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id, song_id) DO UPDATE SET
+                offset_ms = excluded.offset_ms,
+                updated_at = excluded.updated_at",
+            params![user_id, song_id, i64::from(offset_ms), now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ==================== Play History ====================
+
+    pub fn record_play_history(
+        &self,
+        user_id: &str,
+        song_id: &str,
+        duration_secs: u32,
+        played_at: &str,
+    ) -> Result<(), String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO play_history (id, user_id, song_id, played_at, duration_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, user_id, song_id, played_at, i64::from(duration_secs)],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn play_history_select_sql(where_clause: &str, order_limit: &str) -> String {
+        format!(
+            "SELECT
+                {},
+                ph.id, ph.played_at, ph.duration_secs
+             FROM play_history ph
+             JOIN songs s ON s.id = ph.song_id
+             LEFT JOIN user_play_stats ups ON ups.user_id = ?1 AND ups.song_id = s.id
+             LEFT JOIN user_stars us ON us.user_id = ?1 AND us.item_type = 'song' AND us.item_id = s.id
+             LEFT JOIN user_ratings ur ON ur.user_id = ?1 AND ur.item_type = 'song' AND ur.item_id = s.id
+             {where_clause}
+             {order_limit}",
+            Self::SONG_SELECT_COLUMNS
+        )
+    }
+
+    fn map_play_history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayHistoryRow> {
+        let song = Self::map_song_row(r)?;
+        let raw_duration = r.get::<_, i64>(38)?.max(0);
+        let duration_secs = u32::try_from(raw_duration).unwrap_or(u32::MAX);
+        Ok(PlayHistoryRow {
+            id: r.get(36)?,
+            song,
+            played_at: r.get(37)?,
+            duration_secs,
+        })
+    }
+
+    pub fn get_play_history_for_user(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PlayHistoryRow>, String> {
+        let clamped_limit = limit.clamp(1, 1000) as i64;
+        let conn = self.read_conn()?;
+        let sql = Self::play_history_select_sql(
+            "WHERE ph.user_id = ?1",
+            "ORDER BY ph.played_at DESC, ph.rowid DESC LIMIT ?2",
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id, clamped_limit], Self::map_play_history_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_play_history_since(
+        &self,
+        user_id: &str,
+        since_iso: Option<&str>,
+    ) -> Result<Vec<PlayHistoryRow>, String> {
+        let conn = self.read_conn()?;
+        let trimmed = since_iso.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(since) = trimmed {
+            let sql = Self::play_history_select_sql(
+                "WHERE ph.user_id = ?1 AND ph.played_at >= ?2",
+                "ORDER BY ph.played_at DESC, ph.rowid DESC LIMIT 50000",
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id, since], Self::map_play_history_row)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        } else {
+            let sql = Self::play_history_select_sql(
+                "WHERE ph.user_id = ?1",
+                "ORDER BY ph.played_at DESC, ph.rowid DESC LIMIT 50000",
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id], Self::map_play_history_row)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    // ==================== User Scrobblers ====================
+
+    fn map_user_scrobbler_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserScrobblerRow> {
+        Ok(UserScrobblerRow {
+            user_id: r.get(0)?,
+            listenbrainz_enabled: r.get::<_, i64>(1)? != 0,
+            listenbrainz_token_enc: r.get(2)?,
+            lastfm_enabled: r.get::<_, i64>(3)? != 0,
+            lastfm_api_key_enc: r.get(4)?,
+            lastfm_api_secret_enc: r.get(5)?,
+            lastfm_session_key_enc: r.get(6)?,
+            updated_at: r.get(7)?,
+        })
+    }
+
+    pub fn get_user_scrobbler_row(&self, user_id: &str) -> Result<Option<UserScrobblerRow>, String> {
+        let conn = self.read_conn()?;
+        conn.query_row(
+            "SELECT user_id, listenbrainz_enabled, listenbrainz_token_enc,
+                    lastfm_enabled, lastfm_api_key_enc, lastfm_api_secret_enc,
+                    lastfm_session_key_enc, updated_at
+             FROM user_scrobblers
+             WHERE user_id = ?1",
+            params![user_id],
+            Self::map_user_scrobbler_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_enabled_scrobblers(&self) -> Result<Vec<UserScrobblerRow>, String> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id, listenbrainz_enabled, listenbrainz_token_enc,
+                        lastfm_enabled, lastfm_api_key_enc, lastfm_api_secret_enc,
+                        lastfm_session_key_enc, updated_at
+                 FROM user_scrobblers
+                 WHERE listenbrainz_enabled != 0 OR lastfm_enabled != 0
+                 ORDER BY user_id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::map_user_scrobbler_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_user_scrobbler_row(&self, row: &UserScrobblerRow) -> Result<(), String> {
+        let updated_at = if row.updated_at.trim().is_empty() {
+            now_iso()
+        } else {
+            row.updated_at.clone()
+        };
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO user_scrobblers (
+                user_id, listenbrainz_enabled, listenbrainz_token_enc,
+                lastfm_enabled, lastfm_api_key_enc, lastfm_api_secret_enc,
+                lastfm_session_key_enc, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(user_id) DO UPDATE SET
+                listenbrainz_enabled = excluded.listenbrainz_enabled,
+                listenbrainz_token_enc = excluded.listenbrainz_token_enc,
+                lastfm_enabled = excluded.lastfm_enabled,
+                lastfm_api_key_enc = excluded.lastfm_api_key_enc,
+                lastfm_api_secret_enc = excluded.lastfm_api_secret_enc,
+                lastfm_session_key_enc = excluded.lastfm_session_key_enc,
+                updated_at = excluded.updated_at",
+            params![
+                row.user_id,
+                row.listenbrainz_enabled as i64,
+                row.listenbrainz_token_enc,
+                row.lastfm_enabled as i64,
+                row.lastfm_api_key_enc,
+                row.lastfm_api_secret_enc,
+                row.lastfm_session_key_enc,
+                updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ==================== Maintenance & Duplicates ====================
+
+    pub fn db_maintenance_stats(&self) -> Result<DbMaintenanceStats, String> {
+        let db_bytes = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        let mut wal_os = self.db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_bytes = std::fs::metadata(PathBuf::from(wal_os))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let conn = self.read_conn()?;
+        let count_query = |sql: &str| -> Result<u64, String> {
+            let n: i64 = conn.query_row(sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
+            Ok(n.max(0) as u64)
+        };
+
+        Ok(DbMaintenanceStats {
+            db_bytes,
+            wal_bytes,
+            songs: count_query("SELECT COUNT(*) FROM songs")?,
+            albums: count_query("SELECT COUNT(*) FROM albums")?,
+            artists: count_query("SELECT COUNT(*) FROM artists")?,
+            users: count_query("SELECT COUNT(*) FROM users")?,
+            playlists: count_query("SELECT COUNT(*) FROM playlists")?,
+            shares: count_query("SELECT COUNT(*) FROM shares")?,
+            smart_playlists: count_query("SELECT COUNT(*) FROM smart_playlists")?,
+            play_history: count_query("SELECT COUNT(*) FROM play_history")?,
+        })
+    }
+
+    pub fn optimize_database(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let has_fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('songs_fts', 'albums_fts', 'artists_fts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_fts == 3 {
+            conn.execute_batch(
+                "
+                DELETE FROM songs_fts;
+                INSERT INTO songs_fts (song_id, title, artist, album, genre)
+                SELECT id, title, artist_name, album_name, COALESCE(genre, '') FROM songs;
+
+                DELETE FROM albums_fts;
+                INSERT INTO albums_fts (album_id, name, artist, genre)
+                SELECT id, name, artist_name, COALESCE(genre, '') FROM albums;
+
+                DELETE FROM artists_fts;
+                INSERT INTO artists_fts (artist_id, name)
+                SELECT id, name FROM artists;
+                ",
+            )
+            .map_err(|e| format!("Failed to rebuild FTS5 tables: {e}"))?;
+        }
+        conn.execute_batch(
+            "
+            PRAGMA wal_checkpoint(TRUNCATE);
+            VACUUM;
+            PRAGMA optimize;
+            ",
+        )
+        .map_err(|e| format!("Failed to optimize database: {e}"))?;
+        Ok(())
+    }
+
+    pub fn vacuum_backup_into(&self, dest: &Path) -> Result<(), String> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| "Backup destination path must be valid UTF-8".to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(|e| format!("Failed to create SQLite backup: {e}"))?;
+        Ok(())
+    }
+
+    pub fn find_duplicate_songs(&self, user_id: &str) -> Result<Vec<DuplicateSongGroup>, String> {
+        let songs = self.list_all_songs_for_user_rules(user_id)?;
+        let mut groups: HashMap<String, Vec<SubsonicSongDto>> = HashMap::new();
+        for song in songs {
+            let artist_raw = song.artist.as_deref().unwrap_or("");
+            let artist_norm = normalize_duplicate_token(artist_raw);
+            let title_norm = normalize_duplicate_token(&song.title);
+            if artist_norm.is_empty() || title_norm.is_empty() {
+                continue;
+            }
+            let key = format!("{artist_norm}::{title_norm}");
+            groups.entry(key).or_default().push(song);
+        }
+
+        let mut result: Vec<DuplicateSongGroup> = groups
+            .into_iter()
+            .filter(|(_, list)| list.len() > 1)
+            .map(|(key, mut list)| {
+                list.sort_by(|a, b| {
+                    b.bit_rate
+                        .unwrap_or(0)
+                        .cmp(&a.bit_rate.unwrap_or(0))
+                        .then_with(|| b.size.cmp(&a.size))
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+                let artist = list[0]
+                    .artist
+                    .clone()
+                    .unwrap_or_else(|| "Unknown Artist".to_string());
+                let title = list[0].title.clone();
+                DuplicateSongGroup {
+                    key,
+                    artist,
+                    title,
+                    songs: list,
+                }
+            })
+            .collect();
+        result.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(result)
+    }
+}
+
+fn normalize_duplicate_token(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn escape_like_pattern(raw: &str) -> String {

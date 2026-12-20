@@ -60,9 +60,13 @@ vi.mock('@/lib/subsonic/queries', () => ({
   useScanStatusQuery: () => ({ data: undefined }),
 }));
 
-vi.mock('@/hooks/useGlobalShortcuts', () => ({
-  useGlobalShortcuts: vi.fn(),
-}));
+vi.mock('@/hooks/useGlobalShortcuts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useGlobalShortcuts')>();
+  return {
+    ...actual,
+    useGlobalShortcuts: vi.fn(),
+  };
+});
 
 vi.mock('@/components/layout/Sidebar', () => ({
   Sidebar: () => React.createElement('aside', { 'data-testid': 'mock-sidebar' }),
@@ -288,7 +292,7 @@ describe('Layout & Player UI invariants (Task 14)', () => {
 
     await act(async () => {
       root.render(
-        React.createElement(TooltipProvider, null, React.createElement(PlayerBar)),
+        wrap(React.createElement(TooltipProvider, null, React.createElement(PlayerBar))),
       );
     });
 
@@ -417,7 +421,7 @@ describe('Layout & Player UI invariants (Task 14)', () => {
 
     try {
       await act(async () => {
-        root.render(React.createElement(FullscreenPlayer));
+        root.render(wrap(React.createElement(FullscreenPlayer)));
       });
 
       const fsDialog = container.querySelector('[data-fullscreen-player="true"]') as HTMLElement | null;
@@ -505,7 +509,7 @@ describe('Layout & Player UI invariants (Task 14)', () => {
 
     await act(async () => {
       root.render(
-        React.createElement(TooltipProvider, null, React.createElement(PlayerBar)),
+        wrap(React.createElement(TooltipProvider, null, React.createElement(PlayerBar))),
       );
     });
 

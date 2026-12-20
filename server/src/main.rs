@@ -15,16 +15,56 @@ fn start_background_tasks(state: &AppState, scan_on_boot: bool, scan_interval_se
         });
     }
 
-    if scan_interval_secs > 0 {
-        let periodic_scanner = state.scanner.clone();
-        let mut shutdown_rx = state.shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(scan_interval_secs));
+    let periodic_scanner = state.scanner.clone();
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let mut scan_interval_rx = state.scan_interval_tx.subscribe();
+    let persisted_interval = *scan_interval_rx.borrow();
+    let mut current_interval = if persisted_interval > 0 {
+        persisted_interval
+    } else {
+        scan_interval_secs
+    };
+
+    tokio::spawn(async move {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if current_interval == 0 {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    changed = scan_interval_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        current_interval = *scan_interval_rx.borrow_and_update();
+                    }
+                }
+                continue;
+            }
+
+            let mut interval = tokio::time::interval(Duration::from_secs(current_interval));
             interval.tick().await; // skip immediate tick
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    changed = scan_interval_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let next_interval = *scan_interval_rx.borrow_and_update();
+                        if next_interval != current_interval {
+                            current_interval = next_interval;
                             break;
                         }
                     }
@@ -33,8 +73,8 @@ fn start_background_tasks(state: &AppState, scan_on_boot: bool, scan_interval_se
                     }
                 }
             }
-        });
-    }
+        }
+    });
 }
 
 async fn bind_and_start_background_tasks(

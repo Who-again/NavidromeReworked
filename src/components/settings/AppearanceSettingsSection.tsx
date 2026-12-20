@@ -1,14 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BookmarkPlus,
   Check,
   Code2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
+  Layers,
   Palette,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Sliders,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -21,7 +27,14 @@ import {
   SHADE_STEPS,
   type ManualColorTokenKey,
 } from '@/lib/theme/themeEngine';
-import { useSettingsStore, type SavedThemePreset } from '@/stores/settingsStore';
+import {
+  useSettingsStore,
+  type FullscreenMode,
+  type HomeShelfId,
+  type LyricsFontSize,
+  type SavedThemePreset,
+  type VisualizerStyle,
+} from '@/stores/settingsStore';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -46,9 +59,45 @@ import {
 import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { ColorField } from './ColorField';
+
+const HOME_SHELF_META: Record<HomeShelfId, { label: string; description: string }> = {
+  recent: { label: 'Recently Played', description: 'Albums you played most recently' },
+  newest: { label: 'Recently Added', description: 'Latest albums indexed into your library' },
+  forgotten: { label: 'Forgotten Gems', description: 'Unplayed or rarely revisited albums' },
+  pinnedPlaylists: { label: 'Pinned Playlists', description: 'Quick links to your saved playlists' },
+  quickStats: { label: 'Quick Stats', description: 'Library counts and link to listening stats' },
+  random: { label: 'Random Picks', description: 'Fresh shuffle of albums from your catalog' },
+};
+
+const DEFAULT_SIDEBAR_NAV_ITEMS: ReadonlyArray<{
+  id: string;
+  label: string;
+  group: 'Library' | 'Tools';
+  locked?: boolean;
+}> = [
+  { id: 'home', label: 'Home', group: 'Library' },
+  { id: 'albums', label: 'Albums', group: 'Library' },
+  { id: 'artists', label: 'Artists', group: 'Library' },
+  { id: 'songs', label: 'Songs', group: 'Library' },
+  { id: 'genres', label: 'Genres', group: 'Library' },
+  { id: 'favorites', label: 'Favorites', group: 'Library' },
+  { id: 'radio', label: 'Internet Radio', group: 'Library' },
+  { id: 'shares', label: 'Shares', group: 'Library' },
+  { id: 'importer', label: 'yt-dlp Importer', group: 'Tools' },
+  { id: 'settings', label: 'Settings', group: 'Tools', locked: true },
+];
+
+const SIDEBAR_NAV_META_MAP = new Map(DEFAULT_SIDEBAR_NAV_ITEMS.map((item) => [item.id, item]));
+
+function formatNavFallbackLabel(id: string): string {
+  return id
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
 
 export function AppearanceSettingsSection() {
   const appearance = useSettingsStore((s) => s.appearance);
@@ -69,6 +118,22 @@ export function AppearanceSettingsSection() {
   const resetAppearance = useSettingsStore((s) => s.resetAppearance);
   const exportSettings = useSettingsStore((s) => s.exportSettings);
   const importSettings = useSettingsStore((s) => s.importSettings);
+  const adaptiveThemeEnabled = useSettingsStore((s) => s.adaptiveThemeEnabled);
+  const visualizerStyle = useSettingsStore((s) => s.visualizerStyle);
+  const fullscreenMode = useSettingsStore((s) => s.fullscreenMode);
+  const lyricsFontSize = useSettingsStore((s) => s.lyricsFontSize);
+  const homeShelves = useSettingsStore((s) => s.homeShelves);
+  const sidebarNavOrder = useSettingsStore((s) => s.sidebarNavOrder);
+  const hiddenSidebarItems = useSettingsStore((s) => s.hiddenSidebarItems);
+  const setAdaptiveThemeEnabled = useSettingsStore((s) => s.setAdaptiveThemeEnabled);
+  const setVisualizerStyle = useSettingsStore((s) => s.setVisualizerStyle);
+  const setFullscreenMode = useSettingsStore((s) => s.setFullscreenMode);
+  const setLyricsFontSize = useSettingsStore((s) => s.setLyricsFontSize);
+  const toggleHomeShelf = useSettingsStore((s) => s.toggleHomeShelf);
+  const moveHomeShelf = useSettingsStore((s) => s.moveHomeShelf);
+  const setSidebarNavOrder = useSettingsStore((s) => s.setSidebarNavOrder);
+  const toggleSidebarItemVisibility = useSettingsStore((s) => s.toggleSidebarItemVisibility);
+  const resetWorkspaceLayout = useSettingsStore((s) => s.resetWorkspaceLayout);
 
   const [cssDraft, setCssDraft] = useState(appearance.customCss);
   const [importOpen, setImportOpen] = useState(false);
@@ -90,6 +155,39 @@ export function AppearanceSettingsSection() {
   const overrideCount = Object.keys(appearance.overrides).length;
   const surfaceTokens = MANUAL_COLOR_TOKENS.filter((t) => t.group === 'surfaces');
   const borderTextTokens = MANUAL_COLOR_TOKENS.filter((t) => t.group === 'borders_text');
+
+  const orderedSidebarItems = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{ id: string; label: string; group: string; locked?: boolean }> = [];
+    for (const id of sidebarNavOrder) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const known = SIDEBAR_NAV_META_MAP.get(id);
+      out.push(known ?? { id, label: formatNavFallbackLabel(id), group: 'Module' });
+    }
+    for (const item of DEFAULT_SIDEBAR_NAV_ITEMS) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }, [sidebarNavOrder]);
+
+  const moveSidebarItem = (fromIndex: number, toIndex: number) => {
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= orderedSidebarItems.length ||
+      toIndex >= orderedSidebarItems.length
+    ) {
+      return;
+    }
+    const nextIds = orderedSidebarItems.map((item) => item.id);
+    const [moved] = nextIds.splice(fromIndex, 1);
+    nextIds.splice(toIndex, 0, moved);
+    setSidebarNavOrder(nextIds);
+  };
 
   const handleApplyCss = () => {
     if (!appearance.customCssEnabled) return;
@@ -747,7 +845,273 @@ export function AppearanceSettingsSection() {
         </CardContent>
       </Card>
 
-      {/* 5. Export, Import & Revert Appearance */}
+      {/* 5. Visual & Workspace */}
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <Sliders className="h-3.5 w-3.5 text-brand" />
+                Visual &amp; Workspace
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Customize dynamic album-art theming, visualizer &amp; fullscreen styles, Home shelves, and sidebar navigation order.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                resetWorkspaceLayout();
+                toast.success('Workspace layout reset to defaults');
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Reset Workspace Layout
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-6">
+          {/* Adaptive theme toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background/50 px-3.5 py-3">
+            <div className="min-w-0 space-y-0.5">
+              <Label htmlFor="adaptive-theme-switch" className="text-xs font-medium text-foreground cursor-pointer">
+                Dynamic Adaptive &ldquo;Now Playing&rdquo; Theme
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                Subtly tint focal accents and ambient surfaces from the currently playing track&apos;s album artwork.
+              </p>
+            </div>
+            <Switch
+              id="adaptive-theme-switch"
+              checked={adaptiveThemeEnabled}
+              onCheckedChange={setAdaptiveThemeEnabled}
+            />
+          </div>
+
+          {/* Visualizer, Fullscreen & Lyrics Font Size */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <Field>
+              <FieldLabel htmlFor="visualizer-style-select" className="text-xs">
+                Visualizer Style
+              </FieldLabel>
+              <Select
+                value={visualizerStyle}
+                onValueChange={(v) => setVisualizerStyle(v as VisualizerStyle)}
+              >
+                <SelectTrigger id="visualizer-style-select" className="h-8 w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="bars">Bars</SelectItem>
+                  <SelectItem value="mirror">Mirror Spectrum</SelectItem>
+                  <SelectItem value="oscilloscope">Oscilloscope</SelectItem>
+                  <SelectItem value="vinyl">Vinyl</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <Field>
+              <FieldLabel htmlFor="fullscreen-mode-select" className="text-xs">
+                Fullscreen Mode
+              </FieldLabel>
+              <Select
+                value={fullscreenMode}
+                onValueChange={(v) => setFullscreenMode(v as FullscreenMode)}
+              >
+                <SelectTrigger id="fullscreen-mode-select" className="h-8 w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="classic">Classic</SelectItem>
+                  <SelectItem value="vinyl">Vinyl</SelectItem>
+                  <SelectItem value="karaoke">Karaoke Lyrics-First</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <Field>
+              <FieldLabel htmlFor="lyrics-font-size-select" className="text-xs">
+                Karaoke Lyrics Font Size
+              </FieldLabel>
+              <Select
+                value={lyricsFontSize}
+                onValueChange={(v) => setLyricsFontSize(v as LyricsFontSize)}
+              >
+                <SelectTrigger id="lyrics-font-size-select" className="h-8 w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="sm">Small (sm)</SelectItem>
+                  <SelectItem value="md">Medium (md)</SelectItem>
+                  <SelectItem value="lg">Large (lg)</SelectItem>
+                  <SelectItem value="xl">Extra Large (xl)</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+
+          {/* Home Dashboard Shelves */}
+          <div className="space-y-2.5 border-t border-border pt-4">
+            <div className="flex items-center gap-1.5">
+              <Layers className="h-3.5 w-3.5 text-brand" />
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Home Dashboard Shelves
+              </p>
+            </div>
+            <div className="divide-y divide-border/60 rounded-lg border border-border bg-background/50">
+              {homeShelves.map((shelf, idx) => {
+                const meta = HOME_SHELF_META[shelf.id];
+                return (
+                  <div
+                    key={shelf.id}
+                    data-testid={`home-shelf-row-${shelf.id}`}
+                    className={cn(
+                      'flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 transition-opacity',
+                      !shelf.enabled && 'opacity-55',
+                    )}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className="w-4 shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {idx + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-medium text-foreground">{meta.label}</p>
+                        <p className="truncate text-[11px] text-muted-foreground">
+                          {meta.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        disabled={idx === 0}
+                        aria-label={`Move ${meta.label} up`}
+                        title="Move up"
+                        className={cn(idx === 0 && 'opacity-55')}
+                        onClick={() => moveHomeShelf(idx, idx - 1)}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        disabled={idx === homeShelves.length - 1}
+                        aria-label={`Move ${meta.label} down`}
+                        title="Move down"
+                        className={cn(idx === homeShelves.length - 1 && 'opacity-55')}
+                        onClick={() => moveHomeShelf(idx, idx + 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </Button>
+                      <Switch
+                        aria-label={`Toggle ${meta.label} shelf`}
+                        checked={shelf.enabled}
+                        onCheckedChange={() => toggleHomeShelf(shelf.id)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Sidebar Navigation Visibility & Order */}
+          <div className="space-y-2.5 border-t border-border pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Sidebar Navigation
+              </p>
+              <span className="text-[11px] text-muted-foreground">
+                Settings remains visible so you can always recover items
+              </span>
+            </div>
+            <div className="divide-y divide-border/60 rounded-lg border border-border bg-background/50">
+              {orderedSidebarItems.map((item, idx) => {
+                const isLocked = item.id === 'settings' || Boolean(item.locked);
+                const isHidden = !isLocked && hiddenSidebarItems.includes(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    data-testid={`sidebar-nav-row-${item.id}`}
+                    className={cn(
+                      'flex flex-wrap items-center justify-between gap-3 px-3 py-2 transition-opacity',
+                      isHidden && 'opacity-55',
+                    )}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className="w-4 shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {idx + 1}
+                      </span>
+                      {isHidden ? (
+                        <EyeOff className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {item.label}
+                      </span>
+                      <Badge variant="outline" className="h-4 shrink-0 px-1.5 text-[9px] font-mono">
+                        {item.group}
+                      </Badge>
+                      {isLocked && (
+                        <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[9px]">
+                          Locked
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        disabled={idx === 0}
+                        aria-label={`Move ${item.label} up`}
+                        title="Move up"
+                        className={cn(idx === 0 && 'opacity-55')}
+                        onClick={() => moveSidebarItem(idx, idx - 1)}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        disabled={idx === orderedSidebarItems.length - 1}
+                        aria-label={`Move ${item.label} down`}
+                        title="Move down"
+                        className={cn(idx === orderedSidebarItems.length - 1 && 'opacity-55')}
+                        onClick={() => moveSidebarItem(idx, idx + 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </Button>
+                      <Switch
+                        aria-label={
+                          isLocked
+                            ? `${item.label} (always visible)`
+                            : `Show ${item.label} in sidebar`
+                        }
+                        checked={!isHidden}
+                        disabled={isLocked}
+                        onCheckedChange={() => {
+                          if (!isLocked) toggleSidebarItemVisibility(item.id);
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 6. Export, Import & Revert Appearance */}
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">Theme Backup & Revert</CardTitle>

@@ -1,8 +1,11 @@
 import {
+  BarChart3,
+  Copy,
   Disc3,
   DownloadCloud,
   Heart,
   Home,
+  Keyboard,
   Maximize2,
   Music2,
   Palette,
@@ -20,6 +23,7 @@ import {
 import { AppearanceSettingsSection } from '@/components/settings/AppearanceSettingsSection';
 import { PlaybackSettingsSection } from '@/components/settings/PlaybackSettingsSection';
 import { ServerSettingsSection } from '@/components/settings/ServerSettingsSection';
+import { ShortcutsSettingsSection } from '@/components/settings/ShortcutsSettingsSection';
 import { AdminSettingsSection } from '@/components/settings/admin/AdminSettingsSection';
 import { usePlayerStore } from '@/stores/playerStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -52,6 +56,25 @@ export const libraryModule: AppModule = {
     { id: 'favorites', to: '/favorites', label: 'Favorites', icon: Heart, group: 'library', order: 60 },
     { id: 'radio', to: '/radio', label: 'Internet Radio', icon: Radio, group: 'library', order: 70 },
     { id: 'shares', to: '/shares', label: 'Shares', icon: Share2, group: 'library', order: 80 },
+    { id: 'stats', to: '/stats', label: 'Listening Stats', icon: BarChart3, group: 'library', order: 90 },
+    {
+      id: 'duplicates',
+      to: '/duplicates',
+      label: 'Duplicates',
+      icon: Copy,
+      group: 'tools',
+      order: 15,
+      requiresNativeApi: true,
+    },
+    {
+      id: 'jam',
+      to: '/jam',
+      label: 'Jam Rooms',
+      icon: Radio,
+      group: 'tools',
+      order: 18,
+      requiresNativeApi: true,
+    },
   ],
   commands: [
     {
@@ -78,6 +101,32 @@ export const libraryModule: AppModule = {
       group: 'Quick Actions',
       order: 40,
       to: '/songs',
+    },
+    {
+      id: 'open-stats',
+      label: 'Open Listening Stats',
+      icon: BarChart3,
+      group: 'Quick Actions',
+      order: 42,
+      to: '/stats',
+    },
+    {
+      id: 'open-duplicates',
+      label: 'Find Duplicate Tracks',
+      icon: Copy,
+      group: 'Quick Actions',
+      order: 44,
+      to: '/duplicates',
+      requiresNativeApi: true,
+    },
+    {
+      id: 'open-jam',
+      label: 'Open Jam Rooms',
+      icon: Radio,
+      group: 'Quick Actions',
+      order: 46,
+      to: '/jam',
+      requiresNativeApi: true,
     },
   ],
 };
@@ -182,6 +231,29 @@ export const settingsModule: AppModule = {
       onReset: () => usePlayerStore.getState().resetPlaybackSettings(),
     },
     {
+      id: 'shortcuts',
+      title: 'Keyboard Shortcuts',
+      shortTitle: 'Shortcuts',
+      description:
+        'Customize global playback, audio, queue, and navigation key bindings',
+      icon: Keyboard,
+      order: 25,
+      keywords: [
+        'shortcuts',
+        'keyboard',
+        'keybind',
+        'keybinds',
+        'hotkey',
+        'hotkeys',
+        'rebind',
+        'keys',
+        'controls',
+      ],
+      component: ShortcutsSettingsSection,
+      resetLabel: 'Reset Shortcuts',
+      onReset: () => useSettingsStore.getState().resetShortcuts(),
+    },
+    {
       id: 'server',
       title: 'Server & Account',
       shortTitle: 'Server',
@@ -213,6 +285,15 @@ export const settingsModule: AppModule = {
       order: 50,
       to: '/settings',
     },
+    {
+      id: 'open-shortcuts',
+      label: 'Keyboard Shortcuts',
+      icon: Keyboard,
+      group: 'Quick Actions',
+      order: 55,
+      to: '/settings',
+      search: { section: 'shortcuts' },
+    },
   ],
 };
 
@@ -240,6 +321,12 @@ export const adminModule: AppModule = {
         'plugins',
         'roles',
         'permissions',
+        'maintenance',
+        'concurrency',
+        'cache',
+        'backup',
+        'archive',
+        'rescan',
       ],
       requiresAdmin: true,
       requiresNativeApi: true,

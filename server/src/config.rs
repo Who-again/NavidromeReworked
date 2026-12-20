@@ -16,6 +16,7 @@ pub struct AppConfig {
     pub scan_on_boot: bool,
     pub scan_interval_secs: u64,
     pub ytdlp_path: String,
+    pub ytdlp_cookies_path: Option<PathBuf>,
     pub ffmpeg_path: String,
     pub public_url: Option<String>,
     pub music_folder_name: String,
@@ -144,6 +145,7 @@ impl AppConfig {
             .unwrap_or(3600);
 
         let ytdlp_path = non_empty_env("YTDLP_PATH").unwrap_or_else(|| "yt-dlp".to_string());
+        let ytdlp_cookies_path = non_empty_env("YTDLP_COOKIES_PATH").map(absolutize_path);
         let ffmpeg_path = non_empty_env("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".to_string());
         let public_url = non_empty_env("PUBLIC_URL").map(|s| s.trim_end_matches('/').to_string());
         let music_folder_name =
@@ -166,6 +168,7 @@ impl AppConfig {
             scan_on_boot,
             scan_interval_secs,
             ytdlp_path,
+            ytdlp_cookies_path,
             ffmpeg_path,
             public_url,
             music_folder_name,
@@ -188,6 +191,7 @@ impl AppConfig {
             scan_on_boot: false,
             scan_interval_secs: 0,
             ytdlp_path: "yt-dlp".to_string(),
+            ytdlp_cookies_path: None,
             ffmpeg_path: "ffmpeg".to_string(),
             public_url: None,
             music_folder_name: "Music".to_string(),

@@ -1,0 +1,26 @@
+{
+  "name": "NavidromeReworked",
+  "short_name": "Navidrome",
+  "description": "Self-hosted Subsonic & OpenSubsonic music client with collaborative Jam rooms and offline caching.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#09090b",
+  "theme_color": "#BCFF1F",
+  "categories": ["music", "entertainment"],
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='40' fill='%2309090b'/%3E%3Crect x='6' y='6' width='180' height='180' rx='36' stroke='%2327272a' stroke-width='4' fill='none'/%3E%3Ccircle cx='96' cy='96' r='48' stroke='%23BCFF1F' stroke-width='12' fill='none'/%3E%3Ccircle cx='96' cy='96' r='14' fill='%23BCFF1F'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' fill='%2309090b'/%3E%3Ccircle cx='96' cy='96' r='44' stroke='%23BCFF1F' stroke-width='12' fill='none'/%3E%3Ccircle cx='96' cy='96' r='13' fill='%23BCFF1F'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

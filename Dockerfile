@@ -21,6 +21,8 @@ RUN mkdir -p src \
 COPY server/src ./src
 RUN touch src/lib.rs src/main.rs && cargo build --release
 
+FROM denoland/deno:bin AS deno-bin
+
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 
@@ -35,6 +37,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
   && chmod a+rx /usr/local/bin/yt-dlp \
   && rm -rf /var/lib/apt/lists/*
+
+COPY --from=deno-bin /deno /usr/local/bin/deno
+RUN deno --version && yt-dlp --version
 
 COPY --from=rust-builder /app/server/target/release/navidrome-reworked-server /app/navidrome-reworked-server
 COPY --from=web-builder /app/dist/client /app/dist/client

@@ -32,6 +32,10 @@ pub enum ServerEvent {
         song_id: String,
         user_id: String,
         username: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: u32,
         timestamp: String,
     },
     #[serde(rename = "track.imported")]
@@ -179,6 +183,7 @@ pub struct PluginRegistry {
     external: Arc<RwLock<HashMap<String, LoadedExternalPlugin>>>,
     hook_semaphore: Arc<Semaphore>,
     pending_dispatches: Arc<std::sync::atomic::AtomicUsize>,
+    secret_key: Option<[u8; 32]>,
 }
 
 impl PluginRegistry {
@@ -205,11 +210,38 @@ impl PluginRegistry {
             external: Arc::new(RwLock::new(HashMap::new())),
             hook_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_HOOKS)),
             pending_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            secret_key: None,
         };
 
         registry.reload_sync();
         registry.spawn_dispatcher(event_bus.subscribe());
         registry
+    }
+
+    pub fn with_secret_key(mut self, secret_key: [u8; 32]) -> Self {
+        self.secret_key = Some(secret_key);
+        self
+    }
+
+    fn resolve_webhook_secret(&self, raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("v1:") {
+            let Some(key) = self.secret_key else {
+                return Err("Plugin webhook secret decryption key is not configured".to_string());
+            };
+            return crate::auth::decrypt_secret(&key, trimmed);
+        }
+        if let Some(var_name) = trimmed.strip_prefix("env:") {
+            let name = var_name.trim();
+            if name.is_empty() {
+                return Err("Plugin webhook secret env var name is empty".to_string());
+            }
+            return std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("Plugin webhook secret env var '{name}' is not set"));
+        }
+        Ok(raw.to_string())
     }
 
     pub async fn is_enabled(&self, plugin_id: &str) -> bool {
@@ -473,7 +505,8 @@ impl PluginRegistry {
                 let timeout = Duration::from_millis(timeout_ms.unwrap_or(5000).clamp(200, 30_000));
                 let mut req = self.http.post(parsed).timeout(timeout).json(&payload);
                 if let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) {
-                    req = req.header("X-Plugin-Secret", sec);
+                    let resolved = self.resolve_webhook_secret(sec)?;
+                    req = req.header("X-Plugin-Secret", resolved);
                 }
                 let res = req.send().await.map_err(|e| format!("Webhook request error: {e}"))?;
                 if !res.status().is_success() {
@@ -728,6 +761,45 @@ mod tests {
         );
 
         srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn resolve_webhook_secret_supports_aes_gcm_env_and_literal() {
+        let tmp = std::env::temp_dir().join(format!("nd-plugin-sec-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let key = [0x99u8; 32];
+        let registry = PluginRegistry::new(db, &tmp, &bus).with_secret_key(key);
+
+        // AES-256-GCM encrypted envelope
+        let enc = crate::auth::encrypt_secret(&key, "hook-s3cr3t!").unwrap();
+        assert_eq!(registry.resolve_webhook_secret(&enc).unwrap(), "hook-s3cr3t!");
+
+        // Wrong key fails cleanly
+        let wrong_enc = crate::auth::encrypt_secret(&[0x11u8; 32], "hook-s3cr3t!").unwrap();
+        assert!(registry.resolve_webhook_secret(&wrong_enc).is_err());
+
+        // Environment variable indirection
+        let var_name = format!("NR_TEST_PLUGIN_SECRET_{}", uuid::Uuid::new_v4().simple());
+        std::env::set_var(&var_name, "env-secret-value");
+        assert_eq!(
+            registry
+                .resolve_webhook_secret(&format!("env:{var_name}"))
+                .unwrap(),
+            "env-secret-value"
+        );
+        std::env::remove_var(&var_name);
+        assert!(registry
+            .resolve_webhook_secret(&format!("env:{var_name}"))
+            .is_err());
+
+        // Backward-compatible literal
+        assert_eq!(
+            registry.resolve_webhook_secret("plain-token").unwrap(),
+            "plain-token"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

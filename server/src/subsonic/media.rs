@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -18,7 +18,6 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::{Child, ChildStdout, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
 
 use crate::artist_art::ArtistArtService;
@@ -53,17 +52,24 @@ const RFC5987_ATTR_CHAR: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'|')
     .remove(b'~');
 
-fn transcode_semaphore() -> Arc<Semaphore> {
-    static TRANSCODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    TRANSCODE_SEMAPHORE
-        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)))
-        .clone()
+pub fn transcode_gate() -> &'static crate::concurrency::ConcurrencyGate {
+    static TRANSCODE_GATE: OnceLock<crate::concurrency::ConcurrencyGate> = OnceLock::new();
+    TRANSCODE_GATE.get_or_init(|| crate::concurrency::ConcurrencyGate::new(MAX_CONCURRENT_TRANSCODES))
+}
+
+pub fn set_max_concurrent_transcodes(limit: usize) {
+    transcode_gate().set_limit(limit.clamp(1, 8));
+}
+
+pub fn transcode_concurrency_stats() -> (usize, usize) {
+    let gate = transcode_gate();
+    (gate.active(), gate.limit())
 }
 
 struct TranscodeStream {
     inner: ReaderStream<ChildStdout>,
     _child: Child,
-    _permit: OwnedSemaphorePermit,
+    _permit: crate::concurrency::ConcurrencyPermit,
 }
 
 impl Stream for TranscodeStream {
@@ -322,7 +328,7 @@ pub async fn handle_stream_or_download(
         _ => return subsonic_error(resp_format, 70, "Song file not found on disk"),
     }
 
-    let Ok(permit) = transcode_semaphore().acquire_owned().await else {
+    let Ok(permit) = transcode_gate().acquire_owned().await else {
         return subsonic_error(resp_format, 0, "Transcode queue closed");
     };
 

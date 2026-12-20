@@ -13,6 +13,7 @@ use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Sha256;
 use tokio::sync::RwLock;
 use url::Url;
 
@@ -52,6 +53,7 @@ impl AuthService {
         secret_key: [u8; 32],
         internal_navidrome_url: Option<String>,
     ) -> Self {
+        let _ = db.migrate_plaintext_invite_codes(&secret_key);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .build()
@@ -266,6 +268,20 @@ pub fn decrypt_secret(key_bytes: &[u8; 32], stored: &str) -> Result<String, Stri
         .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
         .map_err(|_| "Credential decryption failed".to_string())?;
     String::from_utf8(plaintext).map_err(|_| "Credential UTF-8 decode failed".to_string())
+}
+
+pub fn keyed_lookup_hash(key_bytes: &[u8; 32], domain: &str, value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(key_bytes);
+    hasher.update([0u8]);
+    hasher.update(domain.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(value.as_bytes());
+    format!("h1:{}", hex::encode(hasher.finalize()))
+}
+
+pub fn hash_invite_code(key_bytes: &[u8; 32], code: &str) -> String {
+    keyed_lookup_hash(key_bytes, "invite_code", &code.trim().to_ascii_uppercase())
 }
 
 pub fn decode_subsonic_p_param(raw: &str) -> Result<String, String> {
@@ -536,6 +552,7 @@ pub async fn auth_register_handler(
     };
 
     match auth.db.register_user_with_optional_invite(
+        &auth.secret_key,
         &body.username,
         &enc,
         body.email.as_deref(),
@@ -649,7 +666,7 @@ pub async fn update_admin_settings_handler(
 }
 
 pub async fn list_invites_handler(State(auth): State<AuthService>) -> Response {
-    match auth.db.list_invite_codes() {
+    match auth.db.list_invite_codes(&auth.secret_key) {
         Ok(invites) => Json(json!({ "invites": invites })).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -681,6 +698,7 @@ pub async fn create_invite_handler(
     };
 
     match auth.db.create_invite_code(
+        &auth.secret_key,
         &authed.id,
         body.label.as_deref(),
         body.max_uses,
@@ -908,13 +926,101 @@ mod tests {
         .await;
         assert_eq!(res_ok.status(), StatusCode::CREATED);
 
-        let invites = auth.db.list_invite_codes().unwrap();
+        let invites = auth.db.list_invite_codes(&auth.secret_key).unwrap();
         assert_eq!(invites.len(), 1);
         let expires_at = invites[0].expires_at.as_deref().unwrap();
         assert!(
             expires_at.ends_with('Z'),
             "expected Z suffix in expires_at, got {expires_at}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn invite_codes_are_encrypted_at_rest_and_legacy_rows_migrate() {
+        let tmp = std::env::temp_dir().join(format!("nd-invite-enc-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).unwrap();
+        let key = [0x5au8; 32];
+        let auth = AuthService::new(db.clone(), key, None);
+        auth.bootstrap_admin_if_empty(Some("admin"), Some("adminpass"))
+            .unwrap();
+        let admin = db.find_user_by_username("admin").unwrap().unwrap();
+
+        let created = db
+            .create_invite_code(&key, &admin.id, Some("vip"), Some(2), None, Some("Secret-Code-99"))
+            .unwrap();
+        assert_eq!(created.code, "SECRET-CODE-99");
+
+        // Raw SQLite row must store keyed hash + AES-256-GCM ciphertext, never plaintext
+        let conn = rusqlite::Connection::open(db.db_path()).unwrap();
+        let (raw_code, raw_enc): (String, Option<String>) = conn
+            .query_row(
+                "SELECT code, code_enc FROM invite_codes WHERE id = ?1",
+                rusqlite::params![created.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(raw_code.starts_with("h1:"), "expected keyed hash in code column, got {raw_code}");
+        assert!(!raw_code.contains("SECRET-CODE-99"));
+        let enc_val = raw_enc.expect("expected code_enc to be populated");
+        assert!(enc_val.starts_with("v1:"), "expected AES-256-GCM envelope, got {enc_val}");
+        assert_eq!(decrypt_secret(&key, &enc_val).unwrap(), "SECRET-CODE-99");
+
+        // list_invite_codes decrypts cleanly
+        let listed = db.list_invite_codes(&key).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].code, "SECRET-CODE-99");
+
+        // Registration matches case-insensitively and increments use_count
+        let pw_enc = auth.encrypt_password("userpass").unwrap();
+        let reg = db
+            .register_user_with_optional_invite(
+                &key,
+                "alice",
+                &pw_enc,
+                None,
+                Some("secret-code-99"),
+            )
+            .unwrap();
+        assert_eq!(reg.username, "alice");
+        let listed_after = db.list_invite_codes(&key).unwrap();
+        assert_eq!(listed_after[0].use_count, 1);
+
+        // Manually insert a legacy plaintext row (code_enc = NULL) and verify migration
+        conn.execute(
+            "INSERT INTO invite_codes (id, code, code_enc, label, created_by, max_uses, use_count, expires_at, created_at)
+             VALUES ('inv-legacy', 'LEGACY-PLAIN-42', NULL, 'old', ?1, 1, 0, NULL, '2026-01-01T00:00:00Z')",
+            rusqlite::params![admin.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = db.migrate_plaintext_invite_codes(&key).unwrap();
+        assert_eq!(migrated, 1);
+
+        let conn2 = rusqlite::Connection::open(db.db_path()).unwrap();
+        let (mig_code, mig_enc): (String, Option<String>) = conn2
+            .query_row(
+                "SELECT code, code_enc FROM invite_codes WHERE id = 'inv-legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(mig_code.starts_with("h1:"));
+        assert!(mig_enc.as_deref().unwrap_or("").starts_with("v1:"));
+        drop(conn2);
+
+        let reg2 = db
+            .register_user_with_optional_invite(
+                &key,
+                "bob",
+                &pw_enc,
+                None,
+                Some("legacy-plain-42"),
+            )
+            .unwrap();
+        assert_eq!(reg2.username, "bob");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -44,9 +44,13 @@ describe('moduleRegistry visibility & filtering', () => {
   it('filters sidebar tool nav items by plugin state and native API support', () => {
     expect(getVisibleNavItems(MEMBER_FULL_CTX, 'tools').map((n) => n.id)).toEqual([
       'importer',
+      'duplicates',
+      'jam',
       'settings',
     ]);
     expect(getVisibleNavItems(MEMBER_NO_YTDLP_CTX, 'tools').map((n) => n.id)).toEqual([
+      'duplicates',
+      'jam',
       'settings',
     ]);
     expect(getVisibleNavItems(EXTERNAL_SUBSONIC_CTX, 'tools').map((n) => n.id)).toEqual([
@@ -59,12 +63,14 @@ describe('moduleRegistry visibility & filtering', () => {
     expect(getVisibleSettingsSections(ADMIN_FULL_CTX).map((s) => s.id)).toEqual([
       'appearance',
       'playback',
+      'shortcuts',
       'server',
       'admin',
     ]);
     expect(getVisibleSettingsSections(MEMBER_FULL_CTX).map((s) => s.id)).toEqual([
       'appearance',
       'playback',
+      'shortcuts',
       'server',
     ]);
     expect(getVisibleSettingsSections(ADMIN_FULL_CTX, 'invite').map((s) => s.id)).toEqual([
@@ -76,6 +82,7 @@ describe('moduleRegistry visibility & filtering', () => {
       'users',
       'registration',
       'plugins',
+      'maintenance',
     ]);
     expect(getVisibleAdminTabs(MEMBER_FULL_CTX)).toEqual([]);
   });

@@ -1,4 +1,5 @@
-import { KeyRound, Plug, Users } from 'lucide-react';
+import { KeyRound, Plug, Users, Wrench } from 'lucide-react';
+import { AdminMaintenanceTab } from '@/components/settings/admin/AdminMaintenanceTab';
 import { AdminPluginsTab } from '@/components/settings/admin/AdminPluginsTab';
 import { AdminRegistrationTab } from '@/components/settings/admin/AdminRegistrationTab';
 import { AdminUsersTab } from '@/components/settings/admin/AdminUsersTab';
@@ -38,6 +39,16 @@ export const ADMIN_TABS: readonly AdminTabDefinition[] = [
     requiresAdmin: true,
     requiresNativeApi: true,
     component: AdminPluginsTab,
+  },
+  {
+    id: 'maintenance',
+    label: 'Maintenance & System',
+    description: 'Tune runtime limits, manage archive & caches, and inspect system health',
+    icon: Wrench,
+    order: 40,
+    requiresAdmin: true,
+    requiresNativeApi: true,
+    component: AdminMaintenanceTab,
   },
 ] as const;
 

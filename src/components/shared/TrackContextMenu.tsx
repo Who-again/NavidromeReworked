@@ -13,11 +13,13 @@ import {
   Radio,
   Share2,
   SkipForward,
+  Tags,
   Trash2,
   User,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SubsonicSong } from '@/lib/subsonic/types';
+import { useModuleContext } from '@/lib/modules/useModuleContext';
 import { useAuthStore } from '@/stores/authStore';
 import { usePlayerStore } from '@/stores/playerStore';
 import { useToggleStarMutation } from '@/lib/subsonic/queries';
@@ -30,6 +32,7 @@ import {
 } from '@/components/ui/context-menu';
 import { AddToPlaylistDialog } from './AddToPlaylistDialog';
 import { CreateShareDialog } from './CreateShareDialog';
+import { EditMetadataDialog } from './EditMetadataDialog';
 
 export interface TrackPlaylistActions {
   canMoveUp: boolean;
@@ -61,9 +64,12 @@ export function TrackContextMenu({
   const playNext = usePlayerStore((s) => s.playNext);
   const addToQueue = usePlayerStore((s) => s.addToQueue);
   const toggleStar = useToggleStarMutation();
+  const { ctx } = useModuleContext();
+  const canEditMetadata = ctx.isAdmin && ctx.isNativeApi;
 
   const [playlistOpen, setPlaylistOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
 
   const handleInstantMix = async () => {
     if (!client) return;
@@ -115,6 +121,11 @@ export function TrackContextMenu({
           <ContextMenuItem onClick={() => setShareOpen(true)}>
             <Share2 className="h-3.5 w-3.5" /> Create Share Link...
           </ContextMenuItem>
+          {canEditMetadata && (
+            <ContextMenuItem onClick={() => setEditOpen(true)}>
+              <Tags className="h-3.5 w-3.5" /> Edit Metadata...
+            </ContextMenuItem>
+          )}
           {playlistActions && (
             <>
               <ContextMenuSeparator />
@@ -181,6 +192,13 @@ export function TrackContextMenu({
           onOpenChange={setShareOpen}
           itemIds={[song.id]}
           defaultDescription={`${song.artist ?? ''} - ${song.title}`}
+        />
+      )}
+      {editOpen && (
+        <EditMetadataDialog
+          open={editOpen}
+          onOpenChange={setEditOpen}
+          songs={[song]}
         />
       )}
     </>

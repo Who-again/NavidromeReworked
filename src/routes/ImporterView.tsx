@@ -133,8 +133,8 @@ const CHECKBOX_OPTIONS: {
   },
   {
     key: 'preferSourceMetadata',
-    label: 'Keep Original Album & Artist',
-    hint: "Preserve YouTube Music's real album & artist tags (fixes LRCGET / lyrics matching)",
+    label: 'Keep Original YouTube Music Tags',
+    hint: "Preserve YouTube Music's real title, artist & album tags (fixes mixed-up playlist tags & LRCGET)",
   },
   {
     key: 'embedThumbnail',

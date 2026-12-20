@@ -6,11 +6,88 @@ import type { ReplayGainMode } from '@/lib/audio/replayGain';
 import { registerSessionResetListener } from '@/stores/authStore';
 
 export type RepeatMode = 'off' | 'all' | 'one';
-export type RightPanelTab = 'queue' | 'lyrics' | 'details' | null;
+export type RightPanelTab = 'queue' | 'lyrics' | 'details' | 'history' | null;
+export type SleepTimerMode = 'off' | 'duration' | 'endOfTrack' | 'endOfAlbum';
+
+export interface SleepTimerState {
+  mode: SleepTimerMode;
+  endsAt: number | null;
+}
+
+export interface LocalHistoryEntry {
+  song: SubsonicSong;
+  playedAt: string;
+}
+
+export interface AbLoopState {
+  a: number | null;
+  b: number | null;
+}
 
 const VALID_REPEAT_MODES = new Set<RepeatMode>(['off', 'all', 'one']);
 const VALID_REPLAY_GAIN_MODES = new Set<ReplayGainMode>(['off', 'track', 'album']);
-const VALID_RIGHT_PANEL_TABS = new Set<Exclude<RightPanelTab, null>>(['queue', 'lyrics', 'details']);
+const VALID_RIGHT_PANEL_TABS = new Set<Exclude<RightPanelTab, null>>([
+  'queue',
+  'lyrics',
+  'details',
+  'history',
+]);
+const VALID_SLEEP_TIMER_MODES = new Set<SleepTimerMode>([
+  'off',
+  'duration',
+  'endOfTrack',
+  'endOfAlbum',
+]);
+const MAX_LOCAL_HISTORY = 100;
+const MIN_CROSSFADE_SECONDS = 0;
+const MAX_CROSSFADE_SECONDS = 12;
+const MIN_PLAYBACK_RATE = 0.5;
+const MAX_PLAYBACK_RATE = 2.0;
+const EMPTY_AB_LOOP: AbLoopState = { a: null, b: null };
+const OFF_SLEEP_TIMER: SleepTimerState = { mode: 'off', endsAt: null };
+
+function clampCrossfade(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
+  return Math.max(MIN_CROSSFADE_SECONDS, Math.min(MAX_CROSSFADE_SECONDS, seconds));
+}
+
+function clampPlaybackRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1;
+  return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, rate));
+}
+
+function pushLocalHistory(
+  history: LocalHistoryEntry[],
+  song: SubsonicSong,
+): LocalHistoryEntry[] {
+  return [{ song, playedAt: new Date().toISOString() }, ...history].slice(0, MAX_LOCAL_HISTORY);
+}
+
+function sanitizeLocalHistory(input: unknown): LocalHistoryEntry[] {
+  if (!Array.isArray(input)) return [];
+  const out: LocalHistoryEntry[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Partial<LocalHistoryEntry>;
+    if (
+      entry.song &&
+      typeof entry.song === 'object' &&
+      typeof entry.song.id === 'string' &&
+      typeof entry.song.title === 'string' &&
+      typeof entry.playedAt === 'string'
+    ) {
+      out.push({ song: entry.song, playedAt: entry.playedAt });
+      if (out.length >= MAX_LOCAL_HISTORY) break;
+    }
+  }
+  return out;
+}
+
+function sameAlbum(a: SubsonicSong, b: SubsonicSong): boolean {
+  if (a.albumId && b.albumId) return a.albumId === b.albumId;
+  if (a.album && b.album) return a.album === b.album && a.artist === b.artist;
+  return false;
+}
 
 interface PlayerState {
   queue: SubsonicSong[];
@@ -29,6 +106,12 @@ interface PlayerState {
   streamQuality: StreamQualityId;
   replayGainMode: ReplayGainMode;
   replayGainPreAmp: number;
+  crossfadeSeconds: number;
+  smartAlbumCrossfade: boolean;
+  playbackRate: number;
+  abLoop: AbLoopState;
+  sleepTimer: SleepTimerState;
+  localHistory: LocalHistoryEntry[];
   rightPanelTab: RightPanelTab;
   fullscreenOpen: boolean;
   playerPinned: boolean;
@@ -55,6 +138,14 @@ interface PlayerState {
   setStreamQuality: (quality: StreamQualityId) => void;
   setReplayGainMode: (mode: ReplayGainMode) => void;
   setReplayGainPreAmp: (db: number) => void;
+  setCrossfadeSeconds: (seconds: number) => void;
+  setSmartAlbumCrossfade: (enabled: boolean) => void;
+  setPlaybackRate: (rate: number) => void;
+  setAbLoopA: (seconds: number | null) => void;
+  setAbLoopB: (seconds: number | null) => void;
+  clearAbLoop: () => void;
+  setSleepTimer: (mode: SleepTimerMode, durationMinutes?: number) => void;
+  cancelSleepTimer: () => void;
   resetPlaybackSettings: () => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
   toggleRightPanelTab: (tab: Exclude<RightPanelTab, null>) => void;
@@ -62,6 +153,8 @@ interface PlayerState {
   togglePlayerPinned: () => void;
   bumpPlayerPeek: () => void;
   patchTrackMetadata: (songId: string, patch: Partial<Pick<SubsonicSong, 'starred' | 'userRating'>>) => void;
+  patchTrackDetails: (songId: string, patch: Partial<SubsonicSong>) => void;
+  clearLocalHistory: () => void;
 }
 
 function shuffleArray<T>(items: T[]): T[] {
@@ -134,6 +227,12 @@ export const usePlayerStore = create<PlayerState>()(
       streamQuality: 'raw',
       replayGainMode: 'track',
       replayGainPreAmp: 0,
+      crossfadeSeconds: 0,
+      smartAlbumCrossfade: true,
+      playbackRate: 1,
+      abLoop: { ...EMPTY_AB_LOOP },
+      sleepTimer: { ...OFF_SLEEP_TIMER },
+      localHistory: [],
       rightPanelTab: 'queue',
       fullscreenOpen: false,
       playerPinned: false,
@@ -160,6 +259,8 @@ export const usePlayerStore = create<PlayerState>()(
           radioStation: null,
           currentTime: 0,
           duration: selected.duration ?? 0,
+          abLoop: { ...EMPTY_AB_LOOP },
+          localHistory: pushLocalHistory(state.localHistory, selected),
           playerPeekNonce: state.playerPeekNonce + 1,
         }));
         playerEngine.playSong(selected, true);
@@ -179,6 +280,8 @@ export const usePlayerStore = create<PlayerState>()(
           radioStation: null,
           currentTime: 0,
           duration: track.duration ?? 0,
+          abLoop: { ...EMPTY_AB_LOOP },
+          localHistory: pushLocalHistory(state.localHistory, track),
           playerPeekNonce: state.playerPeekNonce + 1,
         }));
         playerEngine.playSong(track, true);
@@ -267,7 +370,7 @@ export const usePlayerStore = create<PlayerState>()(
         if (index === currentIndex) {
           const nextIndex = Math.min(currentIndex, updated.length - 1);
           const nextTrack = updated[nextIndex];
-          set({
+          set((state) => ({
             queue: updated,
             originalQueue: nextOriginal,
             currentIndex: nextIndex,
@@ -275,7 +378,11 @@ export const usePlayerStore = create<PlayerState>()(
             radioStation: null,
             currentTime: 0,
             duration: nextTrack.duration ?? 0,
-          });
+            abLoop: { ...EMPTY_AB_LOOP },
+            localHistory: isPlaying
+              ? pushLocalHistory(state.localHistory, nextTrack)
+              : state.localHistory,
+          }));
           playerEngine.playSong(nextTrack, isPlaying);
           return;
         }
@@ -320,6 +427,8 @@ export const usePlayerStore = create<PlayerState>()(
           isPlaying: false,
           currentTime: 0,
           duration: 0,
+          abLoop: { ...EMPTY_AB_LOOP },
+          sleepTimer: { ...OFF_SLEEP_TIMER },
         });
       },
 
@@ -331,6 +440,7 @@ export const usePlayerStore = create<PlayerState>()(
           fullscreenOpen: false,
           currentTime: 0,
           duration: 0,
+          abLoop: { ...EMPTY_AB_LOOP },
           playerPeekNonce: state.playerPeekNonce + 1,
         }));
         playerEngine.playRadio(station);
@@ -359,6 +469,8 @@ export const usePlayerStore = create<PlayerState>()(
           radioStation: null,
           currentTime: 0,
           duration: track.duration ?? 0,
+          abLoop: { ...EMPTY_AB_LOOP },
+          localHistory: pushLocalHistory(state.localHistory, track),
           playerPeekNonce: state.playerPeekNonce + 1,
         }));
         playerEngine.playSong(track, true);
@@ -382,6 +494,8 @@ export const usePlayerStore = create<PlayerState>()(
           radioStation: null,
           currentTime: 0,
           duration: track.duration ?? 0,
+          abLoop: { ...EMPTY_AB_LOOP },
+          localHistory: pushLocalHistory(state.localHistory, track),
           playerPeekNonce: state.playerPeekNonce + 1,
         }));
         playerEngine.playSong(track, true);
@@ -457,11 +571,85 @@ export const usePlayerStore = create<PlayerState>()(
         playerEngine.setReplayGain(get().replayGainMode, clamped);
       },
 
+      setCrossfadeSeconds: (seconds) => {
+        set({ crossfadeSeconds: clampCrossfade(seconds) });
+      },
+
+      setSmartAlbumCrossfade: (enabled) => {
+        set({ smartAlbumCrossfade: Boolean(enabled) });
+      },
+
+      setPlaybackRate: (rate) => {
+        set({ playbackRate: clampPlaybackRate(rate) });
+      },
+
+      setAbLoopA: (seconds) => {
+        set((state) => {
+          if (seconds === null) {
+            return { abLoop: { ...state.abLoop, a: null } };
+          }
+          if (!Number.isFinite(seconds)) return state;
+          const maxDuration = state.duration > 0 ? state.duration : seconds;
+          const nextA = Math.max(0, Math.min(seconds, maxDuration));
+          const nextB =
+            state.abLoop.b !== null && nextA >= state.abLoop.b ? null : state.abLoop.b;
+          return { abLoop: { a: nextA, b: nextB } };
+        });
+      },
+
+      setAbLoopB: (seconds) => {
+        set((state) => {
+          if (seconds === null) {
+            return { abLoop: { ...state.abLoop, b: null } };
+          }
+          if (!Number.isFinite(seconds)) return state;
+          const maxDuration = state.duration > 0 ? state.duration : seconds;
+          const nextB = Math.max(0, Math.min(seconds, maxDuration));
+          if (state.abLoop.a !== null && nextB <= state.abLoop.a) {
+            return state;
+          }
+          return { abLoop: { a: state.abLoop.a, b: nextB } };
+        });
+      },
+
+      clearAbLoop: () => {
+        set({ abLoop: { ...EMPTY_AB_LOOP } });
+      },
+
+      setSleepTimer: (mode, durationMinutes) => {
+        if (!VALID_SLEEP_TIMER_MODES.has(mode) || mode === 'off') {
+          set({ sleepTimer: { ...OFF_SLEEP_TIMER } });
+          return;
+        }
+        if (mode === 'duration') {
+          const mins = durationMinutes === undefined ? 30 : durationMinutes;
+          if (!Number.isFinite(mins) || mins <= 0) {
+            set({ sleepTimer: { ...OFF_SLEEP_TIMER } });
+            return;
+          }
+          set({
+            sleepTimer: {
+              mode: 'duration',
+              endsAt: Date.now() + Math.round(mins * 60_000),
+            },
+          });
+          return;
+        }
+        set({ sleepTimer: { mode, endsAt: null } });
+      },
+
+      cancelSleepTimer: () => {
+        set({ sleepTimer: { ...OFF_SLEEP_TIMER } });
+      },
+
       resetPlaybackSettings: () => {
         set({
           streamQuality: 'raw',
           replayGainMode: 'track',
           replayGainPreAmp: 0,
+          crossfadeSeconds: 0,
+          smartAlbumCrossfade: true,
+          playbackRate: 1,
         });
         playerEngine.setStreamQuality('raw');
         playerEngine.setReplayGain('track', 0);
@@ -493,6 +681,22 @@ export const usePlayerStore = create<PlayerState>()(
           originalQueue: state.originalQueue.map((t) => (t.id === songId ? { ...t, ...patch } : t)),
         }));
       },
+
+      patchTrackDetails: (songId, patch) => {
+        set((state) => ({
+          currentTrack:
+            state.currentTrack?.id === songId ? { ...state.currentTrack, ...patch } : state.currentTrack,
+          queue: state.queue.map((t) => (t.id === songId ? { ...t, ...patch } : t)),
+          originalQueue: state.originalQueue.map((t) => (t.id === songId ? { ...t, ...patch } : t)),
+          localHistory: state.localHistory.map((entry) =>
+            entry.song.id === songId ? { ...entry, song: { ...entry.song, ...patch } } : entry,
+          ),
+        }));
+      },
+
+      clearLocalHistory: () => {
+        set({ localHistory: [] });
+      },
     }),
     {
       name: 'navidrome-reworked-player-v1',
@@ -503,6 +707,10 @@ export const usePlayerStore = create<PlayerState>()(
         streamQuality: state.streamQuality,
         replayGainMode: state.replayGainMode,
         replayGainPreAmp: state.replayGainPreAmp,
+        crossfadeSeconds: state.crossfadeSeconds,
+        smartAlbumCrossfade: state.smartAlbumCrossfade,
+        playbackRate: state.playbackRate,
+        localHistory: state.localHistory,
         rightPanelTab: state.rightPanelTab,
         playerPinned: state.playerPinned,
       }),
@@ -524,6 +732,30 @@ export const usePlayerStore = create<PlayerState>()(
             : typeof raw.replayGainPreAmp === 'number' && Number.isFinite(raw.replayGainPreAmp)
               ? Math.max(-15, Math.min(15, raw.replayGainPreAmp))
               : 0;
+
+        const crossfadeSeconds =
+          raw.crossfadeSeconds === undefined
+            ? currentState.crossfadeSeconds
+            : typeof raw.crossfadeSeconds === 'number'
+              ? clampCrossfade(raw.crossfadeSeconds)
+              : 0;
+
+        const smartAlbumCrossfade =
+          typeof raw.smartAlbumCrossfade === 'boolean'
+            ? raw.smartAlbumCrossfade
+            : currentState.smartAlbumCrossfade;
+
+        const playbackRate =
+          raw.playbackRate === undefined
+            ? currentState.playbackRate
+            : typeof raw.playbackRate === 'number'
+              ? clampPlaybackRate(raw.playbackRate)
+              : 1;
+
+        const localHistory =
+          raw.localHistory === undefined
+            ? currentState.localHistory
+            : sanitizeLocalHistory(raw.localHistory);
 
         const repeat =
           raw.repeat === undefined
@@ -568,8 +800,14 @@ export const usePlayerStore = create<PlayerState>()(
           streamQuality,
           replayGainMode,
           replayGainPreAmp,
+          crossfadeSeconds,
+          smartAlbumCrossfade,
+          playbackRate,
+          localHistory,
           rightPanelTab,
           playerPinned,
+          abLoop: { ...EMPTY_AB_LOOP },
+          sleepTimer: { ...OFF_SLEEP_TIMER },
         };
       },
     },
@@ -589,6 +827,24 @@ playerEngine.bindCallbacks({
   onEnded: () => {
     const state = usePlayerStore.getState();
     if (state.radioStation) return;
+    if (state.sleepTimer.mode === 'endOfTrack') {
+      playerEngine.pause();
+      usePlayerStore.setState({ isPlaying: false, sleepTimer: { ...OFF_SLEEP_TIMER } });
+      return;
+    }
+    if (state.sleepTimer.mode === 'endOfAlbum') {
+      const nextTrack =
+        state.currentIndex + 1 < state.queue.length
+          ? state.queue[state.currentIndex + 1]
+          : state.repeat === 'all' && state.queue.length > 0
+            ? state.queue[0]
+            : null;
+      if (!state.currentTrack || !nextTrack || !sameAlbum(state.currentTrack, nextTrack)) {
+        playerEngine.pause();
+        usePlayerStore.setState({ isPlaying: false, sleepTimer: { ...OFF_SLEEP_TIMER } });
+        return;
+      }
+    }
     if (state.repeat === 'one' && state.currentTrack) {
       playerEngine.playSong(state.currentTrack, true);
     } else {
@@ -612,5 +868,7 @@ playerEngine.setReplayGain(initial.replayGainMode, initial.replayGainPreAmp);
 playerEngine.setStreamQuality(initial.streamQuality);
 
 registerSessionResetListener(() => {
-  usePlayerStore.getState().clearQueue();
+  const state = usePlayerStore.getState();
+  state.clearQueue();
+  state.clearLocalHistory();
 });

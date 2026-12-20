@@ -27,6 +27,31 @@ vi.mock('@/stores/authStore', () => ({
   },
 }));
 
+vi.mock('@/stores/playerStore', () => ({
+  usePlayerStore: {
+    getState: () => ({
+      crossfadeSeconds: 0,
+      smartAlbumCrossfade: true,
+      playbackRate: 1,
+      abLoop: { a: null, b: null },
+      sleepTimer: { mode: 'off', endsAt: null },
+      cancelSleepTimer: vi.fn(),
+    }),
+    subscribe: () => () => {},
+  },
+}));
+
+vi.mock('@/stores/settingsStore', () => ({
+  useSettingsStore: {
+    getState: () => ({
+      eqEnabled: false,
+      eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      eqPreAmp: 0,
+    }),
+    subscribe: () => () => {},
+  },
+}));
+
 class FakeAudioElement extends EventTarget {
   crossOrigin: string | null = null;
   preload = 'auto';

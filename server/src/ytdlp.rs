@@ -10,15 +10,15 @@ use lofty::tag::ItemKey;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::artist_art::{ArtistArtService, CapturedChannelMeta};
 use crate::db::{deterministic_id, now_iso};
 use crate::metadata::{
-    build_ytdlp_args_with_nonce, classify_youtube_url, clean_playlist_album_title,
-    clean_uploader_name, clean_youtube_metadata_with_opts, is_specific_topic_channel,
+    build_ytdlp_args_with_nonce_and_cookies, classify_youtube_url, clean_playlist_album_title,
+    clean_uploader_name, clean_youtube_metadata_with_creators, is_specific_topic_channel,
     resolve_output_directory, sanitize_path_segment, YouTubeUrlInfo, YtdlpMetadataOverrides,
     YtdlpPresetOptions,
 };
@@ -118,6 +118,721 @@ pub struct DownloadJob {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct YtdlpCookiesStatus {
+    pub configured: bool,
+    pub source: String,
+    pub encrypted: bool,
+    pub size_bytes: u64,
+    pub cookie_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+const MAX_COOKIES_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn validate_netscape_cookies(raw: &str) -> Result<usize, String> {
+    if raw.len() > MAX_COOKIES_BYTES {
+        return Err("Cookies file exceeds maximum size of 2 MiB".to_string());
+    }
+    if raw.trim().is_empty() {
+        return Err("Cookies content cannot be empty".to_string());
+    }
+    let mut valid_rows = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Standard Netscape format allows "#HttpOnly_" prefix on cookie lines
+        let effective = trimmed
+            .strip_prefix("#HttpOnly_")
+            .or_else(|| trimmed.strip_prefix("#httponly_"))
+            .unwrap_or(trimmed);
+        if effective.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = effective.split('\t').collect();
+        if cols.len() >= 7 && !cols[0].is_empty() && !cols[5].is_empty() {
+            valid_rows += 1;
+        }
+    }
+    if valid_rows == 0 {
+        return Err(
+            "Invalid Netscape cookies.txt format: expected at least one tab-separated 7-column cookie row"
+                .to_string(),
+        );
+    }
+    Ok(valid_rows)
+}
+
+pub fn is_ytdlp_exit_success(code: i32, has_detected_path: bool, archive_skipped: bool) -> bool {
+    code == 0 || (code == 101 && (has_detected_path || archive_skipped))
+}
+
+fn format_ytdlp_error(code: i32, stderr_lines: Vec<String>) -> String {
+    let mut seen = HashSet::new();
+    let deduped: Vec<String> = stderr_lines
+        .into_iter()
+        .filter(|line| seen.insert(line.clone()))
+        .collect();
+    let base = if deduped.is_empty() {
+        format!("yt-dlp exited with {code}")
+    } else {
+        let start = deduped.len().saturating_sub(3);
+        deduped[start..].join(" ")
+    };
+    let lower = base.to_ascii_lowercase();
+    if lower.contains("sign in to confirm") || lower.contains("not a bot") {
+        format!(
+            "{base} — Upload a Netscape cookies.txt in Admin → Maintenance & System (or reduce Max Concurrent Downloads)."
+        )
+    } else if lower.contains("requested format is not available") {
+        format!(
+            "{base} — Ensure Deno (or Node.js 22+) is installed for YouTube JS challenge solving and rebuild/update the server container if running in Docker."
+        )
+    } else {
+        base
+    }
+}
+
+fn is_unavailable_youtube_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("sign in to confirm")
+        || lower.contains("not a bot")
+        || lower.contains("try again later")
+        || lower.contains("rate-limited")
+        || lower.contains("requested format is not available")
+        || lower.contains("timed out")
+        || lower.contains("http error 429")
+        || lower.contains("http error 403")
+    {
+        return false;
+    }
+    lower.contains("video unavailable")
+        || lower.contains("this video is not available")
+        || lower.contains("this video is no longer available")
+        || lower.contains("this video has been removed")
+        || lower.contains("this video is private")
+}
+
+fn is_valid_youtube_video_id(id: &str) -> bool {
+    (6..=20).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let candidate = if host == "youtu.be" {
+        parsed
+            .path_segments()?
+            .find(|s| !s.is_empty())
+            .map(str::to_string)?
+    } else if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+    ) {
+        if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v") {
+            v.into_owned()
+        } else {
+            let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+            if segs.len() >= 2 && (segs[0] == "shorts" || segs[0] == "embed") {
+                segs[1].to_string()
+            } else {
+                return None;
+            }
+        }
+    } else {
+        return None;
+    };
+
+    if is_valid_youtube_video_id(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn parse_duration_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let mut total = 0u64;
+    for part in parts {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = part.parse::<u64>().ok()?;
+        total = total.checked_mul(60)?.checked_add(n)?;
+    }
+    Some(total)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct YtmTrackInfo {
+    title: String,
+    artist: Option<String>,
+    duration_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct YtmSearchSong {
+    video_id: String,
+    title: String,
+    artist: String,
+    duration_secs: Option<u64>,
+}
+
+fn join_ytm_runs(val: &serde_json::Value) -> String {
+    val.get("runs")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn find_first_object_by_key<'a>(
+    val: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
+            }
+            for v in map.values() {
+                if let Some(found) = find_first_object_by_key(v, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = find_first_object_by_key(v, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_objects_by_key<'a>(
+    val: &'a serde_json::Value,
+    key: &str,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                out.push(found);
+            }
+            for v in map.values() {
+                collect_objects_by_key(v, key, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_objects_by_key(v, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_ytm_next_track_info(resp: &serde_json::Value) -> Option<YtmTrackInfo> {
+    let panel = find_first_object_by_key(resp, "playlistPanelVideoRenderer")?;
+    let title = panel.get("title").map(join_ytm_runs).unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+
+    let short_artist = panel
+        .get("shortBylineText")
+        .map(join_ytm_runs)
+        .filter(|s| !s.is_empty());
+    let long_artist = panel
+        .get("longBylineText")
+        .and_then(|v| v.get("runs"))
+        .and_then(|r| r.as_array())
+        .map(|runs| {
+            let mut acc = String::new();
+            for run in runs {
+                if let Some(text) = run.get("text").and_then(|t| t.as_str()) {
+                    if text.contains('•') {
+                        break;
+                    }
+                    acc.push_str(text);
+                }
+            }
+            acc.trim().to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    let duration_secs = panel
+        .get("lengthText")
+        .map(join_ytm_runs)
+        .and_then(|s| parse_duration_str(&s));
+
+    Some(YtmTrackInfo {
+        title,
+        artist: short_artist.or(long_artist),
+        duration_secs,
+    })
+}
+
+fn parse_ytm_search_candidates(resp: &serde_json::Value) -> Vec<YtmSearchSong> {
+    let mut renderers = Vec::new();
+    collect_objects_by_key(resp, "musicResponsiveListItemRenderer", &mut renderers);
+    let mut out = Vec::new();
+    for item in renderers {
+        let video_id = item
+            .pointer("/playlistItemData/videoId")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                item.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|id| is_valid_youtube_video_id(id));
+        let Some(video_id) = video_id else {
+            continue;
+        };
+
+        let Some(cols) = item.get("flexColumns").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let title = cols
+            .first()
+            .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+            .map(join_ytm_runs)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+
+        let subtitle = cols
+            .get(1)
+            .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+            .map(join_ytm_runs)
+            .unwrap_or_default();
+        let segments: Vec<&str> = subtitle
+            .split('•')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let artist = if let Some(&first) = segments.first() {
+            if matches!(
+                first.to_ascii_lowercase().as_str(),
+                "song" | "video" | "single" | "ep" | "album"
+            ) {
+                segments.get(1).copied().unwrap_or("")
+            } else {
+                first
+            }
+        } else {
+            ""
+        }
+        .to_string();
+        let duration_secs = segments.iter().rev().find_map(|s| parse_duration_str(s));
+
+        out.push(YtmSearchSong {
+            video_id: video_id.to_string(),
+            title,
+            artist,
+            duration_secs,
+        });
+    }
+    out
+}
+
+fn normalize_title_tokens(raw: &str) -> HashSet<String> {
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty() && *t != "x")
+        .map(str::to_string)
+        .collect()
+}
+
+fn extract_version_flags(raw: &str) -> HashSet<&'static str> {
+    const MODIFIERS: &[&str] = &[
+        "slowed",
+        "sped up",
+        "speed up",
+        "nightcore",
+        "daycore",
+        "instrumental",
+        "karaoke",
+        "acapella",
+        "a cappella",
+        "8d",
+        "1 hour",
+        "remix",
+        "live",
+        "acoustic",
+        "unplugged",
+        "reverb",
+        "bass boosted",
+    ];
+    let normalized = format!(
+        " {} ",
+        raw.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    MODIFIERS
+        .iter()
+        .copied()
+        .filter(|m| normalized.contains(&format!(" {m} ")))
+        .collect()
+}
+
+fn normalize_artist_key(raw: &str) -> String {
+    let cleaned = clean_uploader_name(Some(raw));
+    cleaned
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_artist_parts(raw: &str) -> Vec<String> {
+    let lowered = raw.to_lowercase();
+    let replaced = lowered
+        .replace(" feat. ", ",")
+        .replace(" feat ", ",")
+        .replace(" ft. ", ",")
+        .replace(" ft ", ",")
+        .replace(" & ", ",")
+        .replace(" x ", ",")
+        .replace(" × ", ",");
+    replaced
+        .split(',')
+        .map(normalize_artist_key)
+        .filter(|s| s.chars().count() >= 2)
+        .collect()
+}
+
+fn ytm_artist_matches(target_artist: &str, cand_artist: &str) -> bool {
+    let t_key = normalize_artist_key(target_artist);
+    let c_key = normalize_artist_key(cand_artist);
+    if t_key.chars().count() < 2 || c_key.chars().count() < 2 {
+        return false;
+    }
+    if t_key == c_key || t_key.contains(&c_key) || c_key.contains(&t_key) {
+        return true;
+    }
+    let t_parts = split_artist_parts(target_artist);
+    let c_parts = split_artist_parts(cand_artist);
+    t_parts.iter().any(|tp| c_parts.iter().any(|cp| tp == cp))
+}
+
+fn pick_best_ytm_replacement(
+    failed_video_id: &str,
+    target: &YtmTrackInfo,
+    candidates: &[YtmSearchSong],
+) -> Option<String> {
+    let trimmed_title = target.title.trim();
+    if trimmed_title.is_empty()
+        || trimmed_title.eq_ignore_ascii_case("untitled")
+        || trimmed_title.eq_ignore_ascii_case("untitled track")
+        || trimmed_title.eq_ignore_ascii_case("[deleted video]")
+        || trimmed_title.eq_ignore_ascii_case("[private video]")
+    {
+        return None;
+    }
+
+    let target_tokens = normalize_title_tokens(trimmed_title);
+    if target_tokens.is_empty() {
+        return None;
+    }
+    let target_flags = extract_version_flags(trimmed_title);
+    let target_artist = target
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("Unknown Artist"));
+
+    let mut best: Option<(f64, String)> = None;
+    for cand in candidates {
+        if cand.video_id.is_empty() || cand.video_id == failed_video_id {
+            continue;
+        }
+        let cand_flags = extract_version_flags(&cand.title);
+        if cand_flags != target_flags {
+            continue;
+        }
+        let cand_tokens = normalize_title_tokens(&cand.title);
+        if cand_tokens.is_empty() {
+            continue;
+        }
+        let intersection = target_tokens.intersection(&cand_tokens).count();
+        let denom = target_tokens.len().max(cand_tokens.len()).max(1);
+        let title_sim = intersection as f64 / denom as f64;
+
+        if let Some(t_art) = target_artist {
+            if !ytm_artist_matches(t_art, &cand.artist) {
+                continue;
+            }
+            if title_sim < 0.65 {
+                continue;
+            }
+        } else if title_sim < 0.85 {
+            continue;
+        }
+
+        let mut duration_bonus = 0.0;
+        if let (Some(t_dur), Some(c_dur)) = (target.duration_secs, cand.duration_secs) {
+            let diff = t_dur.abs_diff(c_dur);
+            if diff > 45 {
+                continue;
+            }
+            duration_bonus = (45 - diff) as f64 / 45.0 * 0.25;
+        }
+
+        let score = title_sim * 100.0 + duration_bonus * 10.0;
+        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, cand.video_id.clone()));
+        }
+    }
+
+    best.map(|(_, id)| id)
+}
+
+async fn resolve_youtube_music_replacement(
+    failed_url: &str,
+    fallback_title: &str,
+    fallback_artist: &str,
+) -> Option<(String, String)> {
+    let failed_id = extract_youtube_video_id(failed_url)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+
+    let context = serde_json::json!({
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20260101.01.00",
+            "hl": "en",
+            "gl": "US"
+        }
+    });
+
+    let next_info = match client
+        .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
+        .header("Origin", "https://music.youtube.com")
+        .header("Referer", "https://music.youtube.com/")
+        .header("User-Agent", "Mozilla/5.0")
+        .json(&serde_json::json!({
+            "context": context,
+            "videoId": failed_id,
+            "isAudioOnly": true
+        }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| parse_ytm_next_track_info(&v)),
+        _ => None,
+    };
+
+    let clean_fb_artist = {
+        let t = fallback_artist.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("Unknown Artist") {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    let target = match next_info {
+        Some(mut info) => {
+            if info.artist.is_none() {
+                info.artist = clean_fb_artist;
+            }
+            info
+        }
+        None => YtmTrackInfo {
+            title: fallback_title.trim().to_string(),
+            artist: clean_fb_artist,
+            duration_secs: None,
+        },
+    };
+    if target.title.is_empty() {
+        return None;
+    }
+
+    let query = match target.artist.as_deref() {
+        Some(artist) => format!("{artist} {}", target.title),
+        None => target.title.clone(),
+    };
+
+    let search_resp = client
+        .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("Origin", "https://music.youtube.com")
+        .header("Referer", "https://music.youtube.com/")
+        .header("User-Agent", "Mozilla/5.0")
+        .json(&serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20260101.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": query,
+            "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !search_resp.status().is_success() {
+        return None;
+    }
+    let search_json = search_resp.json::<serde_json::Value>().await.ok()?;
+    let candidates = parse_ytm_search_candidates(&search_json);
+    let best_id = pick_best_ytm_replacement(&failed_id, &target, &candidates)?;
+    Some((
+        format!("https://music.youtube.com/watch?v={best_id}"),
+        failed_id,
+    ))
+}
+
+fn secure_remove_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let max_wipe = (MAX_COOKIES_BYTES.max(16 * 1024 * 1024)) as u64;
+    let wipe_len = meta.len().min(max_wipe);
+    if wipe_len > 0 {
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+            use std::io::Write;
+            let zeros = [0u8; 8192];
+            let mut remaining = wipe_len as usize;
+            while remaining > 0 {
+                let n = remaining.min(zeros.len());
+                if file.write_all(&zeros[..n]).is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+            let _ = file.sync_all();
+        }
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+fn write_atomic_0600(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create cookies directory: {e}"))?;
+    }
+    let tmp = target.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Failed to create temp cookies file: {e}"))?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = secure_remove_file(&tmp);
+        return Err(format!("Failed to write cookies file: {e}"));
+    }
+    let _ = file.sync_all();
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = secure_remove_file(&tmp);
+        return Err(format!("Failed to save cookies file: {e}"));
+    }
+    Ok(())
+}
+
+fn write_ephemeral_cookies_file(prefix: &str, plaintext: &[u8]) -> Option<TempCookiesGuard> {
+    use std::io::Write;
+    let mut dirs = Vec::with_capacity(2);
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/dev/shm"));
+    }
+    dirs.push(std::env::temp_dir());
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let candidate = dir.join(format!(".nr-ytc-{prefix}-{}.txt", Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(mut file) = opts.open(&candidate) else {
+            continue;
+        };
+        if file.write_all(plaintext).is_err() {
+            drop(file);
+            let _ = secure_remove_file(&candidate);
+            continue;
+        }
+        drop(file);
+        return Some(TempCookiesGuard(candidate));
+    }
+    None
+}
+
+pub(crate) struct TempCookiesGuard(PathBuf);
+
+impl TempCookiesGuard {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempCookiesGuard {
+    fn drop(&mut self) {
+        let _ = secure_remove_file(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct YtdlpSystemStatus {
     pub ytdlp_available: bool,
     pub ytdlp_version: Option<String>,
@@ -150,6 +865,8 @@ struct RawYtdlpItem {
     title: Option<String>,
     uploader: Option<String>,
     channel: Option<String>,
+    #[serde(default)]
+    creators: Option<Vec<String>>,
     artist: Option<String>,
     album_artist: Option<String>,
     album: Option<String>,
@@ -513,6 +1230,29 @@ pub fn parse_download_archive(contents: &str) -> HashSet<(String, String)> {
     entries
 }
 
+async fn write_archive_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent_opt = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent_opt {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed to create archive directory: {e}"))?;
+    }
+    let tmp_name = format!(".tmp-archive-{}", Uuid::new_v4());
+    let tmp_path = match parent_opt {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    if let Err(e) = tokio::fs::write(&tmp_path, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("Failed to write temp archive file: {e}"));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("Failed to commit download archive: {e}"));
+    }
+    Ok(())
+}
+
 pub fn load_download_archive(archive_path: &Path) -> HashSet<(String, String)> {
     let Ok(contents) = std::fs::read_to_string(archive_path) else {
         return HashSet::new();
@@ -583,8 +1323,14 @@ fn map_raw_item(
         .map(str::to_string);
 
     let album_hint = non_empty_str(item.album.as_deref()).or(fallback_album);
-    let cleaned =
-        clean_youtube_metadata_with_opts(&raw_title, uploader.as_deref(), album_hint, allow_dash_split);
+    let creators = item.creators.as_deref().unwrap_or(&[]);
+    let cleaned = clean_youtube_metadata_with_creators(
+        &raw_title,
+        uploader.as_deref(),
+        album_hint,
+        creators,
+        allow_dash_split,
+    );
     let explicit_album_artist = item
         .album_artist
         .as_deref()
@@ -799,6 +1545,16 @@ pub async fn search_youtube(
     limit: usize,
     archive_path: Option<&Path>,
 ) -> Result<Vec<SearchCandidate>, String> {
+    search_youtube_with_cookies(ytdlp_bin, query, limit, archive_path, None).await
+}
+
+pub async fn search_youtube_with_cookies(
+    ytdlp_bin: &str,
+    query: &str,
+    limit: usize,
+    archive_path: Option<&Path>,
+    cookies_path: Option<&Path>,
+) -> Result<Vec<SearchCandidate>, String> {
     let sanitized = query.trim();
     if sanitized.is_empty() {
         return Ok(Vec::new());
@@ -806,13 +1562,18 @@ pub async fn search_youtube(
 
     let clamped = limit.clamp(1, 20);
     let search_arg = format!("ytsearch{clamped}:{sanitized}");
-    let args = [
+    let cookies_str = cookies_path.map(|p| p.to_string_lossy().into_owned());
+    let mut args = vec![
         search_arg.as_str(),
         "--dump-json",
         "--flat-playlist",
         "--no-warnings",
         "--skip-download",
     ];
+    if let Some(ref c) = cookies_str {
+        args.push("--cookies");
+        args.push(c.as_str());
+    }
 
     let (code, stdout, stderr) =
         run_command_collect(ytdlp_bin, &args, Duration::from_secs(30)).await?;
@@ -882,6 +1643,16 @@ pub async fn inspect_url(
     mode: InspectMode,
     archive_path: Option<&Path>,
 ) -> Result<InspectResult, String> {
+    inspect_url_with_cookies(ytdlp_bin, raw_url, mode, archive_path, None).await
+}
+
+pub async fn inspect_url_with_cookies(
+    ytdlp_bin: &str,
+    raw_url: &str,
+    mode: InspectMode,
+    archive_path: Option<&Path>,
+    cookies_path: Option<&Path>,
+) -> Result<InspectResult, String> {
     let safe_url = validate_safe_remote_url(raw_url).await?;
     let info = classify_youtube_url(&safe_url);
     let effective_mode = match mode {
@@ -898,7 +1669,26 @@ pub async fn inspect_url(
         }
     };
 
-    let args = build_inspect_args(safe_url.as_str(), effective_mode, info.is_auto_mix);
+    let mut args = build_inspect_args(safe_url.as_str(), effective_mode, info.is_auto_mix);
+    {
+        let insert_pos = args.len().saturating_sub(1);
+        for flag in [
+            "ejs:github",
+            "--remote-components",
+            "node",
+            "--js-runtimes",
+            "deno",
+            "--js-runtimes",
+        ] {
+            args.insert(insert_pos, flag);
+        }
+    }
+    let cookies_str = cookies_path.map(|p| p.to_string_lossy().into_owned());
+    if let Some(ref c) = cookies_str {
+        let insert_pos = args.len().saturating_sub(1);
+        args.insert(insert_pos, c.as_str());
+        args.insert(insert_pos, "--cookies");
+    }
     let timeout = if effective_mode == "playlist" && !info.is_auto_mix {
         Duration::from_secs(90)
     } else {
@@ -1090,11 +1880,29 @@ async fn validate_staged_file(
     Ok(canon_staged)
 }
 
+#[cfg(test)]
 async fn finalize_staged_download(
     staged_audio_path: &Path,
     staging_dir: &Path,
     target_dir: &Path,
     write_synced_lyrics: bool,
+) -> Result<PathBuf, String> {
+    finalize_staged_download_with_stem(
+        staged_audio_path,
+        staging_dir,
+        target_dir,
+        write_synced_lyrics,
+        None,
+    )
+    .await
+}
+
+async fn finalize_staged_download_with_stem(
+    staged_audio_path: &Path,
+    staging_dir: &Path,
+    target_dir: &Path,
+    write_synced_lyrics: bool,
+    desired_stem: Option<&str>,
 ) -> Result<PathBuf, String> {
     let canon_staged = validate_staged_file(staged_audio_path, staging_dir).await?;
 
@@ -1104,19 +1912,25 @@ async fn finalize_staged_download(
         None
     };
 
-    let file_name = canon_staged
-        .file_name()
-        .ok_or_else(|| "Downloaded file path has no filename".to_string())?;
-    let stem = canon_staged
+    let orig_stem = canon_staged
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Track".to_string());
+    let stem = desired_stem
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(orig_stem);
     let ext = canon_staged
         .extension()
         .map(|s| s.to_string_lossy().into_owned());
+    let first_name = match ext.as_deref() {
+        Some(e) => format!("{stem}.{e}"),
+        None => stem.clone(),
+    };
 
     let mut dest_audio = None;
-    let first_candidate = target_dir.join(file_name);
+    let first_candidate = target_dir.join(&first_name);
     match move_file_preserving_existing(&canon_staged, &first_candidate).await {
         Ok(()) => dest_audio = Some(first_candidate),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1257,13 +2071,22 @@ fn parse_track_meta_fields(rest: &str) -> CapturedTrackMeta {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTrackTags {
+    pub title: String,
+    pub artist: String,
+    pub album_artist: String,
+    pub album: String,
+}
+
 pub(crate) fn ensure_fallback_tags_with_lofty(
     staged_path: &Path,
+    fallback_title: &str,
     fallback_artist: &str,
     fallback_album_artist: &str,
     fallback_album: &str,
     source_meta: Option<&CapturedTrackMeta>,
-) -> Result<(String, String), String> {
+) -> Result<ResolvedTrackTags, String> {
     let mut tagged = lofty::probe::Probe::open(staged_path)
         .map_err(|e| format!("Failed to open staged audio for tag check: {e}"))?
         .guess_file_type()
@@ -1283,6 +2106,11 @@ pub(crate) fn ensure_fallback_tags_with_lofty(
     }
     .ok_or_else(|| "Staged audio container has no writable tag".to_string())?;
 
+    let existing_title = tag
+        .get_string(&ItemKey::TrackTitle)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let existing_album = tag
         .get_string(&ItemKey::AlbumTitle)
         .map(str::trim)
@@ -1299,35 +2127,81 @@ pub(crate) fn ensure_fallback_tags_with_lofty(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let source_album = existing_album
-        .clone()
-        .or_else(|| source_meta.and_then(|m| m.album.clone()));
-    let source_artist = existing_artist
-        .clone()
-        .or_else(|| source_meta.and_then(|m| m.artist.clone()));
-    let source_album_artist = existing_album_artist
-        .clone()
-        .or_else(|| source_meta.and_then(|m| m.album_artist.clone()));
-
-    let has_real_album = source_album.is_some();
-    let resolved_artist = source_artist.unwrap_or_else(|| fallback_artist.to_string());
-    let resolved_album = source_album.unwrap_or_else(|| fallback_album.to_string());
-    let resolved_album_artist = match source_album_artist {
-        Some(aa) => aa,
-        None if has_real_album => resolved_artist.clone(),
-        None => fallback_album_artist.to_string(),
-    };
+    let (resolved_title, resolved_artist, resolved_album, resolved_album_artist, has_real_album) =
+        if let Some(sm) = source_meta {
+            let title = sm
+                .track
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_title.to_string());
+            let artist = sm
+                .artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_artist.to_string());
+            let real_album = sm
+                .album
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let has_real_album = real_album.is_some();
+            let album = real_album.unwrap_or_else(|| fallback_album.to_string());
+            let album_artist = sm
+                .album_artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if has_real_album {
+                        artist.clone()
+                    } else {
+                        fallback_album_artist.to_string()
+                    }
+                });
+            (title, artist, album, album_artist, has_real_album)
+        } else {
+            let has_real_album = existing_album.is_some();
+            let title = existing_title
+                .clone()
+                .unwrap_or_else(|| fallback_title.to_string());
+            let artist = existing_artist
+                .clone()
+                .unwrap_or_else(|| fallback_artist.to_string());
+            let album = existing_album
+                .clone()
+                .unwrap_or_else(|| fallback_album.to_string());
+            let album_artist = existing_album_artist.clone().unwrap_or_else(|| {
+                if has_real_album {
+                    artist.clone()
+                } else {
+                    fallback_album_artist.to_string()
+                }
+            });
+            (title, artist, album, album_artist, has_real_album)
+        };
 
     let mut dirty = false;
-    if existing_artist.is_none() && !resolved_artist.is_empty() {
+    if !resolved_title.is_empty() && existing_title.as_deref() != Some(resolved_title.as_str()) {
+        tag.insert_text(ItemKey::TrackTitle, resolved_title.clone());
+        dirty = true;
+    }
+    if !resolved_artist.is_empty() && existing_artist.as_deref() != Some(resolved_artist.as_str()) {
         tag.insert_text(ItemKey::TrackArtist, resolved_artist.clone());
         dirty = true;
     }
-    if existing_album.is_none() && !resolved_album.is_empty() {
+    if !resolved_album.is_empty() && existing_album.as_deref() != Some(resolved_album.as_str()) {
         tag.insert_text(ItemKey::AlbumTitle, resolved_album.clone());
         dirty = true;
     }
-    if existing_album_artist.is_none() && !resolved_album_artist.is_empty() {
+    if !resolved_album_artist.is_empty()
+        && existing_album_artist.as_deref() != Some(resolved_album_artist.as_str())
+    {
         tag.insert_text(ItemKey::AlbumArtist, resolved_album_artist.clone());
         dirty = true;
     }
@@ -1345,7 +2219,12 @@ pub(crate) fn ensure_fallback_tags_with_lofty(
             .map_err(|e| format!("Failed to save fallback audio tags: {e}"))?;
     }
 
-    Ok((resolved_album_artist, resolved_album))
+    Ok(ResolvedTrackTags {
+        title: resolved_title,
+        artist: resolved_artist,
+        album_artist: resolved_album_artist,
+        album: resolved_album,
+    })
 }
 
 async fn read_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -1383,10 +2262,14 @@ pub struct YtdlpJobManager {
     jobs: Arc<RwLock<HashMap<String, DownloadJob>>>,
     cancel_senders: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     archive_lock: Arc<Mutex<()>>,
-    semaphore: Arc<Semaphore>,
+    cookies_lock: Arc<Mutex<()>>,
+    concurrency: crate::concurrency::ConcurrencyGate,
     events_tx: broadcast::Sender<JobEvent>,
     music_library_path: PathBuf,
     archive_path: Option<PathBuf>,
+    uploaded_cookies_path: Option<PathBuf>,
+    env_cookies_path: Option<PathBuf>,
+    cookies_secret_key: Option<[u8; 32]>,
     ytdlp_bin: String,
     ffmpeg_bin: String,
     internal_navidrome_url: Option<String>,
@@ -1409,10 +2292,14 @@ impl YtdlpJobManager {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             cancel_senders: Arc::new(Mutex::new(HashMap::new())),
             archive_lock: Arc::new(Mutex::new(())),
-            semaphore: Arc::new(Semaphore::new(2)),
+            cookies_lock: Arc::new(Mutex::new(())),
+            concurrency: crate::concurrency::ConcurrencyGate::new(2),
             events_tx,
             music_library_path,
             archive_path: None,
+            uploaded_cookies_path: None,
+            env_cookies_path: None,
+            cookies_secret_key: None,
             ytdlp_bin,
             ffmpeg_bin,
             internal_navidrome_url,
@@ -1432,8 +2319,386 @@ impl YtdlpJobManager {
         self
     }
 
+    pub fn with_cookies_paths(
+        mut self,
+        uploaded_path: PathBuf,
+        env_path: Option<PathBuf>,
+        secret_key: [u8; 32],
+    ) -> Self {
+        if uploaded_path.file_name().and_then(|n| n.to_str()) == Some("ytdlp-cookies.enc")
+            && !uploaded_path.exists()
+        {
+            if let Some(parent) = uploaded_path.parent() {
+                let legacy_txt = parent.join("ytdlp-cookies.txt");
+                if let Ok(raw) = std::fs::read_to_string(&legacy_txt) {
+                    if !raw.trim().is_empty() {
+                        if let Ok(enc) = crate::auth::encrypt_secret(&secret_key, &raw) {
+                            if write_atomic_0600(&uploaded_path, enc.as_bytes()).is_ok() {
+                                let _ = secure_remove_file(&legacy_txt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.uploaded_cookies_path = Some(uploaded_path);
+        self.env_cookies_path = env_path;
+        self.cookies_secret_key = Some(secret_key);
+        self
+    }
+
+    fn legacy_plaintext_cookies_path(&self) -> Option<PathBuf> {
+        let uploaded = self.uploaded_cookies_path.as_ref()?;
+        if uploaded.file_name().and_then(|n| n.to_str()) == Some("ytdlp-cookies.enc") {
+            return uploaded.parent().map(|p| p.join("ytdlp-cookies.txt"));
+        }
+        None
+    }
+
+    async fn read_active_cookies_locked(&self) -> Option<(String, &'static str, bool, Option<String>)> {
+        if let Some(ref enc_path) = self.uploaded_cookies_path {
+            if !enc_path.exists() {
+                if let (Some(legacy_txt), Some(secret_key)) =
+                    (self.legacy_plaintext_cookies_path(), self.cookies_secret_key)
+                {
+                    if let Ok(raw) = tokio::fs::read_to_string(&legacy_txt).await {
+                        if !raw.trim().is_empty() {
+                            if let Ok(enc) = crate::auth::encrypt_secret(&secret_key, &raw) {
+                                let enc_path_clone = enc_path.clone();
+                                let legacy_clone = legacy_txt.clone();
+                                let migrated = tokio::task::spawn_blocking(move || {
+                                    if write_atomic_0600(&enc_path_clone, enc.as_bytes()).is_ok() {
+                                        let _ = secure_remove_file(&legacy_clone);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if migrated {
+                                    let updated_at = tokio::fs::metadata(enc_path)
+                                        .await
+                                        .ok()
+                                        .and_then(|m| m.modified().ok())
+                                        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                                    return Some((raw, "uploaded", true, updated_at));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(meta) = tokio::fs::metadata(enc_path).await {
+                if meta.is_file() && meta.len() > 0 {
+                    if let (Ok(raw_enc), Some(secret_key)) = (
+                        tokio::fs::read_to_string(enc_path).await,
+                        self.cookies_secret_key,
+                    ) {
+                        if let Ok(plaintext) =
+                            crate::auth::decrypt_secret(&secret_key, raw_enc.trim())
+                        {
+                            let updated_at = meta
+                                .modified()
+                                .ok()
+                                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                            return Some((plaintext, "uploaded", true, updated_at));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref env_path) = self.env_cookies_path {
+            if let Ok(meta) = tokio::fs::metadata(env_path).await {
+                if meta.is_file() && meta.len() > 0 {
+                    if let Ok(raw) = tokio::fs::read_to_string(env_path).await {
+                        let updated_at = meta
+                            .modified()
+                            .ok()
+                            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                        let trimmed = raw.trim();
+                        if trimmed.starts_with("v1:") {
+                            if let Some(secret_key) = self.cookies_secret_key {
+                                if let Ok(plaintext) =
+                                    crate::auth::decrypt_secret(&secret_key, trimmed)
+                                {
+                                    return Some((plaintext, "env", true, updated_at));
+                                }
+                            }
+                        }
+                        return Some((raw, "env", false, updated_at));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn cookies_status(&self) -> YtdlpCookiesStatus {
+        let _guard = self.cookies_lock.lock().await;
+        let Some((plaintext, source, encrypted, updated_at)) =
+            self.read_active_cookies_locked().await
+        else {
+            return YtdlpCookiesStatus {
+                configured: false,
+                source: "none".to_string(),
+                encrypted: false,
+                size_bytes: 0,
+                cookie_lines: 0,
+                updated_at: None,
+            };
+        };
+        let size_bytes = plaintext.len() as u64;
+        let cookie_lines = validate_netscape_cookies(&plaintext).unwrap_or(0);
+        YtdlpCookiesStatus {
+            configured: true,
+            source: source.to_string(),
+            encrypted,
+            size_bytes,
+            cookie_lines,
+            updated_at,
+        }
+    }
+
+    pub async fn save_uploaded_cookies(&self, raw: &str) -> Result<YtdlpCookiesStatus, String> {
+        let cookie_lines = validate_netscape_cookies(raw)?;
+        let Some(ref target) = self.uploaded_cookies_path else {
+            return Err("Uploaded cookies path is not configured".to_string());
+        };
+        let Some(secret_key) = self.cookies_secret_key else {
+            return Err("Cookies encryption key is not configured".to_string());
+        };
+        let encrypted = crate::auth::encrypt_secret(&secret_key, raw)?;
+        let legacy_path = self.legacy_plaintext_cookies_path();
+        let _guard = self.cookies_lock.lock().await;
+        let target_clone = target.clone();
+        let bytes = encrypted.into_bytes();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            write_atomic_0600(&target_clone, &bytes)?;
+            if let Some(legacy) = legacy_path {
+                let _ = secure_remove_file(&legacy);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Cookies save task failed: {e}"))??;
+
+        let size_bytes = raw.len() as u64;
+        Ok(YtdlpCookiesStatus {
+            configured: true,
+            source: "uploaded".to_string(),
+            encrypted: true,
+            size_bytes,
+            cookie_lines,
+            updated_at: Some(now_iso()),
+        })
+    }
+
+    pub async fn clear_uploaded_cookies(&self) -> Result<bool, String> {
+        let Some(ref target) = self.uploaded_cookies_path else {
+            return Ok(false);
+        };
+        let legacy_path = self.legacy_plaintext_cookies_path();
+        let target_clone = target.clone();
+        let _guard = self.cookies_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> bool {
+            let removed_enc = secure_remove_file(&target_clone);
+            let removed_legacy = legacy_path
+                .as_deref()
+                .map(secure_remove_file)
+                .unwrap_or(false);
+            removed_enc || removed_legacy
+        })
+        .await
+        .map_err(|e| format!("Cookies delete task failed: {e}"))
+    }
+
+    pub(crate) async fn prepare_ephemeral_cookies(&self, prefix: &str) -> Option<TempCookiesGuard> {
+        let plaintext = {
+            let _guard = self.cookies_lock.lock().await;
+            let (raw, ..) = self.read_active_cookies_locked().await?;
+            raw
+        };
+        if plaintext.is_empty() {
+            return None;
+        }
+        let prefix_owned = prefix.to_string();
+        tokio::task::spawn_blocking(move || {
+            write_ephemeral_cookies_file(&prefix_owned, plaintext.as_bytes())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn search_with_cookies(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchCandidate>, String> {
+        let guard = self.prepare_ephemeral_cookies("search").await;
+        search_youtube_with_cookies(
+            &self.ytdlp_bin,
+            query,
+            limit,
+            self.archive_path.as_deref(),
+            guard.as_ref().map(TempCookiesGuard::path),
+        )
+        .await
+    }
+
+    pub async fn inspect_with_cookies(
+        &self,
+        raw_url: &str,
+        mode: InspectMode,
+    ) -> Result<InspectResult, String> {
+        let guard = self.prepare_ephemeral_cookies("inspect").await;
+        inspect_url_with_cookies(
+            &self.ytdlp_bin,
+            raw_url,
+            mode,
+            self.archive_path.as_deref(),
+            guard.as_ref().map(TempCookiesGuard::path),
+        )
+        .await
+    }
+
     pub fn archive_path(&self) -> Option<&Path> {
         self.archive_path.as_deref()
+    }
+
+    pub fn set_max_concurrent_downloads(&self, limit: usize) {
+        self.concurrency.set_limit(limit.clamp(1, 8));
+    }
+
+    pub fn download_concurrency_stats(&self) -> (usize, usize) {
+        (self.concurrency.active(), self.concurrency.limit())
+    }
+
+    pub async fn active_and_queued_counts(&self) -> (usize, usize) {
+        let map = self.jobs.read().await;
+        let mut active = 0usize;
+        let mut queued = 0usize;
+        for job in map.values() {
+            match job.status {
+                JobStatus::Downloading | JobStatus::Processing => active += 1,
+                JobStatus::Queued => queued += 1,
+                JobStatus::Completed | JobStatus::Skipped | JobStatus::Failed | JobStatus::Cancelled => {}
+            }
+        }
+        (active, queued)
+    }
+
+    pub async fn cancel_all_active(&self) -> usize {
+        let mut cancelled_ids = Vec::new();
+        let mut cancelled_jobs = Vec::new();
+        let now = now_ms();
+        {
+            let mut map = self.jobs.write().await;
+            for job in map.values_mut() {
+                if matches!(
+                    job.status,
+                    JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
+                ) {
+                    job.status = JobStatus::Cancelled;
+                    job.stage = "Cancelled".to_string();
+                    job.updated_at = now;
+                    cancelled_ids.push(job.id.clone());
+                    cancelled_jobs.push(job.clone());
+                }
+            }
+            if !cancelled_ids.is_empty() {
+                evict_excess_finished_jobs(&mut map, MAX_FINISHED_JOBS);
+            }
+        }
+
+        if !cancelled_ids.is_empty() {
+            let mut senders = self.cancel_senders.lock().await;
+            for id in &cancelled_ids {
+                if let Some(tx) = senders.remove(id) {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        for job in &cancelled_jobs {
+            self.emit_job(job);
+        }
+        cancelled_ids.len()
+    }
+
+    pub async fn read_archive_raw(&self) -> Result<String, String> {
+        let Some(ref path) = self.archive_path else {
+            return Ok(String::new());
+        };
+        let _guard = self.archive_lock.lock().await;
+        match tokio::fs::read_to_string(path).await {
+            Ok(contents) => Ok(contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("Failed to read download archive: {e}")),
+        }
+    }
+
+    pub async fn read_archive_entries(&self) -> Result<Vec<String>, String> {
+        let raw = self.read_archive_raw().await?;
+        Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub async fn remove_archive_entry(&self, entry: &str) -> Result<bool, String> {
+        let target = entry.trim();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let Some(ref path) = self.archive_path else {
+            return Ok(false);
+        };
+        let _guard = self.archive_lock.lock().await;
+        let existing = match tokio::fs::read_to_string(path).await {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("Failed to read download archive: {e}")),
+        };
+
+        let mut removed = false;
+        let mut kept = String::with_capacity(existing.len());
+        for line in existing.lines() {
+            if line.trim() == target {
+                removed = true;
+            } else {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        if !removed {
+            return Ok(false);
+        }
+
+        write_archive_atomic(path, kept.as_bytes()).await?;
+        Ok(true)
+    }
+
+    pub async fn clear_archive(&self) -> Result<usize, String> {
+        let Some(ref path) = self.archive_path else {
+            return Ok(0);
+        };
+        let _guard = self.archive_lock.lock().await;
+        let existing = match tokio::fs::read_to_string(path).await {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("Failed to read download archive: {e}")),
+        };
+        let count = existing
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count();
+        write_archive_atomic(path, b"").await?;
+        Ok(count)
     }
 
     pub async fn system_status(&self) -> YtdlpSystemStatus {
@@ -1760,14 +3025,7 @@ impl YtdlpJobManager {
                 *channel_meta = Some(parsed);
             }
         } else if let Some(rest) = trimmed.strip_prefix(&track_meta_prefix) {
-            let parsed = parse_track_meta_fields(rest);
-            if parsed.track.is_some()
-                || parsed.artist.is_some()
-                || parsed.album.is_some()
-                || parsed.album_artist.is_some()
-            {
-                *track_meta = Some(parsed);
-            }
+            *track_meta = Some(parse_track_meta_fields(rest));
         } else if is_archive_skip_line(trimmed) {
             *archive_skipped = true;
         } else if trimmed.contains("[ExtractAudio]") || trimmed.contains("[ffmpeg]") {
@@ -1821,7 +3079,7 @@ impl YtdlpJobManager {
     }
 
     async fn run_job_task(self, job_id: String) {
-        let Ok(_permit) = self.semaphore.acquire().await else {
+        let Ok(_permit) = self.concurrency.acquire_owned().await else {
             return;
         };
 
@@ -1880,16 +3138,6 @@ impl YtdlpJobManager {
         }
 
         let staging_dir = target_dir.join(format!(".nr-tmp-{job_id}"));
-        if let Err(e) = tokio::fs::create_dir_all(&staging_dir).await {
-            self.update_job_if_active(&job_id, |j| {
-                j.status = JobStatus::Failed;
-                j.stage = "Failed".to_string();
-                j.error = Some(format!("Unable to create staging directory: {e}"));
-            })
-            .await;
-            return;
-        }
-
         let safe_title = sanitize_path_segment(&job_snapshot.title, "Track");
         let escaped_staging = escape_ytdlp_template_literal(&staging_dir.to_string_lossy());
         let escaped_title = escape_ytdlp_template_literal(&safe_title);
@@ -1906,228 +3154,284 @@ impl YtdlpJobManager {
             album_artist: Some(effective_album_artist.to_string()),
             track_number: job_snapshot.track_number,
         };
-        let print_nonce = Uuid::new_v4().simple().to_string();
-        let (temp_archive_path, baseline_archive_lines): (Option<PathBuf>, HashSet<String>) =
-            if job_snapshot.options.skip_duplicates {
-                if let Some(ref real_archive) = self.archive_path {
-                    let _guard = self.archive_lock.lock().await;
-                    if let Some(parent) = real_archive.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                    let temp_arch = staging_dir.join(".nr-archive.txt");
-                    let existing = tokio::fs::read_to_string(real_archive)
-                        .await
-                        .unwrap_or_default();
-                    let _ = tokio::fs::write(&temp_arch, &existing).await;
-                    let baseline: HashSet<String> = existing
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    (Some(temp_arch), baseline)
-                } else {
-                    (None, HashSet::new())
-                }
-            } else {
-                (None, HashSet::new())
-            };
-        let args = build_ytdlp_args_with_nonce(
-            &job_snapshot.url,
-            &output_template,
-            Some(&ffmpeg_bin),
-            &job_snapshot.options,
-            Some(&metadata),
-            temp_archive_path.as_deref(),
-            Some(&print_nonce),
-        );
 
-        if !self
-            .update_job_if_active(&job_id, |j| {
-                j.status = JobStatus::Downloading;
-                j.stage = "Starting download".to_string();
-            })
-            .await
-        {
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            return;
-        }
-
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        self.cancel_senders
-            .lock()
-            .await
-            .insert(job_id.clone(), cancel_tx);
-
-        if self.is_cancelled(&job_id).await {
-            self.cancel_senders.lock().await.remove(&job_id);
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            return;
-        }
-
-        let mut cmd = build_hidden_command(&self.ytdlp_bin);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.as_std_mut().process_group(0);
-        }
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                self.cancel_senders.lock().await.remove(&job_id);
-                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-                self.update_job_if_active(&job_id, |j| {
-                    j.status = JobStatus::Failed;
-                    j.stage = "Failed".to_string();
-                    j.error = Some(format!("Failed to start yt-dlp: {e}"));
-                })
-                .await;
-                return;
-            }
-        };
-
-        let child_pid = child.id();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let stderr_handle = tokio::spawn(async move {
-            let mut collected: VecDeque<String> = VecDeque::with_capacity(MAX_STDERR_LINES);
-            if let Some(err) = stderr {
-                let mut reader = BufReader::new(err);
-                while let Ok(Some(line)) = read_lossy_line(&mut reader).await {
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        if collected.len() >= MAX_STDERR_LINES {
-                            collected.pop_front();
-                        }
-                        collected.push_back(trimmed);
-                    }
-                }
-            }
-            collected.into_iter().collect::<Vec<_>>()
-        });
-
+        let mut active_url = job_snapshot.url.clone();
+        let mut replaced_from_video_id: Option<String> = None;
+        let mut temp_archive_path: Option<PathBuf> = None;
+        let mut baseline_archive_lines: HashSet<String> = HashSet::new();
         let mut detected_path: Option<String> = None;
         let mut detected_channel_meta: Option<CapturedChannelMeta> = None;
         let mut detected_track_meta: Option<CapturedTrackMeta> = None;
         let mut detected_archive_skipped = false;
-        let manager_for_lines = self.clone();
-        let job_id_lines = job_id.clone();
-        let nonce_for_lines = print_nonce.clone();
 
-        let stdout_task = async {
-            let out = stdout?;
-            let mut found_path: Option<String> = None;
-            let mut channel_meta: Option<CapturedChannelMeta> = None;
-            let mut track_meta: Option<CapturedTrackMeta> = None;
-            let mut archive_skipped = false;
-            let mut reader = BufReader::new(out);
-            while let Ok(Some(line)) = read_lossy_line(&mut reader).await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                manager_for_lines
-                    .apply_stdout_line_with_nonce(
-                        &job_id_lines,
-                        Some(&nonce_for_lines),
-                        trimmed,
-                        &mut found_path,
-                        &mut channel_meta,
-                        &mut track_meta,
-                        &mut archive_skipped,
-                    )
+        for attempt in 0..2 {
+            if let Err(e) = tokio::fs::create_dir_all(&staging_dir).await {
+                self.update_job_if_active(&job_id, |j| {
+                    j.status = JobStatus::Failed;
+                    j.stage = "Failed".to_string();
+                    j.error = Some(format!("Unable to create staging directory: {e}"));
+                })
+                .await;
+                return;
+            }
+
+            let print_nonce = Uuid::new_v4().simple().to_string();
+            let (attempt_archive_path, attempt_baseline): (Option<PathBuf>, HashSet<String>) =
+                if job_snapshot.options.skip_duplicates {
+                    if let Some(ref real_archive) = self.archive_path {
+                        let _guard = self.archive_lock.lock().await;
+                        if let Some(parent) = real_archive.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        let temp_arch = staging_dir.join(".nr-archive.txt");
+                        let existing = tokio::fs::read_to_string(real_archive)
+                            .await
+                            .unwrap_or_default();
+                        let _ = tokio::fs::write(&temp_arch, &existing).await;
+                        let baseline: HashSet<String> = existing
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        (Some(temp_arch), baseline)
+                    } else {
+                        (None, HashSet::new())
+                    }
+                } else {
+                    (None, HashSet::new())
+                };
+            temp_archive_path = attempt_archive_path;
+            baseline_archive_lines = attempt_baseline;
+
+            let temp_cookies_guard = self.prepare_ephemeral_cookies("job").await;
+            let args = build_ytdlp_args_with_nonce_and_cookies(
+                &active_url,
+                &output_template,
+                Some(&ffmpeg_bin),
+                &job_snapshot.options,
+                Some(&metadata),
+                temp_archive_path.as_deref(),
+                Some(&print_nonce),
+                temp_cookies_guard.as_ref().map(TempCookiesGuard::path),
+            );
+
+            let stage_label = if attempt == 0 {
+                "Starting download"
+            } else {
+                "Retrying with YouTube Music match"
+            };
+            if !self
+                .update_job_if_active(&job_id, |j| {
+                    j.status = JobStatus::Downloading;
+                    j.stage = stage_label.to_string();
+                })
+                .await
+            {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return;
+            }
+
+            let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+            self.cancel_senders
+                .lock()
+                .await
+                .insert(job_id.clone(), cancel_tx);
+
+            if self.is_cancelled(&job_id).await {
+                self.cancel_senders.lock().await.remove(&job_id);
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return;
+            }
+
+            let mut cmd = build_hidden_command(&self.ytdlp_bin);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.as_std_mut().process_group(0);
+            }
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.cancel_senders.lock().await.remove(&job_id);
+                    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                    self.update_job_if_active(&job_id, |j| {
+                        j.status = JobStatus::Failed;
+                        j.stage = "Failed".to_string();
+                        j.error = Some(format!("Failed to start yt-dlp: {e}"));
+                    })
                     .await;
-            }
-            Some((found_path, channel_meta, track_meta, archive_skipped))
-        };
-
-        let mut cancelled_mid_run = false;
-        let mut timed_out_mid_run = false;
-        let job_deadline = tokio::time::sleep(Duration::from_secs(MAX_JOB_DURATION_SECS));
-        tokio::pin!(job_deadline);
-
-        tokio::select! {
-            res = stdout_task => {
-                if let Some((p, cm, tm, skipped)) = res {
-                    detected_path = p;
-                    detected_channel_meta = cm;
-                    detected_track_meta = tm;
-                    detected_archive_skipped = skipped;
+                    return;
                 }
-            }
-            _ = &mut cancel_rx => {
-                cancelled_mid_run = true;
-                kill_process_tree(child_pid).await;
-                let _ = child.start_kill();
-            }
-            _ = &mut job_deadline => {
-                timed_out_mid_run = true;
-                kill_process_tree(child_pid).await;
-                let _ = child.start_kill();
-            }
-        }
+            };
 
-        let exit_status = if cancelled_mid_run || timed_out_mid_run {
-            child.wait().await
-        } else {
+            let child_pid = child.id();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let stderr_handle = tokio::spawn(async move {
+                let mut collected: VecDeque<String> = VecDeque::with_capacity(MAX_STDERR_LINES);
+                if let Some(err) = stderr {
+                    let mut reader = BufReader::new(err);
+                    while let Ok(Some(line)) = read_lossy_line(&mut reader).await {
+                        let trimmed = line.trim().to_string();
+                        if !trimmed.is_empty() {
+                            if collected.len() >= MAX_STDERR_LINES {
+                                collected.pop_front();
+                            }
+                            collected.push_back(trimmed);
+                        }
+                    }
+                }
+                collected.into_iter().collect::<Vec<_>>()
+            });
+
+            detected_path = None;
+            detected_channel_meta = None;
+            detected_track_meta = None;
+            detected_archive_skipped = false;
+            let manager_for_lines = self.clone();
+            let job_id_lines = job_id.clone();
+            let nonce_for_lines = print_nonce.clone();
+
+            let stdout_task = async {
+                let out = stdout?;
+                let mut found_path: Option<String> = None;
+                let mut channel_meta: Option<CapturedChannelMeta> = None;
+                let mut track_meta: Option<CapturedTrackMeta> = None;
+                let mut archive_skipped = false;
+                let mut reader = BufReader::new(out);
+                while let Ok(Some(line)) = read_lossy_line(&mut reader).await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    manager_for_lines
+                        .apply_stdout_line_with_nonce(
+                            &job_id_lines,
+                            Some(&nonce_for_lines),
+                            trimmed,
+                            &mut found_path,
+                            &mut channel_meta,
+                            &mut track_meta,
+                            &mut archive_skipped,
+                        )
+                        .await;
+                }
+                Some((found_path, channel_meta, track_meta, archive_skipped))
+            };
+
+            let mut cancelled_mid_run = false;
+            let mut timed_out_mid_run = false;
+            let job_deadline = tokio::time::sleep(Duration::from_secs(MAX_JOB_DURATION_SECS));
+            tokio::pin!(job_deadline);
+
             tokio::select! {
-                st = child.wait() => st,
+                res = stdout_task => {
+                    if let Some((p, cm, tm, skipped)) = res {
+                        detected_path = p;
+                        detected_channel_meta = cm;
+                        detected_track_meta = tm;
+                        detected_archive_skipped = skipped;
+                    }
+                }
                 _ = &mut cancel_rx => {
                     cancelled_mid_run = true;
                     kill_process_tree(child_pid).await;
                     let _ = child.start_kill();
-                    child.wait().await
                 }
                 _ = &mut job_deadline => {
                     timed_out_mid_run = true;
                     kill_process_tree(child_pid).await;
                     let _ = child.start_kill();
-                    child.wait().await
                 }
             }
-        };
-        self.cancel_senders.lock().await.remove(&job_id);
 
-        if cancelled_mid_run || self.is_cancelled(&job_id).await {
-            stderr_handle.abort();
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            return;
-        }
-
-        if timed_out_mid_run {
-            stderr_handle.abort();
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            self.update_job_if_active(&job_id, |j| {
-                j.status = JobStatus::Failed;
-                j.stage = "Failed".to_string();
-                j.error = Some("Download timed out".to_string());
-            })
-            .await;
-            return;
-        }
-
-        let stderr_lines = stderr_handle.await.unwrap_or_default();
-
-        let code = exit_status.ok().and_then(|s| s.code()).unwrap_or(1);
-        if code != 0 {
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            let mut seen = HashSet::new();
-            let deduped: Vec<String> = stderr_lines
-                .into_iter()
-                .filter(|line| seen.insert(line.clone()))
-                .collect();
-            let err_msg = if deduped.is_empty() {
-                format!("yt-dlp exited with {code}")
+            let exit_status = if cancelled_mid_run || timed_out_mid_run {
+                child.wait().await
             } else {
-                let start = deduped.len().saturating_sub(3);
-                deduped[start..].join(" ")
+                tokio::select! {
+                    st = child.wait() => st,
+                    _ = &mut cancel_rx => {
+                        cancelled_mid_run = true;
+                        kill_process_tree(child_pid).await;
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
+                    _ = &mut job_deadline => {
+                        timed_out_mid_run = true;
+                        kill_process_tree(child_pid).await;
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
+                }
             };
+            self.cancel_senders.lock().await.remove(&job_id);
+            drop(temp_cookies_guard);
+
+            if cancelled_mid_run || self.is_cancelled(&job_id).await {
+                stderr_handle.abort();
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return;
+            }
+
+            if timed_out_mid_run {
+                stderr_handle.abort();
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                self.update_job_if_active(&job_id, |j| {
+                    j.status = JobStatus::Failed;
+                    j.stage = "Failed".to_string();
+                    j.error = Some("Download timed out".to_string());
+                })
+                .await;
+                return;
+            }
+
+            let stderr_lines = stderr_handle.await.unwrap_or_default();
+
+            let code = exit_status.ok().and_then(|s| s.code()).unwrap_or(1);
+            if is_ytdlp_exit_success(code, detected_path.is_some(), detected_archive_skipped) {
+                break;
+            }
+
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            let err_msg = format_ytdlp_error(code, stderr_lines);
+
+            if attempt == 0
+                && is_unavailable_youtube_error(&err_msg)
+                && !self.is_cancelled(&job_id).await
+            {
+                self.update_job_if_active(&job_id, |j| {
+                    j.stage = "Track unavailable — finding YouTube Music match".to_string();
+                })
+                .await;
+                if let Some((replacement_url, orig_id)) = resolve_youtube_music_replacement(
+                    &active_url,
+                    &job_snapshot.title,
+                    &job_snapshot.artist,
+                )
+                .await
+                {
+                    if validate_safe_remote_url(&replacement_url).await.is_ok()
+                        && !self.is_cancelled(&job_id).await
+                    {
+                        active_url = replacement_url.clone();
+                        replaced_from_video_id = Some(orig_id);
+                        self.update_job_if_active(&job_id, |j| {
+                            j.url = replacement_url;
+                            j.stage = "Retrying with YouTube Music match".to_string();
+                        })
+                        .await;
+                        continue;
+                    }
+                }
+            }
+
             self.update_job_if_active(&job_id, |j| {
                 j.status = JobStatus::Failed;
                 j.stage = "Failed".to_string();
@@ -2152,6 +3456,7 @@ impl YtdlpJobManager {
             return;
         }
 
+        let mut resolved_tags: Option<ResolvedTrackTags> = None;
         let final_abs_path = match detected_path {
             Some(ref staged_str) => {
                 if self.is_cancelled(&job_id).await {
@@ -2165,6 +3470,7 @@ impl YtdlpJobManager {
                     if let Ok(canon_staged) =
                         validate_staged_file(Path::new(staged_str), &staging_dir).await
                     {
+                        let fb_title = job_snapshot.title.clone();
                         let fb_artist = job_snapshot.artist.clone();
                         let fb_album_artist = effective_album_artist.to_string();
                         let fb_album = job_snapshot.album.clone();
@@ -2172,6 +3478,7 @@ impl YtdlpJobManager {
                         let resolved = tokio::task::spawn_blocking(move || {
                             ensure_fallback_tags_with_lofty(
                                 &canon_staged,
+                                &fb_title,
                                 &fb_artist,
                                 &fb_album_artist,
                                 &fb_album,
@@ -2179,15 +3486,15 @@ impl YtdlpJobManager {
                             )
                         })
                         .await;
-                        if let Ok(Ok((resolved_aa, resolved_album))) = resolved {
+                        if let Ok(Ok(tags)) = resolved {
                             if job_snapshot.options.organize_by_artist_album
                                 && job_snapshot.custom_subfolder.is_none()
                             {
                                 if let Ok(new_dir) = resolve_output_directory(
                                     &self.music_library_path,
                                     true,
-                                    &resolved_aa,
-                                    &resolved_album,
+                                    &tags.album_artist,
+                                    &tags.album,
                                     None,
                                 ) {
                                     if new_dir != target_dir
@@ -2197,14 +3504,19 @@ impl YtdlpJobManager {
                                     }
                                 }
                             }
+                            resolved_tags = Some(tags);
                         }
                     }
                 }
-                match finalize_staged_download(
+                let desired_stem = resolved_tags
+                    .as_ref()
+                    .map(|r| sanitize_path_segment(&r.title, "Track"));
+                match finalize_staged_download_with_stem(
                     Path::new(staged_str),
                     &staging_dir,
                     &final_target_dir,
                     job_snapshot.options.write_synced_lyrics,
+                    desired_stem.as_deref(),
                 )
                 .await
                 {
@@ -2213,11 +3525,20 @@ impl YtdlpJobManager {
                             (&temp_archive_path, &self.archive_path)
                         {
                             if let Ok(after_contents) = tokio::fs::read_to_string(temp_arch).await {
-                                let new_lines: Vec<&str> = after_contents
+                                let mut new_lines: Vec<String> = after_contents
                                     .lines()
                                     .map(str::trim)
                                     .filter(|l| !l.is_empty() && !baseline_archive_lines.contains(*l))
+                                    .map(str::to_string)
                                     .collect();
+                                if let Some(ref orig_id) = replaced_from_video_id {
+                                    let orig_entry = format!("youtube {orig_id}");
+                                    if !baseline_archive_lines.contains(&orig_entry)
+                                        && !new_lines.contains(&orig_entry)
+                                    {
+                                        new_lines.push(orig_entry);
+                                    }
+                                }
                                 if !new_lines.is_empty() {
                                     let _guard = self.archive_lock.lock().await;
                                     if let Ok(mut file) = tokio::fs::OpenOptions::new()
@@ -2229,7 +3550,7 @@ impl YtdlpJobManager {
                                         use tokio::io::AsyncWriteExt;
                                         let mut payload = String::new();
                                         for line in new_lines {
-                                            payload.push_str(line);
+                                            payload.push_str(&line);
                                             payload.push('\n');
                                         }
                                         let _ = file.write_all(payload.as_bytes()).await;
@@ -2309,6 +3630,12 @@ impl YtdlpJobManager {
         }
 
         self.update_job_if_active(&job_id, |j| {
+            if let Some(ref tags) = resolved_tags {
+                j.title = tags.title.clone();
+                j.artist = tags.artist.clone();
+                j.album = tags.album.clone();
+                j.album_artist = Some(tags.album_artist.clone());
+            }
             j.status = JobStatus::Completed;
             j.stage = "Imported to library".to_string();
             j.percent = 100.0;
@@ -2830,6 +4157,7 @@ mod tests {
             title: Some(title.to_string()),
             uploader: uploader.map(str::to_string),
             channel: None,
+            creators: None,
             artist: None,
             album_artist: None,
             album: None,
@@ -3423,6 +4751,7 @@ mod tests {
             album_artist: None,
             uploader: Some("M83 - Topic".to_string()),
             channel: None,
+            creators: None,
             album: Some("".to_string()),
             playlist_title: None,
             playlist_uploader: None,
@@ -3533,16 +4862,19 @@ mod tests {
         tag.save_to_path(&real_path, lofty::config::WriteOptions::default())
             .unwrap();
 
-        let (aa, alb) = ensure_fallback_tags_with_lofty(
+        let res1 = ensure_fallback_tags_with_lofty(
             &real_path,
+            "Fallback Title",
             "Fallback Artist",
             "Various Artists",
             "Temproray",
             None,
         )
         .unwrap();
-        assert_eq!(aa, "Linkin Park");
-        assert_eq!(alb, "Meteora");
+        assert_eq!(res1.title, "Somewhere I Belong");
+        assert_eq!(res1.artist, "Linkin Park");
+        assert_eq!(res1.album_artist, "Linkin Park");
+        assert_eq!(res1.album, "Meteora");
 
         let reread = lofty::probe::Probe::open(&real_path)
             .unwrap()
@@ -3571,16 +4903,17 @@ mod tests {
         tag2.save_to_path(&fallback_path, lofty::config::WriteOptions::default())
             .unwrap();
 
-        let (aa2, alb2) = ensure_fallback_tags_with_lofty(
+        let res2 = ensure_fallback_tags_with_lofty(
             &fallback_path,
+            "Ambient Jam",
             "Uploader Artist",
             "Various Artists",
             "Chill Mix",
             None,
         )
         .unwrap();
-        assert_eq!(aa2, "Various Artists");
-        assert_eq!(alb2, "Chill Mix");
+        assert_eq!(res2.album_artist, "Various Artists");
+        assert_eq!(res2.album, "Chill Mix");
 
         let reread2 = lofty::probe::Probe::open(&fallback_path)
             .unwrap()
@@ -3595,6 +4928,402 @@ mod tests {
         assert_eq!(rtag2.get_string(&ItemKey::FlagCompilation), Some("1"));
         assert_eq!(rtag2.pictures().len(), 1);
 
+        // Case 3: Ground-truth TRACK_META overrides garbled flat-playlist fallback & preserves cover art
+        let ytmusic_path = make_mp3("slowed.mp3");
+        let mut tag3 = Tag::new(TagType::Id3v2);
+        tag3.set_title("Slowed Remix".to_string());
+        tag3.set_artist("я не счастлив".to_string());
+        tag3.push_picture(Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(MimeType::Jpeg),
+            None,
+            cover_bytes.clone(),
+        ));
+        tag3.save_to_path(&ytmusic_path, lofty::config::WriteOptions::default())
+            .unwrap();
+        let real_meta = CapturedTrackMeta {
+            track: Some("я не счастлив - Slowed Remix".to_string()),
+            artist: Some("STAKILLAZ, timemixxx".to_string()),
+            album: Some("я не счастлив (Remix)".to_string()),
+            album_artist: None,
+        };
+        let res3 = ensure_fallback_tags_with_lofty(
+            &ytmusic_path,
+            "Slowed Remix",
+            "я не счастлив",
+            "Various Artists",
+            "Temproray",
+            Some(&real_meta),
+        )
+        .unwrap();
+        assert_eq!(res3.title, "я не счастлив - Slowed Remix");
+        assert_eq!(res3.artist, "STAKILLAZ, timemixxx");
+        assert_eq!(res3.album, "я не счастлив (Remix)");
+        assert_eq!(res3.album_artist, "STAKILLAZ, timemixxx");
+        let reread3 = lofty::probe::Probe::open(&ytmusic_path)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .read()
+            .unwrap();
+        let rtag3 = reread3.primary_tag().unwrap();
+        assert_eq!(rtag3.get_string(&ItemKey::TrackTitle), Some("я не счастлив - Slowed Remix"));
+        assert_eq!(rtag3.get_string(&ItemKey::TrackArtist), Some("STAKILLAZ, timemixxx"));
+        assert_eq!(rtag3.get_string(&ItemKey::AlbumTitle), Some("я не счастлив (Remix)"));
+        assert_eq!(rtag3.pictures().len(), 1);
+
+        // Case 4: Normal YouTube video (all-None TRACK_META) replaces raw uploader/title with cleaned fallback
+        let video_path = make_mp3("video.mp3");
+        let mut tag4 = Tag::new(TagType::Id3v2);
+        tag4.set_title("Alan Walker - Faded (Official Video)".to_string());
+        tag4.set_artist("Trap Nation".to_string());
+        tag4.save_to_path(&video_path, lofty::config::WriteOptions::default())
+            .unwrap();
+        let empty_meta = CapturedTrackMeta::default();
+        let res4 = ensure_fallback_tags_with_lofty(
+            &video_path,
+            "Faded",
+            "Alan Walker",
+            "Alan Walker",
+            "Faded",
+            Some(&empty_meta),
+        )
+        .unwrap();
+        assert_eq!(res4.title, "Faded");
+        assert_eq!(res4.artist, "Alan Walker");
+        let reread4 = lofty::probe::Probe::open(&video_path)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .read()
+            .unwrap();
+        let rtag4 = reread4.primary_tag().unwrap();
+        assert_eq!(rtag4.get_string(&ItemKey::TrackTitle), Some("Faded"));
+        assert_eq!(rtag4.get_string(&ItemKey::TrackArtist), Some("Alan Walker"));
+
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn finalize_staged_download_with_stem_renames_audio_and_lrc_sidecar() {
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-stem-{}", Uuid::new_v4()));
+        let staging = tmp.join(".nr-tmp-1");
+        let target = tmp.join("final");
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+        tokio::fs::create_dir_all(&target).await.unwrap();
+
+        let staged_audio = staging.join("Slowed Remix.opus");
+        tokio::fs::write(&staged_audio, b"opusdata").await.unwrap();
+        tokio::fs::write(staging.join("Slowed Remix.en.lrc"), b"[00:01.00]hi")
+            .await
+            .unwrap();
+
+        let moved = finalize_staged_download_with_stem(
+            &staged_audio,
+            &staging,
+            &target,
+            true,
+            Some("я не счастлив - Slowed Remix"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            moved.file_name().unwrap().to_string_lossy(),
+            "я не счастлив - Slowed Remix.opus"
+        );
+        assert!(target.join("я не счастлив - Slowed Remix.lrc").exists());
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn exit_code_101_is_success_when_download_or_skip_completed() {
+        assert!(is_ytdlp_exit_success(0, false, false));
+        assert!(is_ytdlp_exit_success(101, true, false));
+        assert!(is_ytdlp_exit_success(101, false, true));
+        assert!(!is_ytdlp_exit_success(101, false, false));
+        assert!(!is_ytdlp_exit_success(1, true, false));
+
+        let bot_msg = format_ytdlp_error(
+            1,
+            vec!["ERROR: [youtube] abc: Sign in to confirm you’re not a bot.".to_string()],
+        );
+        assert!(bot_msg.contains("cookies.txt"), "got {bot_msg}");
+
+        let fmt_msg = format_ytdlp_error(
+            1,
+            vec!["ERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats".to_string()],
+        );
+        assert!(fmt_msg.contains("Deno"), "got {fmt_msg}");
+    }
+
+    #[tokio::test]
+    async fn netscape_cookies_validation_save_isolation_and_clear() {
+        assert!(validate_netscape_cookies("").is_err());
+        assert!(validate_netscape_cookies("not a cookie file\njust text").is_err());
+
+        let sample = "# Netscape HTTP Cookie File\n\
+            .youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tvalue123\n\
+            #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\tHSID\tsecret456\n";
+        assert_eq!(validate_netscape_cookies(sample).unwrap(), 2);
+
+        let tmp = std::env::temp_dir().join(format!("nd-ytdlp-cookies-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let key = [0x42u8; 32];
+        let enc_path = tmp.join("ytdlp-cookies.enc");
+        let db = crate::db::Database::open(&tmp).unwrap();
+        let bus = EventBus::new();
+        let scanner = LibraryScanner::new(db.clone(), tmp.clone(), bus.clone());
+        let mgr = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "yt-dlp".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner,
+            bus.clone(),
+        )
+        .with_cookies_paths(enc_path.clone(), None, key);
+
+        let initial = mgr.cookies_status().await;
+        assert!(!initial.configured);
+        assert_eq!(initial.source, "none");
+        assert!(!initial.encrypted);
+
+        let saved = mgr.save_uploaded_cookies(sample).await.unwrap();
+        assert!(saved.configured);
+        assert_eq!(saved.source, "uploaded");
+        assert!(saved.encrypted);
+        assert_eq!(saved.cookie_lines, 2);
+
+        // Verify on-disk file is AES-256-GCM encrypted and contains no plaintext tokens
+        let raw_on_disk = std::fs::read_to_string(&enc_path).unwrap();
+        assert!(
+            raw_on_disk.starts_with("v1:"),
+            "expected encrypted v1: envelope on disk, got {raw_on_disk}"
+        );
+        assert!(!raw_on_disk.contains(".youtube.com"));
+        assert!(!raw_on_disk.contains("value123"));
+        assert!(!raw_on_disk.contains("secret456"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&enc_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let status = mgr.cookies_status().await;
+        assert!(status.configured);
+        assert!(status.encrypted);
+        assert_eq!(status.cookie_lines, 2);
+
+        // Ephemeral subprocess copy decrypts cleanly and is wiped/deleted on Drop
+        let guard = mgr
+            .prepare_ephemeral_cookies("test")
+            .await
+            .expect("expected ephemeral cookie copy");
+        let eph_path = guard.path().to_path_buf();
+        assert_eq!(std::fs::read_to_string(&eph_path).unwrap(), sample);
+        drop(guard);
+        assert!(!eph_path.exists(), "expected ephemeral cookies file to be removed on drop");
+
+        assert!(mgr.clear_uploaded_cookies().await.unwrap());
+        assert!(!enc_path.exists());
+        let after = mgr.cookies_status().await;
+        assert!(!after.configured);
+        assert!(!after.encrypted);
+
+        // Verify automatic migration of legacy plaintext ytdlp-cookies.txt into ytdlp-cookies.enc
+        let legacy_txt = tmp.join("ytdlp-cookies.txt");
+        std::fs::write(&legacy_txt, sample).unwrap();
+        let scanner2 = LibraryScanner::new(db, tmp.clone(), bus.clone());
+        let mgr2 = YtdlpJobManager::with_runtime(
+            tmp.clone(),
+            "yt-dlp".to_string(),
+            "ffmpeg".to_string(),
+            None,
+            scanner2,
+            bus,
+        )
+        .with_cookies_paths(enc_path.clone(), None, key);
+        assert!(!legacy_txt.exists(), "expected legacy plaintext ytdlp-cookies.txt to be removed");
+        assert!(enc_path.exists(), "expected migrated ytdlp-cookies.enc to exist");
+        let migrated_raw = std::fs::read_to_string(&enc_path).unwrap();
+        assert!(migrated_raw.starts_with("v1:"));
+        let migrated_status = mgr2.cookies_status().await;
+        assert!(migrated_status.configured);
+        assert!(migrated_status.encrypted);
+        assert_eq!(migrated_status.cookie_lines, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unavailable_youtube_error_and_video_id_extraction() {
+        assert!(is_unavailable_youtube_error(
+            "ERROR: [youtube] YKJZuTltWpw: Video unavailable. This video is not available"
+        ));
+        assert!(is_unavailable_youtube_error("ERROR: This video is private"));
+        assert!(is_unavailable_youtube_error(
+            "ERROR: This video has been removed by the uploader"
+        ));
+
+        // Must NOT trigger replacement lookup on auth, rate limit, format, or HTTP errors
+        assert!(!is_unavailable_youtube_error(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot"
+        ));
+        assert!(!is_unavailable_youtube_error(
+            "ERROR: Video unavailable. This content isn't available, try again later."
+        ));
+        assert!(!is_unavailable_youtube_error(
+            "ERROR: Requested format is not available. Use --list-formats"
+        ));
+        assert!(!is_unavailable_youtube_error("HTTP Error 429: Too Many Requests"));
+        assert!(!is_unavailable_youtube_error("HTTP Error 403: Forbidden"));
+
+        assert_eq!(
+            extract_youtube_video_id("https://music.youtube.com/watch?v=YKJZuTltWpw").as_deref(),
+            Some("YKJZuTltWpw")
+        );
+        assert_eq!(
+            extract_youtube_video_id(
+                "https://www.youtube.com/watch?v=ireRCgoqxKY&list=OLAK5uy_nwMvV3jxjZ_CxU-doOapdQcz-q6ZL1-dA"
+            )
+            .as_deref(),
+            Some("ireRCgoqxKY")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/ireRCgoqxKY").as_deref(),
+            Some("ireRCgoqxKY")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/shorts/ireRCgoqxKY").as_deref(),
+            Some("ireRCgoqxKY")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://example.com/watch?v=ireRCgoqxKY"),
+            None
+        );
+
+        assert_eq!(parse_duration_str("3:13"), Some(193));
+        assert_eq!(parse_duration_str("1:02:05"), Some(3725));
+        assert_eq!(parse_duration_str("invalid"), None);
+    }
+
+    #[test]
+    fn ytm_next_and_search_parsers_and_strict_replacement_matcher() {
+        // Real playlistPanelVideoRenderer shape from YouTube Music `next` API for YKJZuTltWpw
+        let next_json = serde_json::json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "playlistPanelVideoRenderer": {
+                        "videoId": "YKJZuTltWpw",
+                        "title": { "runs": [{ "text": "Brooklynbloodpop! x Vacation bible school" }] },
+                        "shortBylineText": { "runs": [{ "text": "Stady" }] },
+                        "longBylineText": {
+                            "runs": [
+                                { "text": "Stady" },
+                                { "text": " • " },
+                                { "text": "Brooklynbloodpop! x Vacation bible school" },
+                                { "text": " • " },
+                                { "text": "2026" }
+                            ]
+                        },
+                        "lengthText": { "runs": [{ "text": "3:13" }] }
+                    }
+                }
+            }
+        });
+        let target = parse_ytm_next_track_info(&next_json).expect("expected target info");
+        assert_eq!(target.title, "Brooklynbloodpop! x Vacation bible school");
+        assert_eq!(target.artist.as_deref(), Some("Stady"));
+        assert_eq!(target.duration_secs, Some(193));
+
+        // Real search response shape including wrong-artist mashups, slowed edits, and the true replacement
+        let search_json = serde_json::json!({
+            "contents": [
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "14eVY_F3jXc" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Vacation Bible School X BrooklynBloodPop!" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Ayesha Erotica • Vacation Bible School X BrooklynBloodPop! • 3:11" }] } } }
+                        ]
+                    }
+                },
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "n-Jcu3H_Y1k" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "brooklynbloodpop x vacation bible school" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "bradybean • brooklynbloodpop x vacation bible school • 3:12" }] } } }
+                        ]
+                    }
+                },
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "L4gbZIlU8aM" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "brooklynbloodpop x vacation bible school (slowed)" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Stady • brooklynbloodpop (slowed) • 4:11" }] } } }
+                        ]
+                    }
+                },
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "ireRCgoqxKY" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Brooklynbloodpop! / Vacation bible school" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song • Stady • Brooklynbloodpop! / Vacation bible school • 3:14" }] } } }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let candidates = parse_ytm_search_candidates(&search_json);
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates[3].video_id, "ireRCgoqxKY");
+        assert_eq!(candidates[3].artist, "Stady");
+        assert_eq!(candidates[3].duration_secs, Some(194));
+
+        // Exact user bug reproduction: must pick ireRCgoqxKY, rejecting wrong artists & slowed versions
+        let chosen = pick_best_ytm_replacement("YKJZuTltWpw", &target, &candidates);
+        assert_eq!(chosen.as_deref(), Some("ireRCgoqxKY"));
+
+        // Must reject same video ID
+        let same_only = vec![YtmSearchSong {
+            video_id: "YKJZuTltWpw".to_string(),
+            title: "Brooklynbloodpop! x Vacation bible school".to_string(),
+            artist: "Stady".to_string(),
+            duration_secs: Some(193),
+        }];
+        assert_eq!(
+            pick_best_ytm_replacement("YKJZuTltWpw", &target, &same_only),
+            None
+        );
+
+        // Must reject >45s duration mismatch (e.g. 1-hour loop)
+        let wrong_dur = vec![YtmSearchSong {
+            video_id: "aaaaaaaaaaa".to_string(),
+            title: "Brooklynbloodpop! / Vacation bible school".to_string(),
+            artist: "Stady".to_string(),
+            duration_secs: Some(3600),
+        }];
+        assert_eq!(
+            pick_best_ytm_replacement("YKJZuTltWpw", &target, &wrong_dur),
+            None
+        );
+
+        // Must reject wrong artist even on identical title
+        let wrong_artist = vec![YtmSearchSong {
+            video_id: "bbbbbbbbbbb".to_string(),
+            title: "Brooklynbloodpop! x Vacation bible school".to_string(),
+            artist: "Random Reuploader".to_string(),
+            duration_secs: Some(193),
+        }];
+        assert_eq!(
+            pick_best_ytm_replacement("YKJZuTltWpw", &target, &wrong_artist),
+            None
+        );
     }
 }

@@ -60,7 +60,7 @@ fn bucket_letter(name: &str) -> String {
 
 fn apply_artist_art_hint(state: &SubsonicState, artist: &mut SubsonicArtistDto) {
     if artist.cover_art.is_none()
-        && state.config.artist_art_external_lookup
+        && state.artist_art.is_external_lookup_enabled()
         && is_eligible_for_artist_avatar(&artist.name)
         && !state.artist_art.is_negatively_cached(&artist.id)
     {
@@ -790,10 +790,25 @@ pub async fn handle_endpoint(
                                 }
                                 guard.remove(&format!("{}::{song_id}", user.id));
                             }
+                            let (title, artist, album, duration) =
+                                match state.db.get_song(&user.id, &song_id) {
+                                    Ok(Some(song)) => (
+                                        song.title,
+                                        song.artist.unwrap_or_default(),
+                                        song.album.unwrap_or_default(),
+                                        song.duration,
+                                    ),
+                                    _ => (String::new(), String::new(), String::new(), 0),
+                                };
+                            let _ = state.db.record_play_history(&user.id, &song_id, duration, &ts);
                             state.event_bus.emit(ServerEvent::TrackScrobbled {
                                 song_id,
                                 user_id: user.id.clone(),
                                 username: user.username.clone(),
+                                title,
+                                artist,
+                                album,
+                                duration,
                                 timestamp: ts.clone(),
                             });
                         }
